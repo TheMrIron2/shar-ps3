@@ -1,1 +1,15 @@
 /reference
+build/
+*.o
+*.a
+*.d
+*.elf
+*.self
+*.bin
+*.pkg
+*.sfo
+*.gcda
+*.gcno
+__pycache__/
+*.pyc
+.DS_Store
