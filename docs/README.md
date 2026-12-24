@@ -136,7 +136,15 @@ flowchart TB
 
 ---
 
-## 6. Legal, Open-Source & Engineering Principles
+## 6. Branching, Maintainability & Engineering Principles
+
+### Keeping `libps2cell` Pure Without a Diverging Branch
+Rather than maintaining a long-lived `libps2cell-reference` branch (which inevitably bit-rots as RSX, SPE, SPU2, and bug fixes land on `main`), **`main` stays unified via three strict architectural rules** (codified in [AGENTS.md](../AGENTS.md)):
+1. **Strict One-Way Dependency**: `src/` depends on `libps2cell/`; `libps2cell/` never references SHAR or `src/`.
+2. **Dual-Backend Build Matrix on `main`**: SHAR builds cleanly under both `SHAR_BACKEND=ps2_tier1` (unmodified PS2 PDDI → `libps2cell` Tier 1, kept green in CI and milestone-tagged as `v0.1-tier1-reference`) and `SHAR_BACKEND=native_tier2` (SHAR's native `pddi/ps3/` fast-path sharing 100% of `libps2cell`'s RSX surface/tiled/ZCull/MLAA/MSAA, SPU2, IPU, IOP RPC, CDVD, pad, and profiler infrastructure).
+3. **"Push-Down First" Rule**: Every optimization that benefits PS2 ports generally (tiled VRAM, ZCull, solid-draw elision, SPE culling, AOT VU1 lifting, 4-SPE MLAA, 64 MB Main-Mem textures, `rsxcmd.h` + `0x1738`) is implemented inside `libps2cell/`, leaving only truly engine-specific shortcuts in `src/`. When ready, `libps2cell/` publishes directly as a standalone library via `git subtree`.
+
+## 7. Legal, Open-Source & Engineering Principles
 
 1. **100% Open-Source Toolchain**: Built exclusively on **PSL1GHT** + **ps3dev** (`powerpc64-ps3-elf-g++` GCC 13.2.0, `spu-gcc`, `newlib`, `rsx` / `gcm_sys`). Zero dependency on Sony's proprietary Cell SDK or leaked SCE headers/binaries.
 2. **Zero Copyrighted Assets Distributed**: No game binaries, RCF archives, textures, audio, movies, or PS2 BIOS images are ever committed or shipped in `.pkg` releases. The user supplies their own retail PS2 disc image (`SLUS_206.24` / `SLES_518.97`), mounted directly or preprocessed locally by an optional open-source PC asset pack tool.
