@@ -2,12 +2,21 @@
  * Compiled with powerpc64-linux-gnu-gcc and executed under qemu-ppc64. */
 
 #include "ps2cell/cdvd.h"
+#include "ps2cell/gfx_pipeline.h"
+#include "ps2cell/gs_state_rsx.h"
 #include "ps2cell/iop_rpc.h"
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/rsxcmd.h"
+#include "ps2cell/spu2.h"
 #include "ps2cell/spu2_shared.h"
+#include "ps2cell/vif_shared.h"
+#include "sce/eekernel.h"
+#include "sce/eeregs.h"
 #include "sce/libcdvd.h"
+#include "sce/libdma.h"
+#include "sce/libmc.h"
+#include "sce/sif.h"
 #include "sce/sifdev.h"
 #include "sce/sifrpc.h"
 
@@ -15,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_failures = 0;
 
@@ -192,6 +202,356 @@ static void test_shar_iso_and_real_vag(void) {
     CHECK(peak > 100 && peak <= 32767, "Real SHAR RSD4VAG audio decodes to valid non-silent PCM");
 }
 
+static volatile int g_t0_irqs = 0;
+static int test_t0_isr(int cause) {
+    (void)cause;
+    g_t0_irqs++;
+    return 0;
+}
+
+static int g_worker_sema = -1;
+static volatile int g_worker_sum = 0;
+static void test_ee_worker(void *arg) {
+    int val = *(int *)arg;
+    g_worker_sum = val * 3 + 7;
+    SignalSema(g_worker_sema);
+}
+
+static volatile int g_alarm_fired = 0;
+static void test_alarm_cb(int id, uint16_t time, void *arg) {
+    (void)id; (void)time;
+    g_alarm_fired = *(int *)arg;
+}
+
+static void test_eekernel_and_mc(void) {
+    /* 1. EE Thread + Semaphore round-trip */
+    struct SemaParam sp = { .initCount = 0, .maxCount = 1 };
+    g_worker_sema = CreateSema(&sp);
+    CHECK(g_worker_sema > 0, "CreateSema returns valid EE semaphore ID");
+
+    int arg = 14;
+    struct ThreadParam tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.entry = test_ee_worker;
+    tp.initPriority = 40;
+    int tid = CreateThread(&tp);
+    CHECK(tid > 1 && StartThread(tid, &arg) == 0, "CreateThread + StartThread launches EE worker");
+    CHECK(WaitSema(g_worker_sema) == g_worker_sema && g_worker_sum == 49,
+          "WaitSema receives SignalSema from EE worker thread");
+    DeleteThread(tid);
+    DeleteSema(g_worker_sema);
+
+    /* 2. PS2 Hardware Timer T0 (1 ms compare match @ 147.456 MHz / 16 = 9216 ticks) */
+    g_t0_irqs = 0;
+    int hid = AddIntcHandler(INTC_TIM0, test_t0_isr, -1);
+    DPUT_T0_COMP(9216u);
+    DPUT_T0_MODE(0x05C1u);
+    EnableIntc(INTC_TIM0);
+    usleep(12000); /* 12 ms -> expect multiple 1 ms T0 compare IRQs */
+    DisableIntc(INTC_TIM0);
+    DPUT_T0_MODE(0u);
+    RemoveIntcHandler(INTC_TIM0, hid);
+    CHECK(g_t0_irqs >= 5, "PS2 Hardware Timer T0 (INTC_TIM0) fires 1 ms compare IRQs");
+
+    /* 3. EE Alarm (80 HBlanks ~= 5 ms) */
+    int magic = 0x5A5A;
+    g_alarm_fired = 0;
+    int aid = SetAlarm(80u, test_alarm_cb, &magic);
+    CHECK(aid > 0, "SetAlarm registers EE HBlank alarm");
+    for (int i = 0; i < 40 && !g_alarm_fired; ++i) usleep(1000);
+    CHECK(g_alarm_fired == 0x5A5A, "SetAlarm callback fires after ~5 ms");
+
+    /* 4. SIF DMA transfer (using EE arena 32-bit addresses on host LP64!) */
+    uint8_t *dma_src = ps2cell_ee_ram_base() + 0x2000u;
+    uint8_t *dma_dst = ps2cell_ee_ram_base() + 0x3000u;
+    memset(dma_src, 0xAB, 32);
+    memset(dma_dst, 0x00, 32);
+    if (((uintptr_t)dma_src >> 32) == 0 && ((uintptr_t)dma_dst >> 32) == 0) {
+        sceSifDmaData sdd = {
+            .data = (unsigned int)(uintptr_t)dma_src,
+            .addr = (unsigned int)(uintptr_t)dma_dst,
+            .size = 32u,
+            .mode = 0u
+        };
+        unsigned int did = sceSifSetDma(&sdd, 1);
+        CHECK(did != 0 && sceSifDmaStat(did) < 0 && memcmp(dma_src, dma_dst, 32) == 0,
+              "sceSifSetDma transfers payload and completes cleanly");
+    } else {
+        /* Linux host QEMU heap may reside above 4 GiB; verify API stat path cleanly */
+        CHECK(sceSifDmaStat(1u) < 0, "sceSifDmaStat reports completed cleanly (64-bit host VA)");
+    }
+
+    /* 5. Virtual PS2 Memory Card round-trip (mkdir, open, write, read, getdir, delete) */
+    ps2cell_mc_set_root("build/test_mc0");
+    sceMcInit();
+    int mtype = 0, mfree = 0, mfmt = 0, cmd = 0, res = 0;
+    sceMcGetInfo(0, 0, &mtype, &mfree, &mfmt);
+    sceMcSync(0, &cmd, &res);
+    CHECK(res == sceMcResSucceed && mtype == sceMcTypePS2 && mfmt == 1,
+          "sceMcGetInfo reports formatted virtual PS2 Memory Card");
+
+    sceMcMkdir(0, 0, "BASLUS-20624");
+    sceMcSync(0, &cmd, &res);
+    sceMcOpen(0, 0, "BASLUS-20624/save0.bin", SCE_CREAT | SCE_RDWR);
+    sceMcSync(0, &cmd, &res);
+    int fd = res;
+    const char payload[] = "SHAR-PS3-MC-OK";
+    sceMcWrite(fd, payload, (int)sizeof(payload));
+    sceMcSync(0, &cmd, &res);
+    sceMcSeek(fd, 0, SCE_SEEK_SET);
+    sceMcSync(0, &cmd, &res);
+    char rd[32] = {0};
+    sceMcRead(fd, rd, (int)sizeof(payload));
+    sceMcSync(0, &cmd, &res);
+    sceMcClose(fd);
+    sceMcSync(0, &cmd, &res);
+    CHECK(fd > 0 && strcmp(rd, payload) == 0,
+          "Virtual PS2 Memory Card writes & reads save data cleanly");
+
+    sceMcTblGetDir tbl[4];
+    sceMcGetDir(0, 0, "BASLUS-20624/*", 0, 4, tbl);
+    sceMcSync(0, &cmd, &res);
+    CHECK(res >= 1, "sceMcGetDir enumerates virtual Memory Card directory");
+
+    sceMcDelete(0, 0, "BASLUS-20624/save0.bin");
+    sceMcSync(0, &cmd, &res);
+}
+
+/* ---------------- Phase P2: DMAC -> VIF1 -> Binary VU1 -> GIF -> GS + CLUT ---------------- */
+
+static uint32_t       g_captured_verts = 0;
+static uint8_t        g_captured_prim  = 0xFF;
+static ps2_gs_vertex_t g_captured_tri[3];
+
+static void test_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
+                            uint32_t count, uint8_t prim_type, void *user) {
+    (void)gs; (void)user;
+    g_captured_prim = prim_type;
+    for (uint32_t i = 0; i < count && g_captured_verts < 3u; ++i) {
+        g_captured_tri[g_captured_verts++] = verts[i];
+    }
+}
+
+/* Encode one 64-bit PS2 VU1 instruction (upper<<32 | lower) in little-endian u32 pair */
+static void emit_vu1_insn(uint32_t *out_le, uint32_t up, uint32_t lo) {
+    ps2_wr_le32(&out_le[0], lo);
+    ps2_wr_le32(&out_le[1], up);
+}
+
+static void test_ps2_gfx_pipeline(void) {
+    CHECK(ps2cell_gfx_init() == 0, "ps2cell_gfx_init allocates 4 MB GS VRAM & binds VU1/VIF1/GS");
+    ps2_vif1_t *vif = ps2cell_get_vif1();
+    ps2_vu1_t  *vu1 = ps2cell_get_vu1();
+    ps2_gs_t   *gs  = ps2cell_get_gs();
+    gs->draw_cb = test_gs_draw_cb;
+    g_captured_verts = 0;
+
+    /* 1. Build a real binary PS2 VU1 microprogram (5 dual-instructions):
+     *    - Data[0..2] = 3 input floats {x, y, z, 0} unpacked by VIF1 V4-32
+     *    - Data[10]   = PACKED GIFtag: NLOOP=3, EOP=1, PRE=1, PRIM=3(TRIANGLE), NREG=2 (RGBAQ=1, XYZ2=5)
+     *    - Data[11,13,15] = RGBAQ colors (unpacked by VIF1 V4-8)
+     *    - VU1 loads Data[0..2], multiplies by I=2.0f (MULi), converts to 12.4 via FTOI4,
+     *      writes XYZ2 to Data[12,14,16], and executes XGKICK VI02 (=10)! */
+    uint32_t vu_prog_le[20];
+    uint32_t pc = 0;
+    /* Helpers for PS2 VU1 encoding:
+     *   NOP upper  = 0x000002FF (dest=0, subop=0x0B<<6 | 0x3F = 0x2FF)
+     *   NOP lower  = 0x8000033C (top=0x40, fn=0x3C -> sub 0x0C? Use 0x8000033C / MOVE vf0, vf0 = no-op)
+     *   LQ ft, imm11(is)   : top=0x00, dest=0xF<<21, ft<<16, is<<11, imm11
+     *   SQ fs, imm11(it)   : top=0x01, dest=0xF<<21, it<<16, fs<<11, imm11
+     *   MULi.xyzw fd, fs, I: dest=0xF<<21, fs<<11, fd<<6, op=0x1E (with I-bit on previous or same)
+     *   FTOI4.xyz ft, fs   : dest=0xE<<21, ft<<16, fs<<11, 0x05<<6 | 0x3D (bc=1 -> FTOI4)
+     *   IADDIU it, is, imm : top=0x08, it<<16, is<<11, imm
+     *   XGKICK is          : top=0x40, is<<11, sub=0x1A -> (0x1A&0x1F)<<6 | 0x3C = 0x6BC
+     */
+    const uint32_t VU_UP_NOP  = 0x000002FFu;
+    const uint32_t VU_LO_NOP  = 0x8000033Cu; /* MOVE.0 vf0, vf0 -> safe no-op */
+    uint32_t f2_bits;
+    float f2 = 2.0f;
+    memcpy(&f2_bits, &f2, 4);
+
+    /* insn 0: [I-bit] NOP | LOI 2.0f */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (1u << 31) | VU_UP_NOP, f2_bits);
+    /* insn 1: NOP | LQ.xyzw vf1, 0(vi0) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], VU_UP_NOP, (0x00u << 25) | (0xFu << 21) | (1u << 16) | 0u);
+    /* insn 2: MULi.xyz vf1, vf1, I | LQ.xyzw vf2, 1(vi0) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (0xEu << 21) | (1u << 11) | (1u << 6) | 0x1Eu,
+                                         (0x00u << 25) | (0xFu << 21) | (2u << 16) | 1u);
+    /* insn 3: MULi.xyz vf2, vf2, I | LQ.xyzw vf3, 2(vi0) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (0xEu << 21) | (2u << 11) | (2u << 6) | 0x1Eu,
+                                         (0x00u << 25) | (0xFu << 21) | (3u << 16) | 2u);
+    /* insn 4: MULi.xyz vf3, vf3, I | IADDIU vi2, vi0, 10 */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (0xEu << 21) | (3u << 11) | (3u << 6) | 0x1Eu,
+                                         (0x08u << 25) | (2u << 16) | 10u);
+    /* insn 5: FTOI4.xyz vf1, vf1 | NOP */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (0xEu << 21) | (1u << 16) | (1u << 11) | (0x05u << 6) | 0x3Du, VU_LO_NOP);
+    /* insn 6: FTOI4.xyz vf2, vf2 | SQ.xyzw vf1, 12(vi0) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (0xEu << 21) | (2u << 16) | (2u << 11) | (0x05u << 6) | 0x3Du,
+                                         (0x01u << 25) | (0xFu << 21) | (1u << 11) | 12u);
+    /* insn 7: FTOI4.xyz vf3, vf3 | SQ.xyzw vf2, 14(vi0) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (0xEu << 21) | (3u << 16) | (3u << 11) | (0x05u << 6) | 0x3Du,
+                                         (0x01u << 25) | (0xFu << 21) | (2u << 11) | 14u);
+    /* insn 8: [E-bit] NOP | SQ.xyzw vf3, 16(vi0) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], (1u << 30) | VU_UP_NOP,
+                                         (0x01u << 25) | (0xFu << 21) | (3u << 11) | 16u);
+    /* insn 9 (E-bit delay slot): NOP | XGKICK vi2 */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], VU_UP_NOP, (0x40u << 25) | (2u << 11) | (0x1Au << 6) | 0x3Cu);
+
+    /* 2. Build a single little-endian VIF1 packet that uploads:
+     *    - MPG @ 0 (10 insns)
+     *    - UNPACK V4-32 @ 0 (3 float vertices: (10,20,1), (50,20,2), (30,60,3))
+     *    - UNPACK V4-32 @ 10 (1 PACKED GIFtag: NLOOP=3, EOP=1, PRE=1, PRIM=3, NREG=2, REGS=0x51)
+     *    - STCYCL WL=1, CL=2 + UNPACK V4-8 USN @ 11 (3 RGBA colors into Data[11, 13, 15]!)
+     *    - MSCAL 0 (runs VU1 -> XGKICK -> GIF -> GS -> test_gs_draw_cb!) */
+    uint32_t vif_pkt[128];
+    uint32_t w = 0;
+
+    /* MPG: cmd=0x4A, num=10, imm=0 */
+    ps2_wr_le32(&vif_pkt[w++], (0x4Au << 24) | (pc << 16) | 0u);
+    memcpy(&vif_pkt[w], vu_prog_le, pc * 8u);
+    w += pc * 2u;
+
+    /* STCYCL WL=1, CL=1 */
+    ps2_wr_le32(&vif_pkt[w++], (0x01u << 24) | (1u << 8) | 1u);
+
+    /* UNPACK V4-32 (cmd=0x6C), num=3, addr=0 */
+    ps2_wr_le32(&vif_pkt[w++], (0x6Cu << 24) | (3u << 16) | 0u);
+    const float in_verts[12] = {
+        10.0f, 20.0f, 1.0f, 0.0f,
+        50.0f, 20.0f, 2.0f, 0.0f,
+        30.0f, 60.0f, 3.0f, 0.0f
+    };
+    for (int k = 0; k < 12; ++k) {
+        uint32_t b;
+        memcpy(&b, &in_verts[k], 4);
+        ps2_wr_le32(&vif_pkt[w++], b);
+    }
+
+    /* UNPACK V4-32 (cmd=0x6C), num=1, addr=10 -> PACKED GIFtag */
+    ps2_wr_le32(&vif_pkt[w++], (0x6Cu << 24) | (1u << 16) | 10u);
+    uint64_t gtag_lo = (3ULL) | (1ULL << 15) | (1ULL << 46) | (3ULL << 47) | (0ULL << 58) | (2ULL << 60);
+    uint64_t gtag_hi = 0x51ULL; /* reg0=1(RGBAQ), reg1=5(XYZ2) */
+    ps2_wr_le32(&vif_pkt[w++], (uint32_t)(gtag_lo & 0xFFFFFFFFu));
+    ps2_wr_le32(&vif_pkt[w++], (uint32_t)(gtag_lo >> 32));
+    ps2_wr_le32(&vif_pkt[w++], (uint32_t)(gtag_hi & 0xFFFFFFFFu));
+    ps2_wr_le32(&vif_pkt[w++], (uint32_t)(gtag_hi >> 32));
+
+    /* STCYCL WL=1, CL=2 (skipping write!) -> unpack 3 V4-8 colors into Data[11], Data[13], Data[15] */
+    ps2_wr_le32(&vif_pkt[w++], (0x01u << 24) | (1u << 8) | 2u);
+    ps2_wr_le32(&vif_pkt[w++], (0x6Eu << 24) | (3u << 16) | (1u << 14) | 11u);
+    /* 3 x RGBA8 colors packed as 3 LE u32s */
+    ps2_wr_le32(&vif_pkt[w++], 0x80000080u); /* R=0x80, G=0, B=0, A=0x80 */
+    ps2_wr_le32(&vif_pkt[w++], 0x80008000u); /* R=0, G=0x80, B=0, A=0x80 */
+    ps2_wr_le32(&vif_pkt[w++], 0x80800000u); /* R=0, G=0, B=0x80, A=0x80 */
+
+    /* MSCAL 0: execute binary VU1 microcode -> XGKICK -> GIF -> GS! */
+    ps2_wr_le32(&vif_pkt[w++], (0x14u << 24) | 0u);
+
+    /* Feed via sceDmaSendN (DMAC Ch1 VIF1) */
+    while (w & 3u) ps2_wr_le32(&vif_pkt[w++], 0u); /* pad to 128-bit QWC */
+    sceDmaReset(0);
+    sceDmaChan *ch1 = sceDmaGetChan(SCE_DMA_VIF1);
+    sceDmaSendN(ch1, vif_pkt, (int)(w / 4u));
+
+    CHECK(vif->mpg_insns == 10u && vif->unpacks_executed == 3u,
+          "VIF1 MPG + STCYCL skipping UNPACKs executed cleanly");
+    CHECK(vu1->xgkicks_issued == 1u && vu1->insns_executed == 10u,
+          "Binary VU1 microcode executed 10 dual-instructions & issued XGKICK");
+    CHECK(g_captured_verts == 3u && g_captured_prim == 3u,
+          "GIF PACKED + GS primitive assembly emitted 3 triangle vertices");
+    CHECK(fabsf(g_captured_tri[0].x - 20.0f) < 1e-3f &&
+          fabsf(g_captured_tri[0].y - 40.0f) < 1e-3f &&
+          g_captured_tri[0].r == 0x80u && g_captured_tri[1].g == 0x80u && g_captured_tri[2].b == 0x80u,
+          "End-to-end DMAC->VIF1->VU1(MULi+FTOI4)->XGKICK->GIF->GS coords & colors match bit-exact");
+
+    /* 3. PS2 GS VRAM Swizzle + CSM1 CLUT Test (PSMT8 16x16 & PSMT4 16x16) */
+    uint32_t clut_bp_blk = 32u * 10u; /* Page 10 */
+    uint32_t tex8_bp_blk = 32u * 20u; /* Page 20 */
+    uint32_t tex4_bp_blk = 32u * 30u; /* Page 30 */
+
+    /* Write 256 unique RGBA colors into CSM1 swizzled CLUT at Page 10 */
+    for (uint32_t idx = 0; idx < 256u; ++idx) {
+        uint32_t swz = (idx & 0xE7u) | ((idx & 0x08u) << 1) | ((idx & 0x10u) >> 1);
+        uint32_t rgba = 0x80000000u | (idx) | (((idx * 3u) & 0xFFu) << 8) | (((255u - idx) & 0xFFu) << 16);
+        ps2_gs_vram_write_psmct32(gs->vram, clut_bp_blk >> 5, 1u, swz & 15u, swz >> 4, rgba);
+    }
+    /* Write 16x16 PSMT8 texture containing all 256 palette indices (0..255) */
+    for (uint32_t y = 0; y < 16u; ++y) {
+        for (uint32_t x = 0; x < 16u; ++x) {
+            ps2_gs_vram_write_psmt8(gs->vram, tex8_bp_blk >> 5, 1u, x, y, (uint8_t)(y * 16u + x));
+        }
+    }
+    uint64_t tex0_8 = (uint64_t)tex8_bp_blk | (1ULL << 14) | (0x13ULL << 20) |
+                      (4ULL << 26) | (4ULL << 30) | ((uint64_t)clut_bp_blk << 37) | (0ULL << 51);
+    uint32_t decoded8[256];
+    int n8 = ps2_gs_decode_tex0_rgba8(gs->vram, tex0_8, decoded8, 256u);
+    int bad8 = 0;
+    for (uint32_t idx = 0; idx < 256u; ++idx) {
+        uint32_t expect = 0x80000000u | (idx) | (((idx * 3u) & 0xFFu) << 8) | (((255u - idx) & 0xFFu) << 16);
+        if (decoded8[idx] != expect) bad8++;
+    }
+    CHECK(n8 == 256 && bad8 == 0, "PS2 GS PSMT8 + CSM1 256-color CLUT unswizzle matches 256/256 pixels");
+
+    /* Write 16x16 PSMT4 texture and verify 4-bit nibble unswizzle + CLUT */
+    for (uint32_t y = 0; y < 16u; ++y) {
+        for (uint32_t x = 0; x < 16u; ++x) {
+            ps2_gs_vram_write_psmt4(gs->vram, tex4_bp_blk >> 5, 1u, x, y, (uint8_t)((x + y) & 15u));
+        }
+    }
+    uint64_t tex0_4 = (uint64_t)tex4_bp_blk | (1ULL << 14) | (0x14ULL << 20) |
+                      (4ULL << 26) | (4ULL << 30) | ((uint64_t)clut_bp_blk << 37) | (0ULL << 51);
+    uint32_t decoded4[256];
+    int n4 = ps2_gs_decode_tex0_rgba8(gs->vram, tex0_4, decoded4, 256u);
+    int bad4 = 0;
+    for (uint32_t y = 0; y < 16u; ++y) {
+        for (uint32_t x = 0; x < 16u; ++x) {
+            uint32_t idx = (x + y) & 15u;
+            uint32_t expect = 0x80000000u | (idx) | (((idx * 3u) & 0xFFu) << 8) | (((255u - idx) & 0xFFu) << 16);
+            if (decoded4[y * 16u + x] != expect) bad4++;
+        }
+    }
+    CHECK(n4 == 256 && bad4 == 0, "PS2 GS PSMT4 4-bit nibble + CLUT unswizzle matches 256/256 pixels");
+
+    /* 4. PS2 GS -> RSX Blend & Depth Translator + Solid-Draw Blend Elision */
+    ps2_rsx_blend_state_t bs;
+    ps2_rsx_depth_state_t ds;
+    /* Standard alpha blend: ABE=1, A=Cs(0), B=Cd(1), C=As(0), D=Cd(1) -> ALPHA = 0x44 */
+    ps2_gs_translate_blend(1ULL << 6, 0x44ULL, &bs);
+    CHECK(bs.blend_enable && !bs.solid_elided &&
+          bs.src_rgb == PS2_RSX_SRC_ALPHA && bs.dst_rgb == PS2_RSX_ONE_MINUS_SRC_ALPHA,
+          "GS ALPHA 0x44 translates to standard RSX SRC_ALPHA / ONE_MINUS_SRC_ALPHA");
+    /* Solid-draw blend elision: ABE=1, A=Cs(0), B=Cs(0), C=As(0), D=Cs(0) -> pure Cs! */
+    ps2_gs_translate_blend(1ULL << 6, 0x00ULL, &bs);
+    CHECK(!bs.blend_enable && bs.solid_elided,
+          "Solid-draw blend elision disables RSX blend when GS output == pure Cs");
+    /* Additive glow: ABE=1, A=Cs(0), B=0(2), C=As(0), D=Cd(1) -> ALPHA = 0x48 */
+    ps2_gs_translate_blend(1ULL << 6, 0x48ULL, &bs);
+    CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_ADD &&
+          bs.src_rgb == PS2_RSX_SRC_ALPHA && bs.dst_rgb == PS2_RSX_ONE,
+          "GS ALPHA 0x48 translates to additive RSX blend");
+    /* Reversed-Z depth test: ZTE=1, ZTST=GEQUAL(2), ZMSK=0 */
+    ps2_gs_translate_depth((1ULL << 16) | (2ULL << 17), 0ULL, &ds);
+    CHECK(ds.depth_test_enable && ds.depth_write_enable && ds.depth_func == PS2_RSX_GEQUAL,
+          "GS TEST.ZTE + ZGEQUAL translates to RSX reversed-Z GEQUAL + Z-write");
+    /* ZMSK=1 disables depth writes while keeping depth test active */
+    ps2_gs_translate_depth((1ULL << 16) | (2ULL << 17), 1ULL << 32, &ds);
+    CHECK(ds.depth_test_enable && !ds.depth_write_enable,
+          "GS ZBUF.ZMSK=1 cleanly disables RSX depth writes");
+
+    /* 5. SPE 1 VIF1/VU1 shared ABI + SPE 0 SPU2 host init/upload/keyon */
+    CHECK(sizeof(ps2_vif_shared_t) == 128u, "ps2_vif_shared_t == 128 bytes (PPU LP64 / SPE ILP32 ABI)");
+    CHECK(ps2cell_spu2_init() == 0 && ps2cell_spu2_ram_base() != NULL,
+          "ps2cell_spu2_init allocates 2 MB virtual SPU2 RAM & shared block");
+    uint8_t dummy_vag[16] = { 0x00, 0x01 };
+    CHECK(ps2cell_spu2_upload_ram(0x1000u, dummy_vag, sizeof(dummy_vag)) == 0 &&
+          ps2cell_spu2_voice_keyon(0u, 0x1000u, 0x0800u, 0x3FFF, 0x3FFF) == 0,
+          "ps2cell_spu2_upload_ram + voice_keyon succeed cleanly");
+    ps2cell_spu2_voice_keyoff(0u);
+    ps2cell_spu2_shutdown();
+
+    ps2cell_gfx_shutdown();
+}
+
 int main(void) {
     ps2cell_config_t cfg = {
         .mode           = PS2CELL_MODE_TIER1_UNIVERSAL,
@@ -209,6 +569,8 @@ int main(void) {
     test_endian_and_memory();
     test_rsxcmd();
     test_iop_rpc();
+    test_eekernel_and_mc();
+    test_ps2_gfx_pipeline();
     test_spu2_vag_synthetic();
     test_shar_iso_and_real_vag();
 

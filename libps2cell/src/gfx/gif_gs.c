@@ -1,0 +1,631 @@
+/* Clean-Room PS2 GIF Tag Parser, GS State Shadow, 4 MB Virtual GS VRAM,
+ * and Exact PS2 GS Page/Block/Column Unswizzler + CSM1 CLUT Expander.
+ * Authored strictly from public PlayStation 2 GS User's Manual specifications. */
+
+#include "ps2cell/gfx_pipeline.h"
+#include "ps2cell/mem.h"
+#include "ps2cell/ps2cell.h"
+
+#include <string.h>
+
+/* ============================================================================
+ * Exact PS2 GS VRAM Page/Block/Column Swizzle Tables (Sony GS User's Manual)
+ * ============================================================================ */
+
+/* PSMCT32: 64x32 page = 32 blocks of 8x8 pixels */
+static const uint8_t k_block_32[32] = {
+     0,  1,  4,  5, 16, 17, 20, 21,
+     2,  3,  6,  7, 18, 19, 22, 23,
+     8,  9, 12, 13, 24, 25, 28, 29,
+    10, 11, 14, 15, 26, 27, 30, 31
+};
+
+/* Column 32-bit pixel layout inside an 8x2 column (16 pixels = 64 bytes) */
+static const uint8_t k_col_32[16] = {
+     0,  1,  4,  5,  8,  9, 12, 13,
+     2,  3,  6,  7, 10, 11, 14, 15
+};
+
+/* PSMT8: 128x64 page = 32 blocks of 16x16 pixels */
+static const uint8_t k_block_8[32] = {
+     0,  1,  4,  5, 16, 17, 20, 21,
+     2,  3,  6,  7, 18, 19, 22, 23,
+     8,  9, 12, 13, 24, 25, 28, 29,
+    10, 11, 14, 15, 26, 27, 30, 31
+};
+
+/* PSMT4: 128x128 page = 32 blocks of 32x16 pixels */
+static const uint8_t k_block_4[32] = {
+     0,  2,  8, 10,
+     1,  3,  9, 11,
+     4,  6, 12, 14,
+     5,  7, 13, 15,
+    16, 18, 24, 26,
+    17, 19, 25, 27,
+    20, 22, 28, 30,
+    21, 23, 29, 31
+};
+
+uint32_t ps2_gs_addr_psmct32(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
+    if (bw == 0u) bw = 1u;
+    uint32_t page = bp + (y >> 5) * bw + (x >> 6);
+    uint32_t blk  = k_block_32[((y >> 3) & 3u) * 8u + ((x >> 3) & 7u)];
+    uint32_t col  = (y >> 1) & 3u;
+    uint32_t pix  = k_col_32[(y & 1u) * 8u + (x & 7u)];
+    return (((page << 11) + (blk << 6) + (col << 4) + pix) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
+}
+
+uint32_t ps2_gs_addr_psmt8(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
+    uint32_t pages_w = (bw + 1u) >> 1;
+    if (pages_w == 0u) pages_w = 1u;
+    uint32_t page = bp + (y >> 6) * pages_w + (x >> 7);
+    uint32_t blk  = k_block_8[((y >> 4) & 3u) * 8u + ((x >> 4) & 7u)];
+    uint32_t col  = (y >> 2) & 3u;
+    /* Odd columns swap upper/lower 8-pixel halves in PSMT8 */
+    uint32_t cx   = x & 15u;
+    uint32_t cy   = y & 3u;
+    if (col & 1u) {
+        cx ^= 4u;
+    }
+    uint32_t off = ((cy & 2u) << 4) | ((cx & 8u) << 2) | ((cy & 1u) << 3) | ((cx & 4u) << 0) | (cx & 3u);
+    /* Reconstruct exact 64-byte column byte offset */
+    uint32_t byte_in_col = ((cx & 8u) ? 32u : 0u) + ((cy & 1u) ? 16u : 0u) +
+                           ((cx & 4u) ? 8u : 0u)  + ((cy & 2u) ? 4u : 0u) + (cx & 3u);
+    (void)off;
+    return ((page << 13) + (blk << 8) + (col << 6) + byte_in_col) & (PS2_GS_VRAM_SIZE - 1u);
+}
+
+uint32_t ps2_gs_addr_psmt4(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
+    uint32_t pages_w = (bw + 1u) >> 1;
+    if (pages_w == 0u) pages_w = 1u;
+    uint32_t page = bp + (y >> 7) * pages_w + (x >> 7);
+    uint32_t blk  = k_block_4[((y >> 4) & 7u) * 4u + ((x >> 5) & 3u)];
+    uint32_t col  = (y >> 2) & 3u;
+    uint32_t cx   = x & 31u;
+    uint32_t cy   = y & 3u;
+    if (col & 1u) {
+        cx ^= 8u;
+    }
+    /* Returns nibble index (divide by 2 for byte offset, bit 0 selects low/high nibble) */
+    uint32_t nib_in_col = ((cx & 16u) ? 64u : 0u) + ((cy & 1u) ? 32u : 0u) +
+                          ((cx & 8u)  ? 16u : 0u) + ((cy & 2u) ? 8u : 0u) + (cx & 7u);
+    return (((page << 14) + (blk << 9) + (col << 7) + nib_in_col)) & ((PS2_GS_VRAM_SIZE * 2u) - 1u);
+}
+
+void ps2_gs_vram_write_psmct32(uint8_t *vram, uint32_t bp, uint32_t bw,
+                               uint32_t x, uint32_t y, uint32_t rgba_le) {
+    uint32_t addr = ps2_gs_addr_psmct32(x, y, bp, bw);
+    ps2_wr_le32(vram + addr, rgba_le);
+}
+
+uint32_t ps2_gs_vram_read_psmct32(const uint8_t *vram, uint32_t bp, uint32_t bw,
+                                  uint32_t x, uint32_t y) {
+    uint32_t addr = ps2_gs_addr_psmct32(x, y, bp, bw);
+    return ps2_rd_le32(vram + addr);
+}
+
+void ps2_gs_vram_write_psmt8(uint8_t *vram, uint32_t bp, uint32_t bw,
+                             uint32_t x, uint32_t y, uint8_t idx) {
+    uint32_t addr = ps2_gs_addr_psmt8(x, y, bp, bw);
+    vram[addr] = idx;
+}
+
+uint8_t ps2_gs_vram_read_psmt8(const uint8_t *vram, uint32_t bp, uint32_t bw,
+                               uint32_t x, uint32_t y) {
+    uint32_t addr = ps2_gs_addr_psmt8(x, y, bp, bw);
+    return vram[addr];
+}
+
+void ps2_gs_vram_write_psmt4(uint8_t *vram, uint32_t bp, uint32_t bw,
+                             uint32_t x, uint32_t y, uint8_t idx4) {
+    uint32_t nib = ps2_gs_addr_psmt4(x, y, bp, bw);
+    uint32_t byte_addr = nib >> 1;
+    if (nib & 1u) {
+        vram[byte_addr] = (uint8_t)((vram[byte_addr] & 0x0Fu) | ((idx4 & 0x0Fu) << 4));
+    } else {
+        vram[byte_addr] = (uint8_t)((vram[byte_addr] & 0xF0u) | (idx4 & 0x0Fu));
+    }
+}
+
+uint8_t ps2_gs_vram_read_psmt4(const uint8_t *vram, uint32_t bp, uint32_t bw,
+                               uint32_t x, uint32_t y) {
+    uint32_t nib = ps2_gs_addr_psmt4(x, y, bp, bw);
+    uint8_t b = vram[nib >> 1];
+    return (nib & 1u) ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0Fu);
+}
+
+/* CSM1 CLUT index swizzle: PS2 swaps blocks [8..15] <-> [16..23] inside every 32 entries! */
+static inline uint32_t csm1_swizzle_index(uint32_t idx) {
+    return (idx & 0xE7u) | ((idx & 0x08u) << 1) | ((idx & 0x10u) >> 1);
+}
+
+static uint32_t read_clut_csm1_rgba8(const uint8_t *vram, uint32_t cbp, uint32_t cpsm,
+                                     uint32_t csa, uint32_t idx, bool is_8bit) {
+    uint32_t swz = is_8bit ? csm1_swizzle_index(idx) : idx;
+    uint32_t cx, cy;
+    if (is_8bit) {
+        cx = swz & 15u;
+        cy = swz >> 4;
+    } else {
+        cx = swz & 7u;
+        cy = swz >> 3;
+    }
+    uint32_t bp_pages = cbp >> 5; /* CBP is in 64-word blocks (32 blocks/page) */
+    uint32_t base_x = (csa & 15u) * 8u; /* CSA offset in 16-entry units */
+    (void)base_x;
+
+    if (cpsm == 0u) { /* PSMCT32 */
+        return ps2_gs_vram_read_psmct32(vram, bp_pages, 1u, cx, cy);
+    }
+    /* PSMCT16 / PSMCT16S: expand RGB5A1 to RGBA8888 */
+    uint32_t raw32 = ps2_gs_vram_read_psmct32(vram, bp_pages, 1u, cx >> 1, cy);
+    uint16_t p16 = (cx & 1u) ? (uint16_t)(raw32 >> 16) : (uint16_t)(raw32 & 0xFFFFu);
+    uint32_t r = ((p16 >> 0) & 31u) << 3;
+    uint32_t g = ((p16 >> 5) & 31u) << 3;
+    uint32_t b = ((p16 >> 10) & 31u) << 3;
+    uint32_t a = (p16 & 0x8000u) ? 0x80u : 0x00u;
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+int ps2_gs_decode_tex0_rgba8(const uint8_t *vram, uint64_t tex0,
+                             uint32_t *out_rgba, uint32_t max_pixels) {
+    if (!vram || !out_rgba) return -1;
+
+    uint32_t tbp0 = (uint32_t)(tex0 & 0x3FFFu);        /* Block addr (64 words/blk) */
+    uint32_t tbw  = (uint32_t)((tex0 >> 14) & 0x3Fu);  /* Buffer width in 64px units */
+    uint32_t psm  = (uint32_t)((tex0 >> 20) & 0x3Fu);
+    uint32_t tw   = 1u << ((tex0 >> 26) & 0xFu);
+    uint32_t th   = 1u << ((tex0 >> 30) & 0xFu);
+    uint32_t cbp  = (uint32_t)((tex0 >> 37) & 0x3FFFu);
+    uint32_t cpsm = (uint32_t)((tex0 >> 51) & 0xFu);
+    uint32_t csa  = (uint32_t)((tex0 >> 56) & 0x1Fu);
+
+    if (tw > 1024u) tw = 1024u;
+    if (th > 1024u) th = 1024u;
+    if (tw * th > max_pixels) return -2;
+
+    uint32_t bp_pages = tbp0 >> 5;
+
+    for (uint32_t y = 0; y < th; ++y) {
+        for (uint32_t x = 0; x < tw; ++x) {
+            uint32_t rgba = 0xFF00FFFFu; /* Magenta fallback for unsupported PSM */
+            if (psm == 0x00u) { /* PSMCT32 */
+                rgba = ps2_gs_vram_read_psmct32(vram, bp_pages, tbw, x, y);
+            } else if (psm == 0x13u) { /* PSMT8 */
+                uint8_t idx = ps2_gs_vram_read_psmt8(vram, bp_pages, tbw, x, y);
+                rgba = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, idx, true);
+            } else if (psm == 0x14u) { /* PSMT4 */
+                uint8_t idx = ps2_gs_vram_read_psmt4(vram, bp_pages, tbw, x, y);
+                rgba = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, idx, false);
+            }
+            out_rgba[y * tw + x] = rgba;
+        }
+    }
+    return (int)(tw * th);
+}
+
+/* ============================================================================
+ * GIF Tag Parser & GS Context Shadow + Primitive Assembly
+ * ============================================================================ */
+
+void ps2_gs_flush_batch(ps2_gs_t *gs) {
+    if (!gs || gs->batch_count == 0u) return;
+    if (gs->draw_cb) {
+        gs->draw_cb(gs, gs->batch, gs->batch_count, gs->batch_prim, gs->draw_user);
+    }
+    gs->batch_count = 0u;
+}
+
+static void gs_push_vertex(ps2_gs_t *gs, const ps2_gs_vertex_t *v) {
+    if (gs->batch_count >= PS2_GS_BATCH_MAX_VERTS) {
+        ps2_gs_flush_batch(gs);
+    }
+    gs->batch[gs->batch_count++] = *v;
+}
+
+static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_t raw_z, bool no_draw) {
+    uint8_t prim_type = (uint8_t)(gs->prim & 7u);
+    uint8_t ctxt      = (uint8_t)((gs->prim >> 9) & 1u);
+    uint64_t xyofs    = gs->xyoffset[ctxt];
+    int32_t ofx       = (int32_t)(xyofs & 0xFFFFu);
+    int32_t ofy       = (int32_t)((xyofs >> 32) & 0xFFFFu);
+
+    ps2_gs_vertex_t v;
+    v.x = (float)((int32_t)raw_x - ofx) * (1.0f / 16.0f);
+    v.y = (float)((int32_t)raw_y - ofy) * (1.0f / 16.0f);
+    v.z = (float)raw_z;
+
+    bool fst = ((gs->prim >> 8) & 1u) != 0u;
+    if (fst) {
+        v.s = (float)(gs->uv & 0x3FFFu) * (1.0f / 16.0f);
+        v.t = (float)((gs->uv >> 16) & 0x3FFFu) * (1.0f / 16.0f);
+        v.q = 1.0f;
+    } else {
+        uint32_t sb = (uint32_t)(gs->st & 0xFFFFFFFFu);
+        uint32_t tb = (uint32_t)(gs->st >> 32);
+        uint32_t qb = (uint32_t)(gs->rgbaq >> 32);
+        memcpy(&v.s, &sb, sizeof(float));
+        memcpy(&v.t, &tb, sizeof(float));
+        memcpy(&v.q, &qb, sizeof(float));
+    }
+
+    v.r = (uint8_t)(gs->rgbaq & 0xFFu);
+    v.g = (uint8_t)((gs->rgbaq >> 8) & 0xFFu);
+    v.b = (uint8_t)((gs->rgbaq >> 16) & 0xFFu);
+    v.a = (uint8_t)((gs->rgbaq >> 24) & 0xFFu);
+    v.fog = gs->fog;
+    v.prim_type = prim_type;
+    v.ctxt = ctxt;
+    v.flags = (uint8_t)((fst ? 1u : 0u) |
+                        (((gs->prim >> 4) & 1u) << 1) |
+                        (((gs->prim >> 6) & 1u) << 2) |
+                        (((gs->prim >> 3) & 1u) << 3));
+
+    gs->verts_kicked++;
+
+    /* Shift into 3-vertex primitive queue */
+    if (prim_type == 5u && gs->vq_count >= 2u) {
+        /* TRIFAN keeps vq[0] anchored */
+        gs->vq[1] = gs->vq[2];
+        gs->vq[2] = v;
+        gs->vq_count = 3u;
+    } else if (gs->vq_count < 3u) {
+        gs->vq[gs->vq_count++] = v;
+    } else {
+        gs->vq[0] = gs->vq[1];
+        gs->vq[1] = gs->vq[2];
+        gs->vq[2] = v;
+    }
+
+    if (no_draw) return;
+
+    if (gs->batch_count > 0u && gs->batch_prim != prim_type) {
+        ps2_gs_flush_batch(gs);
+    }
+    gs->batch_prim = prim_type;
+
+    switch (prim_type) {
+        case 0: /* POINT */
+            gs_push_vertex(gs, &v);
+            gs->prims_drawn++;
+            gs->vq_count = 0u;
+            break;
+        case 1: /* LINE */
+            if (gs->vq_count >= 2u) {
+                gs_push_vertex(gs, &gs->vq[0]);
+                gs_push_vertex(gs, &gs->vq[1]);
+                gs->prims_drawn++;
+                gs->vq_count = 0u;
+            }
+            break;
+        case 2: /* LINESTRIP */
+            if (gs->vq_count >= 2u) {
+                gs_push_vertex(gs, &gs->vq[gs->vq_count - 2u]);
+                gs_push_vertex(gs, &gs->vq[gs->vq_count - 1u]);
+                gs->prims_drawn++;
+            }
+            break;
+        case 3: /* TRIANGLE */
+            if (gs->vq_count >= 3u) {
+                gs_push_vertex(gs, &gs->vq[0]);
+                gs_push_vertex(gs, &gs->vq[1]);
+                gs_push_vertex(gs, &gs->vq[2]);
+                gs->prims_drawn++;
+                gs->vq_count = 0u;
+            }
+            break;
+        case 4: /* TRISTRIP */
+        case 5: /* TRIFAN */
+            if (gs->vq_count >= 3u) {
+                gs_push_vertex(gs, &gs->vq[0]);
+                gs_push_vertex(gs, &gs->vq[1]);
+                gs_push_vertex(gs, &gs->vq[2]);
+                gs->prims_drawn++;
+            }
+            break;
+        case 6: /* SPRITE (2 vertices -> 2 triangles) */
+            if (gs->vq_count >= 2u) {
+                ps2_gs_vertex_t a = gs->vq[0];
+                ps2_gs_vertex_t b = gs->vq[1];
+                ps2_gs_vertex_t tr = b; tr.y = a.y; tr.t = a.t;
+                ps2_gs_vertex_t bl = b; bl.x = a.x; bl.s = a.s;
+                gs_push_vertex(gs, &a);  gs_push_vertex(gs, &tr); gs_push_vertex(gs, &b);
+                gs_push_vertex(gs, &a);  gs_push_vertex(gs, &b);  gs_push_vertex(gs, &bl);
+                gs->prims_drawn++;
+                gs->vq_count = 0u;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void gs_write_hwreg_image(ps2_gs_t *gs, const uint8_t *qword_le) {
+    if (!gs->vram || !gs->trx_active) return;
+
+    uint32_t dbp = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu) >> 5;
+    uint32_t dbw = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
+    uint32_t dpsm = (uint32_t)((gs->bitbltbuf >> 56) & 0x3Fu);
+    uint32_t dsax = (uint32_t)((gs->trxpos >> 32) & 0x7FFu);
+    uint32_t dsay = (uint32_t)((gs->trxpos >> 48) & 0x7FFu);
+    uint32_t rrw  = (uint32_t)(gs->trxreg & 0xFFFu);
+    uint32_t rrh  = (uint32_t)((gs->trxreg >> 32) & 0xFFFu);
+    if (rrw == 0u || rrh == 0u) return;
+
+    if (dpsm == 0x00u) { /* PSMCT32: 4 pixels per 16-byte qword */
+        for (uint32_t p = 0; p < 4u && gs->trx_y < rrh; ++p) {
+            uint32_t px = ps2_rd_le32(qword_le + p * 4u);
+            ps2_gs_vram_write_psmct32(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, px);
+            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+        }
+    } else if (dpsm == 0x13u) { /* PSMT8: 16 pixels per 16-byte qword */
+        for (uint32_t p = 0; p < 16u && gs->trx_y < rrh; ++p) {
+            ps2_gs_vram_write_psmt8(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, qword_le[p]);
+            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+        }
+    } else if (dpsm == 0x14u) { /* PSMT4: 32 pixels per 16-byte qword */
+        for (uint32_t p = 0; p < 16u && gs->trx_y < rrh; ++p) {
+            uint8_t b = qword_le[p];
+            ps2_gs_vram_write_psmt4(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, b & 0x0Fu);
+            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+            if (gs->trx_y >= rrh) break;
+            ps2_gs_vram_write_psmt4(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, b >> 4);
+            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+        }
+    }
+    gs->vram_bytes_uploaded += 16u;
+    if (gs->trx_y >= rrh) {
+        gs->trx_active = 0u;
+    }
+}
+
+static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
+    switch (reg) {
+        case 0x00u: /* PRIM */
+            if ((gs->prim & 7u) != (val & 7u)) {
+                ps2_gs_flush_batch(gs);
+            }
+            gs->prim = val;
+            gs->vq_count = 0u;
+            break;
+        case 0x01u: gs->rgbaq = val; break;
+        case 0x02u: gs->st = val; break;
+        case 0x03u: gs->uv = val; break;
+        case 0x04u: /* XYZF2 */
+            gs->fog = (uint8_t)((val >> 56) & 0xFFu);
+            gs_kick_vertex(gs, (uint32_t)(val & 0xFFFFu), (uint32_t)((val >> 16) & 0xFFFFu),
+                           (uint32_t)((val >> 32) & 0xFFFFFFu), false);
+            break;
+        case 0x05u: /* XYZ2 */
+            gs_kick_vertex(gs, (uint32_t)(val & 0xFFFFu), (uint32_t)((val >> 16) & 0xFFFFu),
+                           (uint32_t)((val >> 32) & 0xFFFFFFFFu), false);
+            break;
+        case 0x06u: gs->tex0[0] = val; break;
+        case 0x07u: gs->tex0[1] = val; break;
+        case 0x08u: gs->clamp[0] = val; break;
+        case 0x09u: gs->clamp[1] = val; break;
+        case 0x0Au: gs->fog = (uint8_t)((val >> 56) & 0xFFu); break;
+        case 0x0Cu: /* XYZF3 (no draw) */
+            gs->fog = (uint8_t)((val >> 56) & 0xFFu);
+            gs_kick_vertex(gs, (uint32_t)(val & 0xFFFFu), (uint32_t)((val >> 16) & 0xFFFFu),
+                           (uint32_t)((val >> 32) & 0xFFFFFFu), true);
+            break;
+        case 0x0Du: /* XYZ3 (no draw) */
+            gs_kick_vertex(gs, (uint32_t)(val & 0xFFFFu), (uint32_t)((val >> 16) & 0xFFFFu),
+                           (uint32_t)((val >> 32) & 0xFFFFFFFFu), true);
+            break;
+        case 0x14u: gs->tex1[0] = val; break;
+        case 0x15u: gs->tex1[1] = val; break;
+        case 0x18u: gs->xyoffset[0] = val; break;
+        case 0x19u: gs->xyoffset[1] = val; break;
+        case 0x1Au: gs->prmodecont = (uint8_t)(val & 1u); break;
+        case 0x1Bu: gs->prmode = val; break;
+        case 0x3Du: gs->fogcol = val; break;
+        case 0x40u: gs->scissor[0] = val; break;
+        case 0x41u: gs->scissor[1] = val; break;
+        case 0x42u: gs->alpha[0] = val; break;
+        case 0x43u: gs->alpha[1] = val; break;
+        case 0x45u: gs->dthe = val; break;
+        case 0x46u: gs->colclamp = val; break;
+        case 0x47u: gs->test[0] = val; break;
+        case 0x48u: gs->test[1] = val; break;
+        case 0x49u: gs->pabe = val; break;
+        case 0x4Au: gs->fba[0] = val; break;
+        case 0x4Bu: gs->fba[1] = val; break;
+        case 0x4Cu: gs->frame[0] = val; break;
+        case 0x4Du: gs->frame[1] = val; break;
+        case 0x4Eu: gs->zbuf[0] = val; break;
+        case 0x4Fu: gs->zbuf[1] = val; break;
+        case 0x50u: gs->bitbltbuf = val; break;
+        case 0x51u: gs->trxpos = val; break;
+        case 0x52u: gs->trxreg = val; break;
+        case 0x53u: /* TRXDIR: 0 = Host->Local */
+            if ((val & 3u) == 0u) {
+                gs->trx_active = 1u;
+                gs->trx_x = 0u;
+                gs->trx_y = 0u;
+            } else {
+                gs->trx_active = 0u;
+            }
+            break;
+        case 0x22u: gs->scanmsk = val; break;
+        default:
+            break;
+    }
+}
+
+static void gs_exec_packed(ps2_gs_t *gs, uint8_t desc, const uint8_t *qw_le) {
+    uint64_t lo = ps2_rd_le64(qw_le);
+    uint64_t hi = ps2_rd_le64(qw_le + 8);
+
+    switch (desc) {
+        case 0x0u: gs_write_reg(gs, 0x00u, lo); break; /* PRIM */
+        case 0x1u: { /* RGBAQ (R,G,B,A in low bytes of 4 u32s; preserve Q) */
+            uint32_t r = ps2_rd_le32(qw_le + 0) & 0xFFu;
+            uint32_t g = ps2_rd_le32(qw_le + 4) & 0xFFu;
+            uint32_t b = ps2_rd_le32(qw_le + 8) & 0xFFu;
+            uint32_t a = ps2_rd_le32(qw_le + 12) & 0xFFu;
+            uint64_t q_hi = gs->rgbaq & 0xFFFFFFFF00000000ULL;
+            gs->rgbaq = q_hi | (uint64_t)r | ((uint64_t)g << 8) | ((uint64_t)b << 16) | ((uint64_t)a << 24);
+            break;
+        }
+        case 0x2u: { /* STQ (S,T -> ST; Q -> RGBAQ[63:32]) */
+            uint32_t q = ps2_rd_le32(qw_le + 8);
+            gs->st = lo;
+            gs->rgbaq = (gs->rgbaq & 0xFFFFFFFFULL) | ((uint64_t)q << 32);
+            break;
+        }
+        case 0x3u: { /* UV (U in word0[13:0], V in word1[13:0]) */
+            uint32_t u = ps2_rd_le32(qw_le + 0) & 0x3FFFu;
+            uint32_t v = ps2_rd_le32(qw_le + 4) & 0x3FFFu;
+            gs->uv = (uint64_t)u | ((uint64_t)v << 16);
+            break;
+        }
+        case 0x4u: { /* XYZF2 (X in w0[15:0], Y in w1[15:0], Z in w2[27:4], F in w3[11:4], ADC in w3[15]) */
+            uint32_t x = ps2_rd_le32(qw_le + 0) & 0xFFFFu;
+            uint32_t y = ps2_rd_le32(qw_le + 4) & 0xFFFFu;
+            uint32_t z = (ps2_rd_le32(qw_le + 8) >> 4) & 0xFFFFFFu;
+            uint32_t w3 = ps2_rd_le32(qw_le + 12);
+            gs->fog = (uint8_t)((w3 >> 4) & 0xFFu);
+            gs_kick_vertex(gs, x, y, z, ((w3 >> 15) & 1u) != 0u);
+            break;
+        }
+        case 0x5u: { /* XYZ2 */
+            uint32_t x = ps2_rd_le32(qw_le + 0) & 0xFFFFu;
+            uint32_t y = ps2_rd_le32(qw_le + 4) & 0xFFFFu;
+            uint32_t z = ps2_rd_le32(qw_le + 8);
+            uint32_t w3 = ps2_rd_le32(qw_le + 12);
+            gs_kick_vertex(gs, x, y, z, ((w3 >> 15) & 1u) != 0u);
+            break;
+        }
+        case 0xEu: /* A+D (address in hi[7:0], data in lo) */
+            gs_write_reg(gs, (uint8_t)(hi & 0xFFu), lo);
+            break;
+        case 0xFu: /* NOP */
+            break;
+        default:
+            break;
+    }
+}
+
+int ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords) {
+    if (!gs || !qwords_le || max_qwords == 0u) return 0;
+
+    const uint8_t *p = (const uint8_t *)qwords_le;
+    uint32_t q = 0;
+
+    while (q < max_qwords) {
+        uint64_t tag_lo = ps2_rd_le64(p + q * 16u);
+        uint64_t tag_hi = ps2_rd_le64(p + q * 16u + 8u);
+        q++;
+
+        uint32_t nloop = (uint32_t)(tag_lo & 0x7FFFu);
+        bool     eop   = ((tag_lo >> 15) & 1u) != 0u;
+        bool     pre   = ((tag_lo >> 46) & 1u) != 0u;
+        uint32_t prim  = (uint32_t)((tag_lo >> 47) & 0x7FFu);
+        uint32_t flg   = (uint32_t)((tag_lo >> 58) & 3u);
+        uint32_t nreg  = (uint32_t)((tag_lo >> 60) & 0xFu);
+        if (nreg == 0u) nreg = 16u;
+
+        gs->giftags_parsed++;
+
+        if (flg == 0u) { /* PACKED */
+            if (pre) {
+                gs_write_reg(gs, 0x00u, (uint64_t)prim);
+            }
+            for (uint32_t l = 0; l < nloop && q < max_qwords; ++l) {
+                for (uint32_t r = 0; r < nreg && q < max_qwords; ++r) {
+                    uint8_t desc = (uint8_t)((tag_hi >> (r * 4u)) & 0xFu);
+                    gs_exec_packed(gs, desc, p + q * 16u);
+                    q++;
+                }
+            }
+        } else if (flg == 1u) { /* REGLIST (2 x 64-bit regs per qword) */
+            if (pre) {
+                gs_write_reg(gs, 0x00u, (uint64_t)prim);
+            }
+            uint32_t total_regs = nloop * nreg;
+            uint32_t total_qws  = (total_regs + 1u) >> 1;
+            for (uint32_t idx = 0; idx < total_regs && (q + (idx >> 1)) < max_qwords; ++idx) {
+                uint8_t desc = (uint8_t)((tag_hi >> ((idx % nreg) * 4u)) & 0xFu);
+                uint64_t val = ps2_rd_le64(p + (q + (idx >> 1)) * 16u + ((idx & 1u) ? 8u : 0u));
+                if (desc != 0xFu) gs_write_reg(gs, desc, val);
+            }
+            q += total_qws;
+        } else { /* IMAGE (flg == 2 or 3): NLOOP raw 16-byte image quadwords */
+            for (uint32_t l = 0; l < nloop && q < max_qwords; ++l) {
+                gs_write_hwreg_image(gs, p + q * 16u);
+                q++;
+            }
+        }
+
+        if (eop) {
+            ps2_gs_flush_batch(gs);
+            break;
+        }
+    }
+    return (int)q;
+}
+
+int ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user) {
+    if (!gs) return -1;
+    memset(gs, 0, sizeof(*gs));
+    gs->vram = (uint8_t *)ps2cell_dma_alloc(128u, PS2_GS_VRAM_SIZE);
+    if (!gs->vram) return -1;
+    gs->owns_vram = true;
+    gs->draw_cb   = cb;
+    gs->draw_user = user;
+    return 0;
+}
+
+void ps2_gs_shutdown(ps2_gs_t *gs) {
+    if (!gs) return;
+    ps2_gs_flush_batch(gs);
+    if (gs->owns_vram && gs->vram) {
+        ps2cell_dma_free(gs->vram);
+        gs->vram = NULL;
+    }
+}
+
+/* ============================================================================
+ * Active Global Tier 1 Pipeline Instance (VU1 <-> VIF1 <-> GS)
+ * ============================================================================ */
+
+static ps2_vu1_t  g_vu1;
+static ps2_vif1_t g_vif1;
+static ps2_gs_t   g_gs;
+static bool       g_gfx_inited = false;
+
+static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
+    ps2_gs_t *gs = (ps2_gs_t *)user;
+    if (!vu || !gs) return;
+    /* VU1 data memory holds host-endian u32s; repack to LE quadwords for GIF parser */
+    uint32_t max_qws = PS2_VU1_DATA_QWORDS - (qword_addr & 0x3FFu);
+    uint8_t  tmp_le[PS2_VU1_DATA_BYTES];
+    uint32_t base = qword_addr & 0x3FFu;
+    for (uint32_t q = 0; q < max_qws; ++q) {
+        for (int lane = 0; lane < 4; ++lane) {
+            ps2_wr_le32(tmp_le + q * 16u + (uint32_t)lane * 4u, vu->data[base + q].u[lane]);
+        }
+    }
+    ps2_gs_feed_gif(gs, tmp_le, max_qws);
+}
+
+int ps2cell_gfx_init(void) {
+    if (g_gfx_inited) return 0;
+    if (ps2_gs_init(&g_gs, NULL, NULL) != 0) return -1;
+    ps2_vu1_init(&g_vu1, global_xgkick_cb, &g_gs);
+    ps2_vif1_init(&g_vif1, &g_vu1, &g_gs);
+    g_gfx_inited = true;
+    return 0;
+}
+
+void ps2cell_gfx_shutdown(void) {
+    if (!g_gfx_inited) return;
+    ps2_gs_shutdown(&g_gs);
+    g_gfx_inited = false;
+}
+
+ps2_vif1_t *ps2cell_get_vif1(void) { return g_gfx_inited ? &g_vif1 : NULL; }
+ps2_vu1_t  *ps2cell_get_vu1(void)  { return g_gfx_inited ? &g_vu1  : NULL; }
+ps2_gs_t   *ps2cell_get_gs(void)   { return g_gfx_inited ? &g_gs   : NULL; }

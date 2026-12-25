@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/systime.h>
+#include <sysmodule/sysmodule.h>
 #include <sysutil/sysutil.h>
 #include <unistd.h>
 
@@ -25,6 +26,8 @@
 static volatile bool g_exit_requested = false;
 static int           g_udp_fd = -1;
 static struct sockaddr_in g_udp_dst;
+static FILE         *g_log_file = NULL;
+static bool          g_pad_press_set[4] = { false, false, false, false };
 
 static void sysutil_event_cb(u64 status, u64 param, void *usrdata) {
     (void)param;
@@ -56,6 +59,7 @@ static void udp_init(const char *host, uint16_t port) {
     if (!host || port == 0) {
         return;
     }
+    sysModuleLoad(SYSMODULE_NET);
     if (netInitialize() != 0) {
         return;
     }
@@ -77,6 +81,7 @@ int ps2cell_init(const ps2cell_config_t *cfg) {
     g_exit_requested = false;
     sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, sysutil_event_cb, NULL);
 
+    g_log_file = fopen("/dev_hdd0/tmp/ps2cell.log", "w");
     if (cfg && cfg->udp_log_host && cfg->udp_log_port) {
         udp_init(cfg->udp_log_host, cfg->udp_log_port);
     }
@@ -88,10 +93,7 @@ int ps2cell_init(const ps2cell_config_t *cfg) {
     }
     ps2cell_iop_init();
     ioPadInit(4);
-    for (int p = 0; p < 4; ++p) {
-        /* Enable all 12 pressure-sensitive DualShock 3 analog buttons (1:1 DS2 match) */
-        ioPadSetPressMode(p, 1);
-    }
+    memset(g_pad_press_set, 0, sizeof(g_pad_press_set));
 
     if (cfg && cfg->iso_path) {
         if (ps2cell_cdvd_mount_iso(cfg->iso_path) != 0) {
@@ -103,11 +105,18 @@ int ps2cell_init(const ps2cell_config_t *cfg) {
     return 0;
 }
 
+extern void ps2cell_kernel_shutdown(void);
+
 void ps2cell_shutdown(void) {
+    ps2cell_kernel_shutdown();
     ioPadEnd();
     ps2cell_cdvd_unmount();
     ps2cell_iop_shutdown();
     ps2cell_mem_shutdown();
+    if (g_log_file) {
+        fclose(g_log_file);
+        g_log_file = NULL;
+    }
     if (g_udp_fd >= 0) {
         netClose(g_udp_fd);
         g_udp_fd = -1;
@@ -135,6 +144,10 @@ void ps2cell_log(const char *fmt, ...) {
     }
     fwrite(buf, 1, (size_t)n, stdout);
     fflush(stdout);
+    if (g_log_file) {
+        fwrite(buf, 1, (size_t)n, g_log_file);
+        fflush(g_log_file);
+    }
     if (g_udp_fd >= 0) {
         sendto(g_udp_fd, buf, (size_t)n, 0,
                (const struct sockaddr *)&g_udp_dst, sizeof(g_udp_dst));
@@ -149,14 +162,39 @@ void FlushCache(int op) {
     __asm__ volatile("lwsync" ::: "memory");
 }
 
-int scePadInit(int mode) {
-    (void)mode;
+int scePadInit(int mode) { (void)mode; return 1; }
+int scePadEnd(void) { return 1; }
+int scePadPortOpen(int port, int slot, void *data) { (void)port;(void)slot;(void)data; return 1; }
+int scePadPortClose(int port, int slot) { (void)port;(void)slot; return 1; }
+int scePadGetSlotMax(int port) { (void)port; return 1; }
+int scePadGetReqState(int port, int slot) { (void)port;(void)slot; return scePadReqStateComplete; }
+int scePadInfoMode(int port, int slot, int term, int offs) {
+    (void)port;(void)slot;(void)offs;
+    if (term == InfoModeCurID || term == InfoModeCurExID) return 7; /* DualShock 2 */
     return 1;
 }
-
-int scePadEnd(void) {
+int scePadSetMainMode(int port, int slot, int offs, int lock) { (void)port;(void)slot;(void)offs;(void)lock; return 1; }
+int scePadInfoAct(int port, int slot, int actno, int term) { (void)port;(void)slot;(void)actno;(void)term; return 1; }
+int scePadSetActAlign(int port, int slot, const unsigned char *data) { (void)port;(void)slot;(void)data; return 1; }
+int scePadSetActDirect(int port, int slot, const unsigned char *data) {
+    (void)slot;
+    if (!data || port < 0 || port >= 4) return 0;
+    padActParam act;
+    memset(&act, 0, sizeof(act));
+    act.small_motor = data[0] ? 1 : 0;
+    act.large_motor = data[1];
+    ioPadSetActDirect(port, &act);
     return 1;
 }
+int scePadInfoPressMode(int port, int slot) { (void)port;(void)slot; return 1; }
+int scePadEnterPressMode(int port, int slot) {
+    (void)slot;
+    if (port >= 0 && port < 4) ioPadSetPressMode(port, 1);
+    return 1;
+}
+int scePadExitPressMode(int port, int slot) { (void)port;(void)slot; return 1; }
+int sceMtapPortOpen(int port) { (void)port; return 1; }
+int sceMtapPortClose(int port) { (void)port; return 1; }
 
 int scePadGetState(int port, int slot) {
     (void)slot;
@@ -175,6 +213,10 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     padData pd;
     if (ioPadGetData(port, &pd) != 0 || pd.len == 0) {
         return 0;
+    }
+    if (!g_pad_press_set[port]) {
+        ioPadSetPressMode(port, 1);
+        g_pad_press_set[port] = true;
     }
     memset(rdata, 0, 32);
     rdata[0] = 0x00;

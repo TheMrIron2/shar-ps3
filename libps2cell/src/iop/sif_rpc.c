@@ -1,12 +1,17 @@
 #include "ps2cell/iop_rpc.h"
 #include "ps2cell/ps2cell.h"
+#include "sce/sif.h"
 #include "sce/sifcmd.h"
 #include "sce/sifdev.h"
 #include "sce/sifrpc.h"
 
 #include <ctype.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAX_RPC_SERVERS   32
 #define MAX_MODULE_HOOKS  32
@@ -163,8 +168,8 @@ int sceSifCallRpc(sceSifClientData *cd, uint32_t fno, uint32_t mode,
     return r;
 }
 
-int sceSifCheckStatRpc(sceSifClientData *cd) {
-    (void)cd;
+int sceSifCheckStatRpc(sceSifRpcData *bd) {
+    (void)bd;
     return 0; /* Synchronous HLE RPC completes immediately */
 }
 
@@ -232,3 +237,75 @@ uint32_t sceSifQueryTotalFreeMemSize(void) {
 uint32_t sceSifQueryMemSize(void) {
     return IOP_HEAP_SIZE;
 }
+
+void sceSifInitIopHeap(void) {}
+void sceSifLoadFileReset(void) {}
+void sceFsReset(void) {}
+
+unsigned int sceSifSetDma(sceSifDmaData *sdd, int len) {
+    if (!sdd || len <= 0) {
+        return 0u;
+    }
+    for (int i = 0; i < len; ++i) {
+        if (sdd[i].data && sdd[i].addr && sdd[i].size > 0) {
+            void *src = (void *)(uintptr_t)sdd[i].data;
+            void *dst = (void *)(uintptr_t)sdd[i].addr;
+            memcpy(dst, src, sdd[i].size);
+        }
+    }
+    return 1u; /* Non-zero transfer ID; completes synchronously */
+}
+
+int sceSifDmaStat(unsigned int id) {
+    (void)id;
+    return -1; /* < 0 means DMA completed on PS2 EE */
+}
+
+int sceSifGetOtherData(sceSifReceiveData *rd, void *src, void *dest,
+                       int size, unsigned int mode) {
+    (void)mode;
+    if (rd) {
+        rd->src = src;
+        rd->dest = dest;
+        rd->size = size;
+    }
+    if (src && dest && size > 0) {
+        memcpy(dest, src, (size_t)size);
+        return 0;
+    }
+    return -1;
+}
+
+/* Host/device file I/O (host0: / cdrom0: / local path) */
+static const char *strip_ps2_dev_prefix(const char *path) {
+    const char *colon = strchr(path, ':');
+    const char *p = colon ? (colon + 1) : path;
+    while (*p == '/' || *p == '\\') {
+        ++p;
+    }
+    return p;
+}
+
+int sceOpen(const char *filename, int flag, ...) {
+    if (!filename) return -1;
+    char norm[512];
+    const char *rel = strip_ps2_dev_prefix(filename);
+    snprintf(norm, sizeof(norm), "%s", rel);
+    for (char *p = norm; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    int oflags = 0;
+    if ((flag & SCE_RDWR) == SCE_RDWR) oflags = O_RDWR;
+    else if (flag & SCE_WRONLY) oflags = O_WRONLY;
+    else oflags = O_RDONLY;
+    if (flag & SCE_CREAT) oflags |= O_CREAT;
+    if (flag & SCE_TRUNC) oflags |= O_TRUNC;
+    if (flag & SCE_APPEND) oflags |= O_APPEND;
+    return open(norm, oflags, 0666);
+}
+
+int sceClose(int fd) { return close(fd); }
+int sceRead(int fd, void *buf, int nbyte) { return (int)read(fd, buf, (size_t)nbyte); }
+int sceWrite(int fd, const void *buf, int nbyte) { return (int)write(fd, buf, (size_t)nbyte); }
+int sceLseek(int fd, int offset, int where) { return (int)lseek(fd, offset, where); }
+int sceIoctl(int fd, int req, void *arg) { (void)fd;(void)req;(void)arg; return 0; }

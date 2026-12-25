@@ -1,0 +1,46 @@
+/* Clean-Room NV40 Fragment Program for libps2cell Tier 1 PS2 GS Primitives.
+ * Implements PS2 GS TEX0.TFX (MODULATE w/ 0x80=1.0 scale, DECAL, HIGHLIGHT, HIGHLIGHT2),
+ * perspective STQ lookup (tex2Dproj), and TEST.ATE alpha-test discard. */
+
+struct FIn {
+    float4 color : COLOR0;
+    float4 stq   : TEXCOORD0;
+};
+
+float4 main(
+    FIn              fin,
+    uniform sampler2D u_tex0 : TEXUNIT0,
+    uniform float4   u_gs_mode,   /* x: tme (0/1), y: tfx (0=MOD,1=DEC,2=HI,3=HI2), z: tcc (0=RGB,1=RGBA), w: ate_ref (-1=off) */
+    uniform float4   u_tex_scale  /* x: 1/tw (when FST=1 else 1), y: 1/th, z: 0, w: 0 */
+) : COLOR {
+    float4 cf = fin.color;
+    float4 out_col = cf;
+
+    if (u_gs_mode.x > 0.5) {
+        float4 uvq = float4(fin.stq.x * u_tex_scale.x, fin.stq.y * u_tex_scale.y, 0.0, fin.stq.w);
+        float4 ct = tex2Dproj(u_tex0, uvq);
+        /* Convert PS2 texture alpha (0x80 == 1.0) into [0..2] range */
+        float4 ct_ps2 = float4(ct.rgb, ct.a * (255.0 / 128.0));
+
+        if (u_gs_mode.y < 0.5) {
+            /* TFX 0 = MODULATE: Ct * Cf (already 2x scaled in VP) */
+            out_col.rgb = ct_ps2.rgb * cf.rgb;
+            out_col.a   = (u_gs_mode.z > 0.5) ? (ct_ps2.a * cf.a) : cf.a;
+        } else if (u_gs_mode.y < 1.5) {
+            /* TFX 1 = DECAL */
+            out_col.rgb = ct_ps2.rgb;
+            out_col.a   = (u_gs_mode.z > 0.5) ? ct_ps2.a : cf.a;
+        } else {
+            /* TFX 2/3 = HIGHLIGHT / HIGHLIGHT2 */
+            out_col.rgb = ct_ps2.rgb * cf.rgb + cf.aaa;
+            out_col.a   = (u_gs_mode.z > 0.5 && u_gs_mode.y < 2.5) ? (cf.a + ct_ps2.a) : ct_ps2.a;
+        }
+    }
+
+    /* Alpha test (TEST.ATE GEQUAL) when enabled (u_gs_mode.w >= 0) */
+    if (u_gs_mode.w >= 0.0 && out_col.a < u_gs_mode.w) {
+        discard;
+    }
+
+    return saturate(out_col);
+}

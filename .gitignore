@@ -1,4 +1,5 @@
 /reference
+/patches
 build/
 *.o
 *.a

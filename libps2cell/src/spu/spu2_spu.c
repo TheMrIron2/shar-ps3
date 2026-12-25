@@ -5,22 +5,43 @@
 
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
+#include <sys/spu_thread.h>
 #include <stdint.h>
 #include <string.h>
 
 #define DMA_TAG_CTRL  0u
 #define DMA_TAG_VAG   1u
 #define DMA_TAG_OUT   2u
+#define SPU_TICKS_PER_US 80u
 
 static ps2_spu2_shared_t g_sh __attribute__((aligned(128)));
 static uint8_t           g_vag_buf[PS2_SPU2_VAG_BLOCK_BYTES] __attribute__((aligned(128)));
 static int16_t           g_pcm_cache[PS2_SPU2_TOTAL_VOICES][PS2_SPU2_VAG_BLOCK_SAMPS + 4] __attribute__((aligned(16)));
 static float             g_out_block[PS2_SPU2_BLOCK_SAMPLES * 2] __attribute__((aligned(128)));
-static uint32_t          g_read_idx_buf[32] __attribute__((aligned(128)));
+static uint8_t           g_read_idx_buf[128] __attribute__((aligned(128)));
 
 static void mfc_wait_tag(uint32_t tag) {
     mfc_write_tag_mask(1u << tag);
     mfc_read_tag_status_all();
+}
+
+static void spu_wait_us(uint32_t us) {
+    uint32_t start = spu_read_decrementer();
+    uint32_t ticks = us * SPU_TICKS_PER_US;
+    while ((start - spu_read_decrementer()) < ticks) {
+        /* Busy-wait on SPE decrementer (avoids hammering XDR/EIB bus) */
+    }
+}
+
+static uint32_t read_port_block_index(uint64_t read_ea, uint32_t num_blocks) {
+    uint64_t idx_aligned = read_ea & ~127ULL;
+    uint32_t byte_ofs    = (uint32_t)(read_ea & 127ULL);
+    mfc_get(g_read_idx_buf, idx_aligned, 128u, DMA_TAG_CTRL, 0, 0);
+    mfc_wait_tag(DMA_TAG_CTRL);
+    /* LV2 audioPort readIndex is a 64-bit big-endian counter in XDR RAM */
+    uint64_t idx64 = 0;
+    memcpy(&idx64, g_read_idx_buf + byte_ofs, sizeof(idx64));
+    return (uint32_t)(idx64 % (uint64_t)num_blocks);
 }
 
 static void fetch_vag_block(uint64_t spu2_ram_ea, uint32_t offset, uint8_t out[16]) {
@@ -95,8 +116,11 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
     (void)arg2;
     (void)arg3;
 
+    spu_write_decrementer(0xFFFFFFFFu);
+
     uint64_t shared_ea = arg0;
     uint32_t write_block = 0;
+    int      ring_primed = 0;
 
     for (;;) {
         mfc_get(&g_sh, shared_ea, sizeof(g_sh), DMA_TAG_CTRL, 0, 0);
@@ -105,20 +129,24 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
         if (g_sh.shutdown_req) {
             break;
         }
-        if (g_sh.port_data_ea == 0 || g_sh.port_blocks == 0) {
-            /* Idle wait for inbound mailbox wake-up */
-            (void)spu_read_in_mbox();
+        if (g_sh.port_data_ea == 0 || g_sh.port_read_ea == 0 || g_sh.port_blocks == 0) {
+            spu_wait_us(1000u);
             continue;
         }
 
-        /* Read LV2 audioPort hardware read index */
-        uint64_t idx_aligned = g_sh.port_read_ea & ~127ULL;
-        uint32_t idx_ofs = (uint32_t)(g_sh.port_read_ea & 127ULL) >> 2;
-        mfc_get(g_read_idx_buf, idx_aligned, 128u, DMA_TAG_CTRL, 0, 0);
-        mfc_wait_tag(DMA_TAG_CTRL);
-        uint32_t read_block = g_read_idx_buf[idx_ofs];
+        uint32_t read_block = read_port_block_index(g_sh.port_read_ea, g_sh.port_blocks);
+        if (!ring_primed) {
+            write_block = (read_block + 1u) % g_sh.port_blocks;
+            ring_primed = 1;
+        }
 
-        uint32_t ahead = (write_block - read_block) % g_sh.port_blocks;
+        uint32_t ahead = (write_block + g_sh.port_blocks - read_block) % g_sh.port_blocks;
+        if (ahead > g_sh.port_blocks - 2u) {
+            /* Port overtook us: snap ahead of read head */
+            write_block = (read_block + 1u) % g_sh.port_blocks;
+            ahead = 1u;
+        }
+
         if (ahead < 2u) {
             mix_block();
             uint64_t dst_ea = g_sh.port_data_ea +
@@ -128,9 +156,14 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
 
             write_block = (write_block + 1u) % g_sh.port_blocks;
             g_sh.blocks_mixed++;
-            mfc_put(&g_sh, shared_ea, sizeof(g_sh), DMA_TAG_CTRL, 0, 0);
+            /* Write back ONLY blocks_mixed (4-byte naturally aligned) so we never clobber PPU voice updates */
+            size_t bm_ofs = (size_t)((uint8_t *)&g_sh.blocks_mixed - (uint8_t *)&g_sh);
+            mfc_put(&g_sh.blocks_mixed, shared_ea + (uint64_t)bm_ofs, sizeof(uint32_t), DMA_TAG_CTRL, 0, 0);
             mfc_wait_tag(DMA_TAG_CTRL);
+        } else {
+            spu_wait_us(500u);
         }
     }
+    spu_thread_exit(0);
     return 0;
 }

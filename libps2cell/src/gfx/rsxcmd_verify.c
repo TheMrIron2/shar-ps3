@@ -27,6 +27,25 @@ int sceGsSyncPath(int mode, uint16_t timeout) {
     return 0;
 }
 
+int sceGsSetHalfOffset(sceGsDrawEnv1 *draw, int16_t centerx, int16_t centery, int16_t halfoffset) {
+    (void)draw;(void)centerx;(void)centery;(void)halfoffset;
+    return 0;
+}
+
+void sceGsSetDefDBuff(sceGsDBuff *db, int16_t psm, int16_t w, int16_t h,
+                      int16_t ztest, int16_t zpsm, int16_t clear) {
+    (void)db;(void)psm;(void)w;(void)h;(void)ztest;(void)zpsm;(void)clear;
+}
+
+void sceGsSwapDBuff(sceGsDBuff *db, int id) {
+    (void)db;(void)id;
+}
+
+int sceGsSetDefAlphaEnv(sceGsAlphaEnv *ae, int16_t pabe) {
+    (void)ae;(void)pabe;
+    return (int)(sizeof(sceGsAlphaEnv) / 16u);
+}
+
 int ps2cell_rsxcmd_selftest(void) {
     uint32_t buf[32];
     uint32_t *p = buf;

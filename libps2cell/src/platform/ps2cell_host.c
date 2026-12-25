@@ -28,7 +28,10 @@ int ps2cell_init(const ps2cell_config_t *cfg) {
     return 0;
 }
 
+extern void ps2cell_kernel_shutdown(void);
+
 void ps2cell_shutdown(void) {
+    ps2cell_kernel_shutdown();
     ps2cell_cdvd_unmount();
     ps2cell_iop_shutdown();
     ps2cell_mem_shutdown();
@@ -65,9 +68,23 @@ void ps2cell_log(const char *fmt, ...) {
 void FlushCache(int op) { (void)op; }
 int  scePadInit(int mode) { (void)mode; return 1; }
 int  scePadEnd(void) { return 1; }
-int  scePadGetState(int port, int slot) { (void)port; (void)slot; return scePadStateStable; }
-int  scePadRead(int port, int slot, unsigned char *rdata) { (void)port; (void)slot; (void)rdata; return 0; }
+int  scePadPortOpen(int port, int slot, void *data) { (void)port;(void)slot;(void)data; return 1; }
+int  scePadPortClose(int port, int slot) { (void)port;(void)slot; return 1; }
+int  scePadGetState(int port, int slot) { (void)port;(void)slot; return scePadStateStable; }
+int  scePadGetSlotMax(int port) { (void)port; return 1; }
+int  scePadGetReqState(int port, int slot) { (void)port;(void)slot; return scePadReqStateComplete; }
+int  scePadRead(int port, int slot, unsigned char *rdata) { (void)port;(void)slot;(void)rdata; return 0; }
+int  scePadInfoMode(int port, int slot, int term, int offs) { (void)port;(void)slot;(void)term;(void)offs; return 7; }
+int  scePadSetMainMode(int port, int slot, int offs, int lock) { (void)port;(void)slot;(void)offs;(void)lock; return 1; }
+int  scePadInfoAct(int port, int slot, int actno, int term) { (void)port;(void)slot;(void)actno;(void)term; return 1; }
+int  scePadSetActAlign(int port, int slot, const unsigned char *data) { (void)port;(void)slot;(void)data; return 1; }
+int  scePadSetActDirect(int port, int slot, const unsigned char *data) { (void)port;(void)slot;(void)data; return 1; }
+int  scePadInfoPressMode(int port, int slot) { (void)port;(void)slot; return 1; }
+int  scePadEnterPressMode(int port, int slot) { (void)port;(void)slot; return 1; }
+int  scePadExitPressMode(int port, int slot) { (void)port;(void)slot; return 1; }
 int  sceMtapInit(void) { return 1; }
+int  sceMtapPortOpen(int port) { (void)port; return 1; }
+int  sceMtapPortClose(int port) { (void)port; return 1; }
 int  sceMtapGetConnection(int port) { (void)port; return 0; }
 int  sceScfGetLanguage(void) { return SCE_ENGLISH_LANGUAGE; }
 int  sceScfGetAspect(void) { return SCE_ASPECT_169; }

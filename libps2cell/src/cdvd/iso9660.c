@@ -2,11 +2,13 @@
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 #include "sce/libcdvd.h"
+#include "sce/libscf.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ISO9660 Primary Volume Descriptor sits at LSN 16 */
 #define ISO_PVD_LSN 16u
@@ -229,9 +231,52 @@ int sceCdInit(int init_mode) {
     return 1;
 }
 
+int sceCdMmode(int media) {
+    (void)media;
+    return 1;
+}
+
 int sceCdDiskReady(int mode) {
     (void)mode;
     return g_iso_fp ? SCECdComplete : SCECdNotReady;
+}
+
+int sceCdGetDiskType(void) {
+    return g_iso_fp ? SCECdPS2DVD : SCECdNODISC;
+}
+
+int sceCdStatus(void) {
+    return g_iso_fp ? SCECdStatPause : SCECdStatStop;
+}
+
+int sceCdTrayReq(int param, uint32_t *traychk) {
+    (void)param;
+    if (traychk) *traychk = 0u;
+    return 1;
+}
+
+static uint8_t to_bcd(int v) {
+    return (uint8_t)(((v / 10) << 4) | (v % 10));
+}
+
+int sceCdReadClock(sceCdCLOCK *rtc) {
+    if (!rtc) return 0;
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    rtc->stat   = 0;
+    rtc->second = to_bcd(t.tm_sec);
+    rtc->minute = to_bcd(t.tm_min);
+    rtc->hour   = to_bcd(t.tm_hour);
+    rtc->pad    = 0;
+    rtc->day    = to_bcd(t.tm_mday);
+    rtc->month  = to_bcd(t.tm_mon + 1);
+    rtc->year   = to_bcd(t.tm_year % 100);
+    return 1;
+}
+
+void sceScfGetLocalTimefromRTC(sceCdCLOCK *rtc) {
+    (void)rtc; /* Already populated in local time by sceCdReadClock */
 }
 
 int sceCdSearchFile(sceCdlFILE *fp, const char *name) {
@@ -259,6 +304,10 @@ int sceCdRead(uint32_t lsn, uint32_t sectors, void *buf, sceCdRMode *mode) {
     }
     g_cd_err = 0;
     return 1;
+}
+
+int sceCdReadIOPm(uint32_t lsn, uint32_t sectors, void *buf, sceCdRMode *mode) {
+    return sceCdRead(lsn, sectors, buf, mode);
 }
 
 int sceCdSync(int mode) {

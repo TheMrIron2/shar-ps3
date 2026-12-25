@@ -36,6 +36,11 @@ Whenever you optimize SHAR, **first ask whether the optimization belongs inside 
 - **Push down into `libps2cell`**: Tiled VRAM + Z32 compression + ZCull, 64-line surface padding, zero-copy display flips, 64 MB RSX-mapped Main Memory texture pool, inline `rsxcmd.h` + method `0x1738`, compact NV40 `vpgen`/`fpgen`, solid-draw blend elision, SPE frustum culling, AOT VU1 lifting, 4-SPE MLAA, 2x MSAA slab management, SPE SPU2 synth, SPE IPU MPEG-2, async CDVD caching, and telemetry/profiling.
 - **Keep in `src/` (SHAR-only)**: `pddi/ps3/` Pure3D-specific driver, `RADSOUND.IRX` RPC handler, SHAR `LensFlareDSG` occlusion wiring, SHAR 60 FPS `coinmanager.cpp` constants, `locatorloader.cpp` BE fixes, and Scrooby 2x HUD scaling.
 
+### Invariant D — Decomp-Grade Fidelity (Never Lean on Source Luxury Inside `libps2cell`)
+SHAR gives us the rare luxury of a complete original C++ source tree (including `.vsm` VU1 source and `RADSOUND.IRX` C source), whereas most future PS2-to-PS3 ports will come from partial/full decompilations or `PS2Recomp` binaries with opaque VU1 microcode, raw VIF1/DMA chains, raw GIF/GS packets, and raw EE kernel/SDK calls.
+- **Always solve at the PS2 hardware & Sony EE SDK boundary inside `libps2cell` first** (`eekernel` threads/semas/intrs/timers, DMAC/MFIFO, binary VIF1/VU1 microcode lifting/execution, GIF/GS→RSX, SPU2, IPU, `libcdvd`, `libpad`, `libmc`, `sifrpc`), rather than bypassing PS2 layers with SHAR-specific middleware rewrites during Tier 1.
+- Treat SHAR's `.vsm` VU1 source and middleware source as **ground-truth verification oracles** for testing `libps2cell`'s generic binary/SDK layers — ensuring that if SHAR works on `SHAR_BACKEND=ps2_tier1`, future decompilations without source luxury will work too.
+
 When ready, `libps2cell/` is self-contained enough to publish directly via `git subtree` with zero refactoring.
 
 ---
@@ -54,9 +59,10 @@ When ready, `libps2cell/` is self-contained enough to publish directly via `git 
 
 ## 4. Non-Negotiable Technical & Legal Invariants
 
-### Legal & Hygiene
+### Legal & Clean-Room Repository Hygiene (STRICT)
 1. **Open-Source Toolchain Only**: Build exclusively with **PSL1GHT** + **ps3dev** (`powerpc64-ps3-elf-g++`, `spu-gcc`, `newlib`). **NEVER** use Sony's proprietary Cell SDK (`ppu-lv2-gcc`, SNC) or commit Sony SDK headers/binaries.
-2. **No Copyrighted Game Data**: `/reference` is gitignored. Never commit retail ISOs, `.RCF` archives, `.P3D` assets, audio, movies, PS2 BIOS dumps, or Radical source files to git or `.pkg` releases.
+2. **Zero Original Source Leakage**: `/reference` and `/patches` are gitignored. **NEVER** commit copyrighted game data, retail ISOs, `.RCF` archives, `.P3D` assets, audio, movies, PS2 BIOS dumps, Radical source files, `.vsm` microcode, `RADSOUND.IRX` source, **or even unified diff context lines quoting original source** into any git-tracked folder (`libps2cell/`, `src/`, `tools/`, `docs/`).
+3. **Clean-Room Authoring Rule**: Write all committed code in `libps2cell/` and `src/` **as if we did not have the original source** — relying strictly on public PS2/PS3 hardware specifications and clean-room engineering, using local `reference/` solely as a private correctness & verification oracle.
 
 ### Cell / PS3 / PSL1GHT Hardware Rules (Hard-Won from `fzgx-ps3` & `ps2_netemu`)
 1. **GameOS Gives 6 User SPEs** (`sysSpuInitialize(6, 0)`):

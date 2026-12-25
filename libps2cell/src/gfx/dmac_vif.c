@@ -1,0 +1,439 @@
+/* Clean-Room PS2 EE DMAC Source-Chain Walker + Full VIF1 Command & Unpack Engine.
+ * Implements all standard PS2 DMA tags (REFE/CNT/NEXT/REF/REFS/CALL/RET/END)
+ * and all 12 VIF1 UNPACK formats (S/V2/V3/V4 x 32/16/8 + V4-5) with STCYCL,
+ * STMOD (normal/offset/diff), STMASK, STROW, STCOL, OFFSET/BASE/TOP/TOPS,
+ * MPG microprogram upload, DIRECT/DIRECTHL PATH2 GIF, and MSCAL/MSCNT. */
+
+#include "ps2cell/gfx_pipeline.h"
+#include "ps2cell/mem.h"
+#include "ps2cell/ps2cell.h"
+#include "sce/libdma.h"
+
+#include <string.h>
+
+/* ---------------- VIF1 Helpers ---------------- */
+
+static inline uint32_t read_u32_le(const uint32_t *words_le, uint32_t idx) {
+    return ps2_rd_le32(&words_le[idx]);
+}
+
+static inline int32_t sign_extend(uint32_t v, unsigned bits) {
+    uint32_t shift = 32u - bits;
+    return (int32_t)(v << shift) >> shift;
+}
+
+static void vif1_write_vu1_word(ps2_vif1_t *vif, uint32_t qw_addr, uint32_t lane,
+                                uint32_t val, uint32_t cycle) {
+    if (!vif->vu1) return;
+    uint32_t addr = qw_addr & (PS2_VU1_DATA_QWORDS - 1u);
+    uint32_t cyc_clamped = (cycle > 3u) ? 3u : cycle;
+    uint32_t m_bits = (vif->mask >> ((cyc_clamped * 4u + lane) * 2u)) & 3u;
+
+    /* Apply STMOD before mask when writing data (mode 1 = +ROW, mode 2 = +ROW & update ROW) */
+    uint32_t data_val = val;
+    if (vif->mode == 1u) {
+        data_val = (uint32_t)((int32_t)val + (int32_t)vif->row[lane]);
+    } else if (vif->mode == 2u) {
+        data_val = (uint32_t)((int32_t)val + (int32_t)vif->row[lane]);
+        vif->row[lane] = data_val;
+    }
+
+    if (m_bits == 0u) {
+        vif->vu1->data[addr].u[lane] = data_val;
+    } else if (m_bits == 1u) {
+        vif->vu1->data[addr].u[lane] = vif->row[lane];
+    } else if (m_bits == 2u) {
+        vif->vu1->data[addr].u[lane] = vif->col[cyc_clamped];
+    }
+    /* m_bits == 3 -> write masked (preserve existing VU1 word) */
+}
+
+static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
+                            const uint32_t *payload_le, uint32_t avail_words) {
+    uint32_t cmd  = (vifcode >> 24) & 0x7Fu;
+    uint32_t vn   = (cmd >> 2) & 3u;        /* 0=S, 1=V2, 2=V3, 3=V4 */
+    uint32_t vl   = cmd & 3u;               /* 0=32b, 1=16b, 2=8b, 3=5b(V4-5) */
+    uint32_t num  = (vifcode >> 16) & 0xFFu;
+    if (num == 0u) num = 256u;
+
+    uint32_t imm  = vifcode & 0xFFFFu;
+    uint32_t addr = imm & 0x3FFu;
+    bool     usn  = ((imm >> 14) & 1u) != 0u;
+    bool     flg  = ((imm >> 15) & 1u) != 0u;
+    bool     use_mask = ((cmd >> 4) & 1u) != 0u;
+
+    if (flg) {
+        addr = (addr + vif->tops) & 0x3FFu;
+    }
+
+    uint32_t comps = vn + 1u;
+    uint32_t elem_bytes;
+    if (vl == 3u) {
+        /* V4-5: 16 bits packed RGBA5A1 per vector */
+        elem_bytes = 2u;
+    } else {
+        uint32_t comp_bytes = 4u >> vl; /* vl=0->4, vl=1->2, vl=2->1 */
+        elem_bytes = comps * comp_bytes;
+    }
+
+    uint32_t wl = vif->wl;
+    uint32_t cl = vif->cl;
+    if (cl == 0u) cl = 1u;
+
+    /* Compute how many input elements are consumed from the stream */
+    uint32_t in_count;
+    if (wl == 0u || cl >= wl) {
+        /* Skipping write (normal case: 1 input element per output vector) */
+        in_count = num;
+    } else {
+        /* Filling write: fewer input elements than output vectors */
+        uint32_t full_blocks = num / wl;
+        uint32_t rem = num % wl;
+        in_count = full_blocks * cl + (rem < cl ? rem : cl);
+    }
+
+    uint32_t payload_bytes = in_count * elem_bytes;
+    uint32_t payload_words = (payload_bytes + 3u) >> 2;
+    if (payload_words > avail_words) {
+        payload_words = avail_words;
+    }
+
+    const uint8_t *in_bytes = (const uint8_t *)payload_le;
+    uint32_t in_byte_ofs = 0;
+    uint32_t out_qw = addr;
+    uint32_t saved_mask = vif->mask;
+    if (!use_mask) {
+        vif->mask = 0u;
+    }
+
+    for (uint32_t i = 0; i < num; ++i) {
+        uint32_t cycle = (wl > 0u) ? (i % wl) : 0u;
+        uint32_t vec[4] = { 0, 0, 0, 0 };
+
+        bool is_filling_extra = (wl > cl && cycle >= cl);
+        if (!is_filling_extra && (in_byte_ofs + elem_bytes <= payload_words * 4u)) {
+            if (vl == 3u) {
+                /* V4-5 (RGBA5551 -> 8-bit shifted components in x,y,z,w) */
+                uint16_t raw = ps2_rd_le16(in_bytes + in_byte_ofs);
+                vec[0] = (uint32_t)((raw & 0x001Fu) << 3);
+                vec[1] = (uint32_t)(((raw >> 5) & 0x001Fu) << 3);
+                vec[2] = (uint32_t)(((raw >> 10) & 0x001Fu) << 3);
+                vec[3] = (uint32_t)(((raw >> 15) & 0x0001u) << 7);
+            } else if (vl == 0u) {
+                for (uint32_t c = 0; c < comps; ++c) {
+                    vec[c] = ps2_rd_le32(in_bytes + in_byte_ofs + c * 4u);
+                }
+            } else if (vl == 1u) {
+                for (uint32_t c = 0; c < comps; ++c) {
+                    uint16_t v16 = ps2_rd_le16(in_bytes + in_byte_ofs + c * 2u);
+                    vec[c] = usn ? (uint32_t)v16 : (uint32_t)sign_extend(v16, 16u);
+                }
+            } else { /* vl == 2 (8-bit) */
+                for (uint32_t c = 0; c < comps; ++c) {
+                    uint8_t v8 = in_bytes[in_byte_ofs + c];
+                    vec[c] = usn ? (uint32_t)v8 : (uint32_t)sign_extend(v8, 8u);
+                }
+            }
+            in_byte_ofs += elem_bytes;
+
+            /* S-type duplicates scalar across all 4 lanes */
+            if (vn == 0u) {
+                vec[1] = vec[2] = vec[3] = vec[0];
+            }
+        } else {
+            /* Filling extra cycle: fill from ROW */
+            for (uint32_t c = 0; c < 4u; ++c) {
+                vec[c] = vif->row[c];
+            }
+        }
+
+        for (uint32_t c = 0; c < 4u; ++c) {
+            vif1_write_vu1_word(vif, out_qw, c, vec[c], cycle);
+        }
+
+        if (wl == 0u || cl == wl || (wl > cl)) {
+            out_qw = (out_qw + 1u) & 0x3FFu;
+        } else {
+            /* Skipping write: after WL writes, jump by (CL - WL) quadwords */
+            if (cycle + 1u == wl) {
+                out_qw = (out_qw + 1u + (cl - wl)) & 0x3FFu;
+            } else {
+                out_qw = (out_qw + 1u) & 0x3FFu;
+            }
+        }
+    }
+
+    vif->mask = saved_mask;
+    vif->unpacks_executed++;
+    return payload_words;
+}
+
+static void vif1_swap_buffers_and_run(ps2_vif1_t *vif, uint16_t start_pc, bool cont) {
+    vif->itop = vif->itops;
+    vif->top  = vif->tops;
+    /* Toggle double-buffer TOPS between BASE and BASE + OFFSET */
+    if (vif->tops == vif->base) {
+        vif->tops = (uint16_t)((vif->base + vif->offset) & 0x3FFu);
+    } else {
+        vif->tops = vif->base;
+    }
+
+    if (vif->vu1) {
+        vif->vu1->top  = vif->top;
+        vif->vu1->itop = vif->itop;
+        uint16_t pc = cont ? vif->vu1->pc : start_pc;
+        ps2_vu1_run(vif->vu1, pc, 200000u);
+    }
+}
+
+void ps2_vif1_init(ps2_vif1_t *vif, ps2_vu1_t *vu1, ps2_gs_t *gs) {
+    memset(vif, 0, sizeof(*vif));
+    vif->cl = 1;
+    vif->wl = 1;
+    vif->vu1 = vu1;
+    vif->gs  = gs;
+}
+
+int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count) {
+    if (!vif || !words_le) return -1;
+
+    uint32_t i = 0;
+    while (i < word_count) {
+        uint32_t code = read_u32_le(words_le, i++);
+        uint32_t cmd  = (code >> 24) & 0x7Fu;
+        uint32_t num  = (code >> 16) & 0xFFu;
+        uint32_t imm  = code & 0xFFFFu;
+
+        if ((cmd & 0x60u) == 0x60u) {
+            /* UNPACK */
+            uint32_t used = vif1_unpack(vif, code, words_le + i, word_count - i);
+            i += used;
+            continue;
+        }
+
+        switch (cmd) {
+            case 0x00u: /* NOP */
+                break;
+            case 0x01u: /* STCYCL */
+                vif->cl = (uint8_t)(imm & 0xFFu);
+                vif->wl = (uint8_t)((imm >> 8) & 0xFFu);
+                break;
+            case 0x02u: /* OFFSET */
+                vif->offset = (uint16_t)(imm & 0x3FFu);
+                vif->tops   = vif->base;
+                break;
+            case 0x03u: /* BASE */
+                vif->base = (uint16_t)(imm & 0x3FFu);
+                break;
+            case 0x04u: /* ITOP */
+                vif->itops = (uint16_t)(imm & 0x3FFu);
+                break;
+            case 0x05u: /* STMOD */
+                vif->mode = (uint8_t)(imm & 3u);
+                break;
+            case 0x06u: /* MSKPATH3 */
+                break;
+            case 0x07u: /* MARK */
+                vif->mark = imm;
+                vif->mark_seen = 1;
+                break;
+            case 0x10u: /* FLUSHE */
+            case 0x11u: /* FLUSH */
+            case 0x13u: /* FLUSHA */
+                if (vif->gs) ps2_gs_flush_batch(vif->gs);
+                break;
+            case 0x14u: /* MSCAL */
+            case 0x15u: /* MSCALF */
+                vif1_swap_buffers_and_run(vif, (uint16_t)(imm & 0x7FFu), false);
+                break;
+            case 0x17u: /* MSCNT */
+                vif1_swap_buffers_and_run(vif, 0u, true);
+                break;
+            case 0x20u: /* STMASK */
+                if (i < word_count) {
+                    vif->mask = read_u32_le(words_le, i++);
+                }
+                break;
+            case 0x30u: /* STROW */
+                for (int k = 0; k < 4 && i < word_count; ++k) {
+                    vif->row[k] = read_u32_le(words_le, i++);
+                }
+                break;
+            case 0x31u: /* STCOL */
+                for (int k = 0; k < 4 && i < word_count; ++k) {
+                    vif->col[k] = read_u32_le(words_le, i++);
+                }
+                break;
+            case 0x4Au: { /* MPG (Upload VU1 microcode: num x 64-bit instructions) */
+                uint32_t insns = (num == 0u) ? 256u : num;
+                uint32_t words = insns * 2u;
+                if (words > word_count - i) {
+                    words = (word_count - i) & ~1u;
+                    insns = words / 2u;
+                }
+                if (vif->vu1) {
+                    ps2_vu1_load_code(vif->vu1, imm & 0x7FFu, words_le + i, insns);
+                }
+                vif->mpg_insns += insns;
+                i += words;
+                break;
+            }
+            case 0x50u: /* DIRECT */
+            case 0x51u: { /* DIRECTHL */
+                uint32_t qwc = (imm == 0u) ? 65536u : imm;
+                uint32_t words = qwc * 4u;
+                if (words > word_count - i) {
+                    words = (word_count - i) & ~3u;
+                    qwc = words / 4u;
+                }
+                if (vif->gs && qwc > 0u) {
+                    ps2_gs_feed_gif(vif->gs, words_le + i, qwc);
+                }
+                vif->direct_qwords += qwc;
+                i += words;
+                break;
+            }
+            default:
+                /* Unknown/reserved VIFcode: skip gracefully */
+                break;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- EE DMAC Source-Chain Walker ---------------- */
+
+static int dmac_dispatch_payload(int channel, const void *data_le, uint32_t qwc) {
+    if (!data_le || qwc == 0u) return 0;
+    if (channel == SCE_DMA_VIF1) {
+        ps2_vif1_t *vif = ps2cell_get_vif1();
+        return vif ? ps2_vif1_feed(vif, (const uint32_t *)data_le, qwc * 4u) : -1;
+    } else if (channel == SCE_DMA_GIF) {
+        ps2_gs_t *gs = ps2cell_get_gs();
+        return gs ? ps2_gs_feed_gif(gs, data_le, qwc) : -1;
+    }
+    return 0;
+}
+
+static const void *resolve_dma_addr(uint32_t addr32) {
+    /* First try EE virtual arena / Scratchpad; fallback to direct 32-bit PS3 LV2 EA. */
+    void *p = ps2cell_ee_to_host(addr32);
+    if (p) return p;
+    if (addr32 != 0u) {
+        return (const void *)(uintptr_t)addr32;
+    }
+    return NULL;
+}
+
+int ps2_dmac_send_normal(int channel, const void *data_ptr, uint32_t qwc) {
+    return dmac_dispatch_payload(channel, data_ptr, qwc);
+}
+
+int ps2_dmac_send_chain(int channel, const void *tag_ptr, bool tte) {
+    if (!tag_ptr) return -1;
+
+    const uint8_t *cur = (const uint8_t *)tag_ptr;
+    const uint8_t *call_stack[2] = { NULL, NULL };
+    int asp = 0;
+
+    for (uint32_t steps = 0; steps < 100000u; ++steps) {
+        uint64_t tag_lo = ps2_rd_le64(cur);
+        uint32_t qwc    = (uint32_t)(tag_lo & 0xFFFFu);
+        uint32_t id     = (uint32_t)((tag_lo >> 28) & 7u);
+        uint32_t addr32 = (uint32_t)((tag_lo >> 32) & 0x7FFFFFFFu);
+
+        /* TTE (Tag Transfer Enable): transfer upper 64 bits of DMAtag as 2 VIF words! */
+        if (tte && channel == SCE_DMA_VIF1) {
+            ps2_vif1_t *vif = ps2cell_get_vif1();
+            if (vif) {
+                ps2_vif1_feed(vif, (const uint32_t *)(cur + 8), 2u);
+            }
+        }
+
+        const uint8_t *inline_data = cur + 16;
+        const uint8_t *next_seq    = cur + 16 + (size_t)qwc * 16u;
+
+        switch (id) {
+            case 0: /* REFE: transfer QWC from ADDR, then end */
+                dmac_dispatch_payload(channel, resolve_dma_addr(addr32), qwc);
+                return 0;
+            case 1: /* CNT: transfer QWC following tag, next tag after data */
+                dmac_dispatch_payload(channel, inline_data, qwc);
+                cur = next_seq;
+                break;
+            case 2: /* NEXT: transfer QWC following tag, next tag at ADDR */
+                dmac_dispatch_payload(channel, inline_data, qwc);
+                cur = (const uint8_t *)resolve_dma_addr(addr32);
+                if (!cur) return 0;
+                break;
+            case 3: /* REF: transfer QWC from ADDR, next tag follows tag */
+            case 4: /* REFS */
+                dmac_dispatch_payload(channel, resolve_dma_addr(addr32), qwc);
+                cur = cur + 16;
+                break;
+            case 5: /* CALL: transfer QWC following tag, push next_seq, jump to ADDR */
+                dmac_dispatch_payload(channel, inline_data, qwc);
+                if (asp < 2) call_stack[asp++] = next_seq;
+                cur = (const uint8_t *)resolve_dma_addr(addr32);
+                if (!cur) return 0;
+                break;
+            case 6: /* RET: transfer QWC following tag, pop stack (or end if empty) */
+                dmac_dispatch_payload(channel, inline_data, qwc);
+                if (asp > 0) {
+                    cur = call_stack[--asp];
+                } else {
+                    return 0;
+                }
+                break;
+            case 7: /* END: transfer QWC following tag, then terminate */
+                dmac_dispatch_payload(channel, inline_data, qwc);
+                return 0;
+        }
+    }
+    return -1;
+}
+
+/* ---------------- Tier 1 SCE libdma API ---------------- */
+
+static sceDmaChan g_dma_chans[10];
+static sceDmaEnv  g_dma_env;
+
+int sceDmaReset(int mode) {
+    (void)mode;
+    memset(g_dma_chans, 0, sizeof(g_dma_chans));
+    for (uint32_t i = 0; i < 10u; ++i) {
+        g_dma_chans[i].channel_id = i;
+    }
+    return 0;
+}
+
+sceDmaEnv *sceDmaGetEnv(sceDmaEnv *env) {
+    if (env) *env = g_dma_env;
+    return env;
+}
+
+int sceDmaPutEnv(sceDmaEnv *env) {
+    if (env) g_dma_env = *env;
+    return 0;
+}
+
+sceDmaChan *sceDmaGetChan(int id) {
+    if (id < 0 || id >= 10) return NULL;
+    g_dma_chans[id].channel_id = (uint32_t)id;
+    return &g_dma_chans[id];
+}
+
+void sceDmaSend(sceDmaChan *d, void *tag) {
+    if (!d || !tag) return;
+    ps2_dmac_send_chain((int)d->channel_id, tag, d->chcr.TTE != 0);
+}
+
+void sceDmaSendN(sceDmaChan *d, void *addr, int size) {
+    if (!d || !addr || size <= 0) return;
+    ps2_dmac_send_normal((int)d->channel_id, addr, (uint32_t)size);
+}
+
+int sceDmaSync(sceDmaChan *d, int mode, int timeout) {
+    (void)d; (void)mode; (void)timeout;
+    return 0;
+}

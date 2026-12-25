@@ -1,0 +1,34 @@
+/* Clean-Room NV40 Vertex Program for libps2cell Tier 1 PS2 GS Primitives.
+ * Transforms PS2 GS screen coordinates (x, y, z) -> RSX clip-space NDC,
+ * applies PS2 GS 0x80 == 1.0 color scaling (255.0 / 128.0), and passes STQ/UV. */
+
+struct VIn {
+    float3 pos   : POSITION;
+    float4 color : COLOR0;
+    float3 stq   : TEXCOORD0;
+};
+
+struct VOut {
+    float4 pos   : POSITION;
+    float4 color : COLOR0;
+    float4 stq   : TEXCOORD0;
+};
+
+VOut main(
+    VIn           vin,
+    uniform float4 u_screen_scale,   /* (2/W, -2/H, 1/Zmax, 0) */
+    uniform float4 u_screen_bias     /* (-1, +1, 0, 0) */
+) {
+    VOut o;
+    o.pos.x = vin.pos.x * u_screen_scale.x + u_screen_bias.x;
+    o.pos.y = vin.pos.y * u_screen_scale.y + u_screen_bias.y;
+    o.pos.z = saturate(vin.pos.z * u_screen_scale.z);
+    o.pos.w = 1.0;
+
+    /* PS2 GS treats 0x80 (128) as 1.0 for color & alpha modulation! */
+    o.color = vin.color * (255.0 / 128.0);
+
+    /* Perspective STQ: pass (S, T, 0, Q) for hardware TXP (Q=1.0 when FST=1 UV mode) */
+    o.stq = float4(vin.stq.x, vin.stq.y, 0.0, max(vin.stq.z, 1e-6));
+    return o;
+}

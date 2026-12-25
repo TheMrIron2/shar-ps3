@@ -1,6 +1,8 @@
 #ifndef SCE_LIBSCF_H
 #define SCE_LIBSCF_H
 
+#include "libcdvd.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -18,9 +20,10 @@ extern "C" {
 #define SCE_ASPECT_FULL          1
 #define SCE_ASPECT_169           2
 
-int sceScfGetLanguage(void);
-int sceScfGetAspect(void);
-int sceScfGetTimeZone(void);
+int  sceScfGetLanguage(void);
+int  sceScfGetAspect(void);
+int  sceScfGetTimeZone(void);
+void sceScfGetLocalTimefromRTC(sceCdCLOCK *rtc);
 
 #ifdef __cplusplus
 }

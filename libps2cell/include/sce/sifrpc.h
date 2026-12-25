@@ -17,6 +17,8 @@ typedef struct _sif_rpc_header {
     uint32_t mode;
 } sceSifRpcHeader;
 
+typedef sceSifRpcHeader sceSifRpcData;
+
 typedef struct _sif_client_data {
     sceSifRpcHeader rpcd;
     uint32_t        command;
@@ -34,13 +36,16 @@ int  sceSifBindRpc(sceSifClientData *cd, uint32_t sid, uint32_t mode);
 int  sceSifCallRpc(sceSifClientData *cd, uint32_t fno, uint32_t mode,
                    void *send, int ssize, void *recv, int rsize,
                    void (*end_func)(void *), void *end_para);
-int  sceSifCheckStatRpc(sceSifClientData *cd);
+int  sceSifCheckStatRpc(sceSifRpcData *bd);
 
+void     sceSifInitIopHeap(void);
 void    *sceSifAllocIopHeap(uint32_t size);
 int      sceSifFreeIopHeap(void *addr);
 uint32_t sceSifQueryMaxFreeMemSize(void);
 uint32_t sceSifQueryTotalFreeMemSize(void);
 uint32_t sceSifQueryMemSize(void);
+void     sceSifLoadFileReset(void);
+void     sceFsReset(void);
 
 #ifdef __cplusplus
 }
