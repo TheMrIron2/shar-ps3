@@ -363,7 +363,7 @@ static void test_ps2_gfx_pipeline(void) {
      *   MULi.xyzw fd, fs, I: dest=0xF<<21, fs<<11, fd<<6, op=0x1E (with I-bit on previous or same)
      *   FTOI4.xyz ft, fs   : dest=0xE<<21, ft<<16, fs<<11, 0x05<<6 | 0x3D (bc=1 -> FTOI4)
      *   IADDIU it, is, imm : top=0x08, it<<16, is<<11, imm
-     *   XGKICK is          : top=0x40, is<<11, sub=0x1A -> (0x1A&0x1F)<<6 | 0x3C = 0x6BC
+     *   XGKICK is          : top=0x40, is<<11, sub=0x1B -> (0x1B&0x1F)<<6 | 0x3C = 0x6FC
      */
     const uint32_t VU_UP_NOP  = 0x000002FFu;
     const uint32_t VU_LO_NOP  = 0x8000033Cu; /* MOVE.0 vf0, vf0 -> safe no-op */
@@ -395,8 +395,8 @@ static void test_ps2_gfx_pipeline(void) {
     /* insn 8: [E-bit] NOP | SQ.xyzw vf3, 16(vi0) */
     emit_vu1_insn(&vu_prog_le[pc++ * 2], (1u << 30) | VU_UP_NOP,
                                          (0x01u << 25) | (0xFu << 21) | (3u << 11) | 16u);
-    /* insn 9 (E-bit delay slot): NOP | XGKICK vi2 */
-    emit_vu1_insn(&vu_prog_le[pc++ * 2], VU_UP_NOP, (0x40u << 25) | (2u << 11) | (0x1Au << 6) | 0x3Cu);
+    /* insn 9 (E-bit delay slot): NOP | XGKICK vi2 (PS2 hardware encoding: sub=0x1B -> 0x6FC) */
+    emit_vu1_insn(&vu_prog_le[pc++ * 2], VU_UP_NOP, (0x40u << 25) | (2u << 11) | (0x1Bu << 6) | 0x3Cu);
 
     /* 2. Build a single little-endian VIF1 packet that uploads:
      *    - MPG @ 0 (10 insns)
@@ -464,6 +464,22 @@ static void test_ps2_gfx_pipeline(void) {
           fabsf(g_captured_tri[0].y - 40.0f) < 1e-3f &&
           g_captured_tri[0].r == 0x80u && g_captured_tri[1].g == 0x80u && g_captured_tri[2].b == 0x80u,
           "End-to-end DMAC->VIF1->VU1(MULi+FTOI4)->XGKICK->GIF->GS coords & colors match bit-exact");
+
+    /* Verify hardware VU1 XTOP (0x6BC) & XITOP (0x6BD) opcode decoding */
+    {
+        uint32_t xtop_prog[6];
+        emit_vu1_insn(&xtop_prog[0], VU_UP_NOP, (0x40u << 25) | (4u << 16) | (0x1Au << 6) | 0x3Cu); /* XTOP vi04 */
+        emit_vu1_insn(&xtop_prog[2], (1u << 30) | VU_UP_NOP, (0x40u << 25) | (5u << 16) | (0x1Au << 6) | 0x3Du); /* [E] XITOP vi05 */
+        emit_vu1_insn(&xtop_prog[4], VU_UP_NOP, VU_LO_NOP);
+        ps2_vu1_load_code(vu1, 0x100u, xtop_prog, 3u);
+        vu1->top = 0x1BFu;
+        vu1->itop = 0x042u;
+        vu1->vi[4] = 0u;
+        vu1->vi[5] = 0u;
+        int rc_xt = ps2_vu1_run(vu1, 0x100u, 16u);
+        CHECK(rc_xt == 0 && vu1->vi[4] == 0x1BFu && vu1->vi[5] == 0x042u,
+              "VU1 hardware XTOP (0x6BC) & XITOP (0x6BD) decode exact VIF TOP/ITOP registers");
+    }
 
     /* 3. PS2 GS VRAM Swizzle + CSM1 CLUT Test (PSMT8 16x16 & PSMT4 16x16) */
     uint32_t clut_bp_blk = 32u * 10u; /* Page 10 */

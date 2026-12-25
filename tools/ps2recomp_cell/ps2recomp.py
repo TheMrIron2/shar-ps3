@@ -136,6 +136,17 @@ def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
     base = elf.text_va
     end = elf.text_end
 
+    # 0. Collect all conditional branch targets (intra-function labels, never separate functions)
+    cond_branch_targets: Set[int] = set()
+    for i, w in enumerate(words):
+        op = (w >> 26) & 0x3F
+        if op in (0x01, 0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17) or (
+            op == 0x11 and ((w >> 21) & 0x1F) == 0x08
+        ):
+            tgt = base + (i + 1 + s16(w)) * 4
+            if base <= tgt < end:
+                cond_branch_targets.add(tgt)
+
     # 1. Direct JAL targets
     for i, w in enumerate(words):
         op = (w >> 26) & 0x3F
@@ -145,49 +156,194 @@ def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
             if base <= tgt < end:
                 starts.add(tgt)
 
-    # 2. Function prologues immediately following `jr $ra` + delay slot (skipping NOP padding)
+    # 1b. Sony EE BIOS syscall stub pattern: `addiu v1, $0, imm` followed by `syscall`
+    for i in range(n - 1):
+        if (words[i] >> 16) == 0x2403 and words[i + 1] == 0x0000000C:
+            starts.add(base + i * 4)
+
+    # 1c. All `addiu sp, sp, -N` stack-frame prologues (handling optional 1-insn GCC
+    #     prologue scheduling like `lui`/`move` immediately after `nop`/`jr $ra`).
+    for i, w in enumerate(words):
+        if (w >> 16) == 0x27BD and (w & 0x8000) != 0:
+            pc_i = base + i * 4
+            if pc_i in cond_branch_targets:
+                continue
+            # Check if preceded by a 1-instruction GCC-scheduled prologue at an 8-byte boundary
+            if i > 0 and ((pc_i - 4) & 7) == 0 and (pc_i - 4) not in cond_branch_targets:
+                pw = words[i - 1]
+                pw_op = (pw >> 26) & 0x3F
+                if pw != 0 and not ((pw >> 16) == 0x27BD) and pw_op in (0x00, 0x09, 0x0D, 0x0F):
+                    # Ensure i-2 is a function terminator or NOP padding (not mid-function code)
+                    if i >= 2 and (words[i - 2] == 0 or (i >= 3 and words[i - 3] == 0x03E00008)):
+                        starts.add(pc_i - 4)
+                        continue
+            if i == 0 or words[i - 1] == 0 or (i >= 2 and words[i - 2] == 0x03E00008):
+                starts.add(pc_i)
+
+    # Helper: true iff `idx` immediately follows `jr $ra; delay` + 0 or more NOPs /
+    # ee-gcc 2-word `(dead_epilogue_insn, nop)` padding pairs (never mid-function code!).
+    def follows_jr_ra_padding(idx: int) -> bool:
+        if idx == 0:
+            return True
+        if idx >= 2 and words[idx - 2] == 0x03E00008:
+            return True
+        p = idx - 1
+        steps = 0
+        while p >= 1 and steps < 16:
+            if words[p - 1] == 0x03E00008:
+                return True
+            if words[p] != 0:
+                return False
+            if p >= 2 and words[p - 2] == 0x03E00008:
+                return True
+            if words[p - 1] == 0:
+                p -= 1
+            elif is_control_flow(words[p - 1]):
+                return False
+            else:
+                p -= 2
+            steps += 1
+        return False
+
+    # 1d. Code-formed callback pointers (`lui $rt, hi` + `addiu/ori $rd, $rt, lo` within 8 insns)
+    #     that target an 8-byte-aligned .text address preceded by `jr $ra` + ee-gcc padding.
+    #     Catches SIF RPC end_func callbacks, SetAlarm callbacks, INTC/DMAC ISRs, thread entries.
+    for i, w in enumerate(words):
+        if ((w >> 26) & 0x3F) == 0x0F:  # LUI
+            hi = (w & 0xFFFF) << 16
+            if hi < (base & 0xFFFF0000) or hi > ((end + 0xFFFF) & 0xFFFF0000):
+                continue
+            reg = (w >> 16) & 0x1F
+            for k in range(1, 9):
+                if i + k >= n:
+                    break
+                nw = words[i + k]
+                nop = (nw >> 26) & 0x3F
+                nrs = (nw >> 21) & 0x1F
+                nrt = (nw >> 16) & 0x1F
+                if nrs == reg and nop in (0x09, 0x0D):  # ADDIU / ORI
+                    addr = (hi + s16(nw)) & 0xFFFFFFFF if nop == 0x09 else (hi | (nw & 0xFFFF))
+                    if base <= addr < end and (addr & 7) == 0 and addr not in cond_branch_targets:
+                        tidx = (addr - base) >> 2
+                        if follows_jr_ra_padding(tidx):
+                            starts.add(addr)
+                    break
+                if nrt == reg and nop in (0x0F, 0x09, 0x0D, 0x23, 0x37):
+                    break
+
+    # 2. Function prologues (`addiu sp, sp, -N`, optionally preceded by 1 GCC-scheduled
+    #    instruction such as `lui`/`move`/`addu`) AND aligned leaf functions immediately
+    #    following `jr $ra` + delay slot + optional NOP/dead-epilogue padding.
+    def is_stack_alloc(word: int) -> bool:
+        return (word >> 16) == 0x27BD and (word & 0x8000) != 0
+
+    def is_dead_epilogue_word(word: int) -> bool:
+        if word == 0:
+            return True
+        # addiu sp, sp, +N (stack pop) or ld/lq/lw/sw/sd/move/nop left by ee-gcc alignment
+        if (word >> 16) == 0x27BD and (word & 0x8000) == 0:
+            return True
+        return False
+
     for i, w in enumerate(words):
         if w == 0x03E00008:  # jr $ra
-            nxt = i + 2
-            while nxt < n and words[nxt] == 0:
-                nxt += 1
-            if nxt < n:
-                nw = words[nxt]
-                # addiu sp, sp, -N  (0x27BDxxxx with neg imm) or standard prologue
-                if (nw >> 16) == 0x27BD and (nw & 0x8000):
-                    starts.add(base + nxt * 4)
+            # If the word right after `jr $ra; delay` (skipping optional NOPs) is 8-byte
+            # aligned and not a branch target / dead epilogue, mark it as a function start
+            # (catches leaf functions whose addresses are formed with `lui`+`addiu`).
+            leaf = i + 2
+            while leaf < n and words[leaf] == 0:
+                leaf += 1
+            if leaf < n:
+                lpc = base + leaf * 4
+                lw = words[leaf]
+                if (lpc & 7) == 0 and lpc not in cond_branch_targets and not is_dead_epilogue_word(lw):
+                    # Check it looks like a real entry (prologue or lui/load/move/branch, not stray data)
+                    lop = (lw >> 26) & 0x3F
+                    if lop in (0x00, 0x09, 0x0D, 0x0F, 0x23, 0x27, 0x2B, 0x37):
+                        starts.add(lpc)
 
-    # 3. Aligned function pointers in .rodata / .data (C++ vtables, function pointer tables)
-    # Exclude jump-table entries (which point inside already-active functions without a prologue)
-    # by checking whether the word points to a function prologue or follows a jr $ra/padding,
-    # OR is part of a vtable (pointer sequence where entries start with valid MIPS code).
+            # Also scan past up to 4 words of ee-gcc alignment/dead-epilogue padding for `addiu sp, -N`
+            for skip in range(2, 6):
+                nxt = i + skip
+                if nxt >= n:
+                    break
+                nw = words[nxt]
+                if nw == 0:
+                    continue
+                pc_nxt = base + nxt * 4
+                if pc_nxt in cond_branch_targets:
+                    continue
+                if is_stack_alloc(nw):
+                    starts.add(pc_nxt)
+                    break
+                if (pc_nxt & 7) == 0 and nxt + 1 < n and is_stack_alloc(words[nxt + 1]):
+                    nw_op = (nw >> 26) & 0x3F
+                    if not is_dead_epilogue_word(nw) and nw_op not in (
+                        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17
+                    ):
+                        starts.add(pc_nxt)
+                        break
+
+    # 3. Aligned function pointers in .rodata / .data (C++ vtables, thunks, .ctors, callbacks).
+    #    Exclude switch jump tables (contiguous runs of 3+ pointers inside a single tight
+    #    <= 8 KB code window that do not begin with stack prologues).
     def looks_like_fn_start(idx: int) -> bool:
         if idx == 0:
             return True
+        pc = base + idx * 4
+        if pc in cond_branch_targets:
+            return False
         w = words[idx]
-        # Stack frame allocate: addiu sp, sp, -N (or GCC-scheduled 1 insn after lui/move)
-        if (w >> 16) == 0x27BD and (w & 0x8000):
+        if is_stack_alloc(w):
             return True
-        if idx + 1 < n and (words[idx + 1] >> 16) == 0x27BD and (words[idx + 1] & 0x8000):
+        if idx + 1 < n and is_stack_alloc(words[idx + 1]):
             return True
-        # Preceded by jr $ra + delay slot (and optional NOP padding)
-        j = idx - 1
-        while j >= 0 and words[j] == 0:
-            j -= 1
-        if j >= 1 and words[j - 1] == 0x03E00008:
-            return True
-        # Leaf function: starts with common leaf patterns after a branch/jump/nop
-        if j >= 0 and words[j] == 0x03E00008:
-            return True
-        return False
+        return follows_jr_ra_padding(idx)
 
     for sec_name in (".rodata", ".data"):
         if sec_name not in elf.sections:
             continue
         _, soff, ssz = elf.sections[sec_name]
         sdata = elf.data[soff : soff + (ssz & ~3)]
-        for off in range(0, len(sdata), 4):
-            val = struct.unpack_from("<I", sdata, off)[0]
+        nwords = len(sdata) // 4
+        vals = [struct.unpack_from("<I", sdata, k * 4)[0] for k in range(nwords)]
+        # Identify switch jump-table runs in .rodata so we never split inside a switch function
+        jtab_mask = [False] * nwords
+        if sec_name == ".rodata":
+            k = 0
+            while k < nwords:
+                if base <= vals[k] < end and (vals[k] & 3) == 0:
+                    run_start = k
+                    while k < nwords and base <= vals[k] < end and (vals[k] & 3) == 0:
+                        k += 1
+                    run = vals[run_start:k]
+                    if len(run) >= 3:
+                        span = max(run) - min(run)
+                        has_prologue = any(
+                            is_stack_alloc(words[(v - base) >> 2]) for v in run
+                        )
+                        has_branch_tgt = any(v in cond_branch_targets for v in run)
+                        has_unaligned = any((v & 7) != 0 for v in run)
+                        # Check if min(run) immediately follows `jr <non-ra>; nop` (switch dispatch!)
+                        min_idx = (min(run) - base) >> 2
+                        follows_jr_reg = False
+                        for back in (2, 3):
+                            if min_idx - back >= 0:
+                                pw = words[min_idx - back]
+                                if ((pw >> 26) == 0 and (pw & 0x3F) == 0x08
+                                        and ((pw >> 21) & 0x1F) != 31):
+                                    follows_jr_reg = True
+                        if span <= 0x4000 and not has_prologue and (
+                            has_unaligned or has_branch_tgt or follows_jr_reg
+                        ):
+                            for m in range(run_start, k):
+                                jtab_mask[m] = True
+                else:
+                    k += 1
+
+        for k, val in enumerate(vals):
+            if jtab_mask[k]:
+                continue
             if base <= val < end and (val & 3) == 0:
                 idx = (val - base) >> 2
                 if looks_like_fn_start(idx):
@@ -719,8 +875,57 @@ def is_control_flow(w: int) -> bool:
     return False
 
 
-def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], stats: LifterStats) -> str:
+def detect_sdk_sif_hooks(elf: PS2Elf, funcs: List[Tuple[int, int]]) -> Dict[int, str]:
+    """
+    Game-agnostic hardware-signature detector for Sony EE SDK libsif functions.
+    Matches universal PS2 SIF protocol constants (DMAC SIF0 0x1000C000, SIF CMD IDs
+    0x80000003/0x80000008/0x80000009/0x8000000a/0x8000000c) across any PS2 ELF.
+    """
+    hooks: Dict[int, str] = {}
+    for idx, (st, en) in enumerate(funcs):
+        has_sif0_mmio = False
+        sif_cmds: Set[int] = set()
+        for pc in range(st, en, 4):
+            w = elf.insn_at(pc)
+            op = (w >> 26) & 0x3F
+            imm = w & 0xFFFF
+            if op == 0x0F and imm == 0x1000:
+                # Look ahead for 0xC000 (D5_CHCR SIF0)
+                for k in range(1, 6):
+                    if pc + k * 4 < en and (elf.insn_at(pc + k * 4) & 0xFFFF) == 0xC000:
+                        has_sif0_mmio = True
+            elif op == 0x0F and imm == 0x8000:
+                rt = (w >> 16) & 0x1F
+                for k in range(1, 10):
+                    if pc + k * 4 < en:
+                        nw = elf.insn_at(pc + k * 4)
+                        if ((nw >> 26) & 0x3F) == 0x0D and ((nw >> 21) & 0x1F) == rt:
+                            sif_cmds.add(0x80000000 | (nw & 0xFFFF))
+                            break
+        if has_sif0_mmio and (0x80000001 in sif_cmds or 0x80000002 in sif_cmds):
+            hooks[st] = "ps2cell_hle_sceSifInitCmd"
+        elif {0x80000008, 0x80000009, 0x8000000A, 0x8000000C}.issubset(sif_cmds):
+            hooks[st] = "ps2cell_hle_sceSifInitRpc"
+        elif sif_cmds == {0x8000000C} and (en - st) >= 128:
+            hooks[st] = "ps2cell_hle_sceSifGetOtherData"
+        elif sif_cmds == {0x80000009} and (en - st) >= 128:
+            hooks[st] = "ps2cell_hle_sceSifBindRpc"
+        elif sif_cmds == {0x8000000A} and (en - st) >= 128:
+            hooks[st] = "ps2cell_hle_sceSifCallRpc"
+            if idx + 1 < len(funcs) and (funcs[idx + 1][1] - funcs[idx + 1][0]) <= 128:
+                hooks[funcs[idx + 1][0]] = "ps2cell_hle_sceSifCheckStatRpc"
+        elif {0x80000002, 0x80000003}.issubset(sif_cmds) and (en - st) >= 128:
+            hooks[st] = "ps2cell_hle_sceSifRebootIop"
+            if idx + 1 < len(funcs) and (funcs[idx + 1][1] - funcs[idx + 1][0]) <= 128:
+                hooks[funcs[idx + 1][0]] = "ps2cell_hle_sceSifSyncIop"
+    return hooks
+
+
+def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], stats: LifterStats,
+                  sdk_hooks: Optional[Dict[int, str]] = None) -> str:
     stats.functions += 1
+    if sdk_hooks and start_pc in sdk_hooks:
+        return f"void fn_{start_pc:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{\n    {sdk_hooks[start_pc]}(ctx, mem);\n}}"
     lines: List[str] = []
     labels: Set[int] = set()
 
@@ -896,7 +1101,10 @@ def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], 
 
         pc += 8
 
-    lines.append("    FLUSH_CTX(); return;")
+    if end_pc in fn_starts:
+        lines.append(f"    FLUSH_CTX(); fn_{end_pc:08x}(ctx, mem); return;")
+    else:
+        lines.append("    FLUSH_CTX(); return;")
     for dpc, dstmt, next_pc in deferred_delay_labels:
         if dpc not in emitted_labels:
             lines.append(f"  L_{dpc:08x}:;")
@@ -904,6 +1112,8 @@ def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], 
                 lines.append(f"    {dstmt}")
             if next_pc < end_pc:
                 lines.append(f"    goto L_{next_pc:08x};")
+            elif end_pc in fn_starts:
+                lines.append(f"    FLUSH_CTX(); fn_{end_pc:08x}(ctx, mem); return;")
             else:
                 lines.append("    FLUSH_CTX(); return;")
     lines.append("}")
@@ -943,6 +1153,9 @@ def main() -> int:
     if args.limit > 0:
         funcs = funcs[: args.limit]
     fn_starts = {st for st, _ in funcs}
+    sdk_hooks = detect_sdk_sif_hooks(elf, funcs)
+    print(f"ps2recomp_cell: auto-detected {len(sdk_hooks)} Sony libsif HLE hooks: " +
+          ", ".join(f"{v}@0x{k:08x}" for k, v in sorted(sdk_hooks.items())))
 
     os.makedirs(args.out, exist_ok=True)
     stats = LifterStats()
@@ -969,7 +1182,7 @@ def main() -> int:
             cf.write(COMMON_HEADER)
             cf.write("\n")
             for st, en in chunk_funcs:
-                cf.write(lift_function(elf, st, en, fn_starts, stats))
+                cf.write(lift_function(elf, st, en, fn_starts, stats, sdk_hooks))
                 cf.write("\n\n")
 
     # Emit registration table

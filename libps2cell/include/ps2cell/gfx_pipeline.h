@@ -93,6 +93,7 @@ struct ps2_vif1 {
     uint8_t  wl;         /* CYCLE.WL (write length) */
     uint8_t  mode;       /* STMOD: 0=Normal, 1=Offset(+ROW), 2=Diff(+ROW, update ROW) */
     uint8_t  mark_seen;
+    uint8_t  dbf;        /* Double-buffer flag (cleared on OFFSET, toggled on MSCAL/MSCNT) */
 
     uint16_t base;       /* Double-buffer base (qwords) */
     uint16_t offset;     /* Double-buffer offset (qwords) */
@@ -109,6 +110,13 @@ struct ps2_vif1 {
     uint32_t unpacks_executed;
     uint32_t direct_qwords;
     uint32_t mpg_insns;
+
+    /* Stateful streaming across TTE and split DMA tags */
+    uint8_t  stream_mode;      /* 0=idle, 1=DIRECT, 2=MPG, 3=UNPACK, 4=STMASK, 5=STROW, 6=STCOL */
+    uint32_t stream_rem_words;
+    uint32_t stream_code;
+    uint32_t stream_pos;
+    uint32_t stream_buf[2048]; /* Holds up to max single UNPACK (1024 words) or partial DIRECT/MPG */
 
     ps2_vu1_t *vu1;
     ps2_gs_t  *gs;
@@ -155,6 +163,15 @@ struct ps2_gs {
     uint32_t trx_x;
     uint32_t trx_y;
 
+    /* Stateful GIFtag parser state across split DIRECT/PATH3 DMA tags */
+    uint8_t  gif_active;
+    uint8_t  gif_flg;
+    uint8_t  gif_eop;
+    uint8_t  gif_nreg;
+    uint8_t  gif_reg_idx;
+    uint32_t gif_loop_rem;
+    uint64_t gif_regs;
+
     /* Primitive vertex assembly queue (last 3 vertices for strip/fan/sprite) */
     ps2_gs_vertex_t vq[3];
     uint32_t        vq_count;
@@ -168,6 +185,7 @@ struct ps2_gs {
     uint64_t verts_kicked;
     uint64_t prims_drawn;
     uint64_t vram_bytes_uploaded;
+    uint32_t vram_page_gen[512]; /* Per-page (8 KB) generation counter bumped on TRXDIR upload */
 
     ps2_gs_draw_cb draw_cb;
     void          *draw_user;

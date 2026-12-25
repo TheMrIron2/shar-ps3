@@ -446,6 +446,18 @@ typedef struct ps2_recomp_bench_result {
 
 void ps2cell_recomp_run_microbench(uint32_t iterations, ps2_recomp_bench_result_t *out);
 
+/* Clean-Room Tier 1B Sony EE SDK libsif HLE Entry Points (auto-detected by ps2recomp_cell) */
+void ps2cell_hle_sif_init(void);
+void ps2cell_hle_pad_poll_frame(void);
+void ps2cell_hle_sceSifInitCmd(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifInitRpc(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifBindRpc(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifCheckStatRpc(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifGetOtherData(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifRebootIop(ps2_cpu_t *ctx, uint8_t *mem);
+void ps2cell_hle_sceSifSyncIop(ps2_cpu_t *ctx, uint8_t *mem);
+
 #ifdef __cplusplus
 }
 #endif

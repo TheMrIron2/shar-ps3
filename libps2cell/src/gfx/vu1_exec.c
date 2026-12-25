@@ -514,19 +514,24 @@ static void exec_lower(ps2_vu1_t *vu, uint32_t lo, uint16_t next_pc, vu_branch_t
                     vu->r_reg = 0x3F800000u | ((vu->r_reg ^ vu->vf[fs].u[fsf]) & 0x007FFFFFu);
                     return;
                 }
-                case 0x1Au: /* XGKICK */
+                case 0x19u: { /* MFP (bits[10:6]=0x19, fn=0x3C -> 0x67C) */
+                    float p4[4] = { vu->p, vu->p, vu->p, vu->p };
+                    vu_write_vf(vu, ft, dest, p4);
+                    return;
+                }
+                case 0x1Au: /* XTOP (bits[10:6]=0x1A, fn=0x3C -> 0x6BC) */
+                    vu_write_vi(vu, it, vu->top);
+                    return;
+                case 0x3Au: /* XITOP (bits[10:6]=0x1A, fn=0x3D -> 0x6BD) */
+                    vu_write_vi(vu, it, vu->itop);
+                    return;
+                case 0x1Bu: /* XGKICK (bits[10:6]=0x1B, fn=0x3C -> 0x6FC) */
                     vu->xgkicks_issued++;
                     if (vu->xgkick_cb) {
                         vu->xgkick_cb(vu, vu->vi[is] & 0x3FFu, vu->xgkick_user);
                     }
                     return;
-                case 0x3Au: /* XTOP */
-                    vu_write_vi(vu, it, vu->top);
-                    return;
-                case 0x5Au: /* XITOP */
-                    vu_write_vi(vu, it, vu->itop);
-                    return;
-                case 0x7Au: /* WAITP */
+                case 0x7Eu: /* WAITP (bits[10:6]=0x1E, fn=0x3F -> 0x7BF) */
                     return;
                 default:
                     return;
@@ -641,11 +646,13 @@ static void exec_lower(ps2_vu1_t *vu, uint32_t lo, uint16_t next_pc, vu_branch_t
             br->take_branch = true;
             br->branch_target = (uint16_t)(vu->vi[is] & 0x7FFu);
             break;
-        case 0x25u: /* JALR */
+        case 0x25u: { /* JALR (read target before writing link reg in case it == is) */
+            uint16_t tgt = (uint16_t)(vu->vi[is] & 0x7FFu);
             vu_write_vi(vu, it, (uint16_t)((next_pc + 1u) & 0x7FFu));
             br->take_branch = true;
-            br->branch_target = (uint16_t)(vu->vi[is] & 0x7FFu);
+            br->branch_target = tgt;
             break;
+        }
         case 0x28u: /* IBEQ */
             if (vu->vi[is] == vu->vi[it]) {
                 br->take_branch = true;
@@ -766,5 +773,16 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
             e_pending = true;
         }
     }
+#if !defined(__SPU__) && defined(PS2CELL_GFX_TRACE)
+    {
+        static uint32_t vu_timeout_log = 0;
+        if (vu_timeout_log < 3u) {
+            vu_timeout_log++;
+            extern void ps2cell_log(const char *fmt, ...);
+            ps2cell_log("  [VU1 TIMEOUT #%u] start=0x%03x stuck=0x%03x top=0x%x itop=0x%x\n",
+                        vu_timeout_log, start_pc, vu->pc, vu->top, vu->itop);
+        }
+    }
+#endif
     return -1; /* Cycle budget exceeded */
 }

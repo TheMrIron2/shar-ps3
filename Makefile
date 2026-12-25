@@ -44,10 +44,11 @@ PSL1GHT      ?= $(PS3DEV)
 LIB_INC      := -Ilibps2cell/include -Ilibps2cell/include/sce
 
 WARN_FLAGS   := -Wall -Wextra -Werror=implicit-function-declaration -Wno-unused-parameter
-HOST_CFLAGS  := -O2 -g -std=gnu11 -fno-strict-aliasing $(WARN_FLAGS) $(LIB_INC) -DPS2CELL_HOST=1
+REV_MEM      ?= 0
+HOST_CFLAGS  := -O2 -g -std=gnu11 -fno-strict-aliasing $(WARN_FLAGS) $(LIB_INC) -DPS2CELL_HOST=1 -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM)
 PPU_CFLAGS   := -O2 -g -std=gnu11 -mcpu=cell -mhard-float -ffunction-sections -fdata-sections \
                 -fno-strict-aliasing $(WARN_FLAGS) $(LIB_INC) \
-                -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 \
+                -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM) \
                 $(if $(LOG_IP),-DPS2CELL_LOG_IP='"$(LOG_IP)"')
 PPU_CXXFLAGS := -O2 -g -std=gnu++11 -mcpu=cell -mhard-float -ffunction-sections -fdata-sections \
                 -frtti -fno-exceptions -fno-strict-aliasing \
@@ -74,7 +75,8 @@ LIB_CORE_SRCS := \
 	libps2cell/src/gfx/gif_gs.c \
 	libps2cell/src/gfx/rsx_backend.c \
 	libps2cell/src/recomp/recomp_mmio.c \
-	libps2cell/src/recomp/recomp_runtime.c
+	libps2cell/src/recomp/recomp_runtime.c \
+	libps2cell/src/recomp/recomp_sif_hle.c
 
 LIB_HOST_SRCS := $(LIB_CORE_SRCS) libps2cell/src/platform/ps2cell_host.c
 LIB_PS3_SRCS  := $(LIB_CORE_SRCS) libps2cell/src/platform/ps2cell_ps3.c
@@ -124,26 +126,40 @@ recomp-gen:
 RECOMP_SRCS       := $(wildcard $(RECOMP_DIR)/recomp_chunk_*.c) $(RECOMP_DIR)/recomp_table.c
 RECOMP_HOST_OBJS  := $(patsubst %.c,$(HOST_DIR)/%.o,$(RECOMP_SRCS))
 RECOMP_PS3_OBJS   := $(patsubst %.c,$(PS3_DIR)/%.o,$(RECOMP_SRCS))
-RECOMP_CFLAGS     := -O1 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR)
+RECOMP_CFLAGS     := -O1 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR) -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM)
 
-$(HOST_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c
+SHAR_APPID        := SHAR00001
+SHAR_CONTENT      := UP0001-$(SHAR_APPID)_00-0000000000000000
+
+$(HOST_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(RECOMP_CFLAGS) -DPS2CELL_HOST=1 -c $< -o $@
 
-$(PS3_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c
+$(PS3_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) -mcpu=cell -mhard-float -ffunction-sections -fdata-sections $(RECOMP_CFLAGS) -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -c $< -o $@
 
 recomp-host: $(HOST_OBJS) $(RECOMP_HOST_OBJS) src/recomp_main.c
 	$(HOST_CC) $(HOST_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c $(HOST_OBJS) $(RECOMP_HOST_OBJS) -lpthread -lm -o $(HOST_DIR)/shar_recomp_host
-	@echo "=== Built PPC64 QEMU Recomp Host Binary: $(HOST_DIR)/shar_recomp_host ==="
+	@echo "=== Built PPC64 QEMU Recomp Host Binary: $(HOST_DIR)/shar_recomp_host (REV_MEM=$(REV_MEM)) ==="
 
 recomp-ps3: $(LIBPS2CELL_A) $(RECOMP_PS3_OBJS) src/recomp_main.c
 	$(PPU_CC) $(PPU_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c $(RECOMP_PS3_OBJS) $(LIBPS2CELL_A) $(PPU_LDFLAGS) $(PPU_LIBS) -o $(PS3_DIR)/shar_recomp.elf
+	@! ppu-readelf -SW $(PS3_DIR)/shar_recomp.elf | grep -E ' \.(lib\.stub|data\.sceFStub|rodata\.sceFNID)\.' || \
+	  { echo "ERROR: stray PRX import sections outside import table!"; rm -f $(PS3_DIR)/shar_recomp.elf; exit 1; }
 	$(SPRXLINKER) $(PS3_DIR)/shar_recomp.elf
 	$(PPU_STRIP) -o $(PS3_DIR)/shar_recomp.strip.elf $(PS3_DIR)/shar_recomp.elf
 	$(MAKE_SELF) $(PS3_DIR)/shar_recomp.strip.elf $(PS3_DIR)/shar_recomp.self
-	@echo "=== Built PS3 Recomp CEX SELF: $(PS3_DIR)/shar_recomp.self ==="
+	$(FSELF) $(PS3_DIR)/shar_recomp.strip.elf $(PS3_DIR)/shar_recomp.fake.self
+	rm -rf $(PS3_DIR)/shar_pkg
+	mkdir -p $(PS3_DIR)/shar_pkg/USRDIR
+	$(MAKE_SELF_NP) $(PS3_DIR)/shar_recomp.strip.elf $(PS3_DIR)/shar_pkg/USRDIR/EBOOT.BIN $(SHAR_CONTENT) > /dev/null
+	cp $(PS3DEV)/bin/ICON0.PNG $(PS3_DIR)/shar_pkg/ICON0.PNG
+	$(SFO_TOOL) --title "Simpsons Hit & Run PS3" --appid $(SHAR_APPID) -f $(PS3DEV)/bin/sfo.xml $(PS3_DIR)/shar_pkg/PARAM.SFO
+	$(PKG_TOOL) --contentid $(SHAR_CONTENT) $(PS3_DIR)/shar_pkg/ $(PS3_DIR)/shar_recomp.pkg > /dev/null
+	cp $(PS3_DIR)/shar_recomp.pkg $(PS3_DIR)/shar_recomp.gnpdrm.pkg
+	$(PKG_FINALIZE) $(PS3_DIR)/shar_recomp.gnpdrm.pkg > /dev/null
+	@echo "=== Built PS3 SHAR Recomp SELF & PKG: $(PS3_DIR)/shar_recomp.self + .pkg (REV_MEM=$(REV_MEM)) ==="
 
 # ---------------------------------------------------------------------------
 # Track A SHAR staging & Radical FTech library cross-builds (ppu-g++ LP64)
@@ -229,7 +245,9 @@ ftech-radcore: $(LIBRADCORE_A)
 # ---------------------------------------------------------------------------
 # Host big-endian PPC64 verification tests (QEMU)
 # ---------------------------------------------------------------------------
-$(HOST_DIR)/%.o: %.c
+LIB_HDRS := $(wildcard libps2cell/include/ps2cell/*.h libps2cell/include/sce/*.h)
+
+$(HOST_DIR)/%.o: %.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
 
@@ -287,7 +305,7 @@ spu: $(SPU2_ELF) $(VIF_SPU_ELF)
 # ---------------------------------------------------------------------------
 # PS3 PPU static library (libps2cell.a) + P2 PS3 showcase SELF & PKG
 # ---------------------------------------------------------------------------
-$(PS3_DIR)/%.o: %.c
+$(PS3_DIR)/%.o: %.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) $(PPU_CFLAGS) -c $< -o $@
 

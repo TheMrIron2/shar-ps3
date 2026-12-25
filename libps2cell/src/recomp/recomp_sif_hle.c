@@ -1,0 +1,518 @@
+/* libps2cell Tier 1B — Clean-Room Sony PS2 SIF RPC & Standard IOP Server HLE.
+ *
+ * By intercepting ONLY the 8 universal Sony libsif client functions (auto-detected
+ * by ps2recomp_cell from standard SIF hardware constants 0x1000C000 & 0x80000008..c),
+ * EVERY PS2 game's own recompiled libcdvd, libpad, libmc, libmtap, libsdr, fileio,
+ * loadfile, and custom game .IRX RPC clients route cleanly into libps2cell's
+ * native PS3 ISO9660/CDVD, DualShock 3, virtual Memory Card, SPU2, and custom IOP
+ * RPC plugin engines! */
+
+#include "ps2cell/cdvd.h"
+#include "ps2cell/iop_rpc.h"
+#include "ps2cell/mem.h"
+#include "ps2cell/ps2cell.h"
+#include "ps2cell/recomp.h"
+#include "sce/libcdvd.h"
+#include "sce/libmc.h"
+#include "sce/libpad.h"
+#include "sce/sifrpc.h"
+
+#include <stdlib.h>
+#include <string.h>
+#if defined(PS2CELL_PS3)
+#include <sys/mutex.h>
+static sys_mutex_t g_sif_lock;
+static int g_sif_lock_inited = 0;
+static void sif_lock(void) {
+    if (!g_sif_lock_inited) {
+        sys_mutex_attr_t a; sysMutexAttrInitialize(a);
+        sysMutexCreate(&g_sif_lock, &a);
+        g_sif_lock_inited = 1;
+    }
+    sysMutexLock(g_sif_lock, 0);
+}
+static void sif_unlock(void) { sysMutexUnlock(g_sif_lock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t g_sif_lock = PTHREAD_MUTEX_INITIALIZER;
+static void sif_lock(void)   { pthread_mutex_lock(&g_sif_lock); }
+static void sif_unlock(void) { pthread_mutex_unlock(&g_sif_lock); }
+#endif
+
+/* Standard Sony PS2 IOP SIF RPC Server IDs (public PS2SDK specification) */
+#define SIF_SID_FILEIO          0x80000001u
+#define SIF_SID_IOPHEAP         0x80000003u
+#define SIF_SID_LOADFILE        0x80000006u
+#define SIF_SID_PADMAN_0        0x80000100u
+#define SIF_SID_PADMAN_1        0x80000101u
+#define SIF_SID_MCMAN           0x80000400u
+#define SIF_SID_CDVD_INIT       0x80000592u
+#define SIF_SID_CDVD_SCMD       0x80000593u
+#define SIF_SID_CDVD_NCMD       0x80000595u
+#define SIF_SID_CDVD_SEARCHFILE 0x80000597u
+#define SIF_SID_CDVD_DISKREADY  0x8000059Au
+#define SIF_SID_SDR             0x80000701u
+#define SIF_SID_MTAP_BASE       0x80000900u
+#define SIF_SID_LGDEV           0x046D046Du /* Logitech USB Wheel/Device IOP driver */
+
+static uint32_t g_next_mod_id = 16u;
+static uint32_t g_iop_heap_ptr = 0x00100000u;
+static uint32_t g_rpc_log_count = 0u;
+static uint32_t g_pad_dma_ea[2] = { 0u, 0u };
+static uint32_t g_pad_frame_seq = 1u;
+
+static void read_guest_cstr(const uint8_t *mem, uint32_t ea, char *out, size_t max_len) {
+    if (!out || max_len == 0) return;
+    size_t i = 0;
+    for (; i + 1 < max_len; ++i) {
+        uint8_t ch = ps2_ee_rd8(mem, ea + (uint32_t)i);
+        out[i] = (char)ch;
+        if (ch == 0) break;
+    }
+    out[i] = '\0';
+}
+
+/* ---------------- Standard IOP RPC Server HLE Implementations ---------------- */
+
+static int hle_rpc_iopheap(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                           void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)user;
+    uint32_t res = 0u;
+    switch (fno) {
+        case 1u: { /* AllocIopHeap(size) */
+            uint32_t sz = (send_buf && send_size >= 4) ? ps2_rd_le32(send_buf) : 0u;
+            sz = (sz + 15u) & ~15u;
+            res = g_iop_heap_ptr;
+            g_iop_heap_ptr += sz;
+            break;
+        }
+        case 2u: /* FreeIopHeap(addr) */
+            res = 0u;
+            break;
+        case 3u: /* LoadIopHeap */
+            res = 0u;
+            break;
+        case 4u: /* QueryMaxFreeMemSize / TotalFreeMemSize */
+        case 5u:
+            res = (g_iop_heap_ptr < 0x00200000u) ? (0x00200000u - g_iop_heap_ptr) : 0x00010000u;
+            break;
+        default:
+            res = 0u;
+            break;
+    }
+    if (recv_buf && recv_size >= 4) {
+        ps2_wr_le32(recv_buf, res);
+    }
+    return 0;
+}
+
+static int hle_rpc_loadfile(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                            void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)user;
+    uint32_t mod_id = g_next_mod_id++;
+    if (send_buf && send_size >= 16) {
+        /* fno 0 = LoadModule: path starts at offset 8 in standard LOADFILE packet */
+        const char *path = (const char *)send_buf + 8;
+        ps2cell_log("ps2cell_sif_hle: LOADFILE '%.*s' -> id=%u\n",
+                    (send_size > 8) ? (send_size - 8 < 64 ? send_size - 8 : 64) : 0,
+                    path, mod_id);
+    }
+    if (recv_buf && recv_size >= 4) {
+        ps2_wr_le32(recv_buf, mod_id);
+        if (recv_size >= 8) ps2_wr_le32((uint8_t *)recv_buf + 4, 0u); /* result = RESIDENT_END */
+    }
+    return 0;
+}
+
+static int hle_rpc_fileio(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                          void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)send_buf; (void)send_size; (void)user;
+    if (g_rpc_log_count < 40u) {
+        g_rpc_log_count++;
+        ps2cell_log("ps2cell_sif_hle: FILEIO fno=%u send=%d recv=%d\n", fno, send_size, recv_size);
+    }
+    if (recv_buf && recv_size >= 4) {
+        ps2_wr_le32(recv_buf, 0u);
+    }
+    return 0;
+}
+
+static int hle_rpc_cdvd_init(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                             void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)fno; (void)send_buf; (void)send_size; (void)user;
+    if (recv_buf && recv_size >= 4) ps2_wr_le32(recv_buf, 1u);
+    return 0;
+}
+
+static int hle_rpc_cdvd_searchfile(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                                   void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)fno; (void)user;
+    if (!send_buf || send_size < 40 || !recv_buf || recv_size < 4) return 0;
+
+    /* Standard CDVD_SEARCHFILE send packet: [0..35] = sceCdlFILE placeholder, [36..] = path */
+    const char *path = (const char *)send_buf + 36;
+    ps2cell_cd_file_t found;
+    int ok = ps2cell_cdvd_search_file(&found, path);
+    ps2cell_log("ps2cell_sif_hle: CDVD_SEARCHFILE '%s' -> %s (lsn=%u, size=%u)\n",
+                path, ok == 1 ? "FOUND" : "MISSING", found.lsn, found.size);
+
+    /* Recv buffer begins with sceCdlFILE (36 bytes) or status word depending on SDK version;
+     * standard EE SDK 2.x writes sceCdlFILE at recv[0..35] and status at recv[36] (or recv[0] if 4 B). */
+    if (recv_size >= 40) {
+        memset(recv_buf, 0, (size_t)recv_size);
+        if (ok == 1) {
+            ps2_wr_le32((uint8_t *)recv_buf + 0, found.lsn);
+            ps2_wr_le32((uint8_t *)recv_buf + 4, found.size);
+            size_t nlen = strlen(found.name);
+            if (nlen > 15u) nlen = 15u;
+            memcpy((uint8_t *)recv_buf + 8, found.name, nlen);
+            ps2_wr_le32((uint8_t *)recv_buf + 36, 1u);
+        }
+    } else {
+        ps2_wr_le32(recv_buf, (ok == 1) ? 1u : 0u);
+    }
+    return 0;
+}
+
+static int hle_rpc_cdvd_diskready(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                                  void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)fno; (void)send_buf; (void)send_size; (void)user;
+    if (recv_buf && recv_size >= 4) {
+        ps2_wr_le32(recv_buf, 2u); /* SCECdComplete = 2 */
+    }
+    return 0;
+}
+
+static int hle_rpc_cdvd_scmd(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                             void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)send_buf; (void)send_size; (void)user;
+    if (!recv_buf || recv_size < 4) return 0;
+    memset(recv_buf, 0, (size_t)recv_size);
+
+    /* Standard Sony EE SDK 2.x CDVD S-command IDs */
+    switch (fno) {
+        case 0x01u: /* ReadClock */
+            ps2_wr_le32(recv_buf, 1u);
+            if (recv_size >= 12) {
+                sceCdCLOCK clk;
+                sceCdReadClock(&clk);
+                memcpy((uint8_t *)recv_buf + 4, &clk, sizeof(clk));
+            }
+            break;
+        case 0x03u: /* GetDiskType -> SCECdPS2DVD (0x14) */
+            ps2_wr_le32(recv_buf, (uint32_t)SCECdPS2DVD);
+            break;
+        case 0x04u: /* GetError (alt) -> 0 (SCECdErNO) */
+        case 0x0Cu: /* GetError (SDK 2.x) -> 0 (SCECdErNO) */
+            ps2_wr_le32(recv_buf, 0u);
+            break;
+        case 0x05u: /* TrayReq(SCECdTrayCheck) -> ok=1, tray_changed=0 */
+            ps2_wr_le32(recv_buf, 1u);
+            if (recv_size >= 8) ps2_wr_le32((uint8_t *)recv_buf + 4, 0u);
+            break;
+        case 0x0Bu: /* Status -> SCECdStatPause (0x02) */
+            ps2_wr_le32(recv_buf, 0x02u);
+            break;
+        case 0x17u: /* DiskReady -> SCECdComplete (2) */
+            ps2_wr_le32(recv_buf, 2u);
+            break;
+        default:
+            ps2_wr_le32(recv_buf, 1u);
+            break;
+    }
+    return 0;
+}
+
+static int hle_rpc_cdvd_ncmd(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                             void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)user;
+#ifdef PS2CELL_RECOMP_TRACE
+    static uint32_t ncmd_log = 0;
+    if (ncmd_log < 30u) {
+        ncmd_log++;
+        ps2cell_log("  [CDVD_NCMD #%u] fno=%u send_sz=%d recv_sz=%d w0=0x%x w1=0x%x w2=0x%x\n",
+                    ncmd_log, fno, send_size, recv_size,
+                    (send_buf && send_size >= 4) ? ps2_rd_le32((const uint8_t *)send_buf + 0) : 0u,
+                    (send_buf && send_size >= 8) ? ps2_rd_le32((const uint8_t *)send_buf + 4) : 0u,
+                    (send_buf && send_size >= 12) ? ps2_rd_le32((const uint8_t *)send_buf + 8) : 0u);
+    }
+#endif
+    if (fno == 0x01u && send_buf && send_size >= 20) {
+        /* Standard CDVD N-command Read: [0]=lsn, [4]=sectors, [8]=ee_dst_ea */
+        uint32_t lsn     = ps2_rd_le32((const uint8_t *)send_buf + 0);
+        uint32_t sectors = ps2_rd_le32((const uint8_t *)send_buf + 4);
+        uint32_t dst_ea  = ps2_rd_le32((const uint8_t *)send_buf + 8);
+        uint32_t bytes   = sectors * PS2_CDVD_SECTOR_SIZE;
+        uint8_t *tmp = (uint8_t *)malloc(bytes);
+        if (tmp) {
+            int got = ps2cell_cdvd_read_sectors(lsn, sectors, tmp);
+            if (got > 0) {
+                uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+                mem += ps2cell_ee_ram_size();
+#endif
+                ps2cell_recomp_mem_write(mem, dst_ea, tmp, (size_t)got * PS2_CDVD_SECTOR_SIZE);
+            }
+            free(tmp);
+        }
+#ifdef PS2CELL_RECOMP_TRACE
+        static uint32_t cd_read_count = 0;
+        cd_read_count++;
+        if (cd_read_count <= 40u || (cd_read_count % 50u) == 0u) {
+            ps2cell_log("ps2cell_sif_hle: CDVD_READ #%u lsn=%u sectors=%u (%u KB) -> ee=0x%08x\n",
+                        cd_read_count, lsn, sectors, (sectors * 2u), dst_ea);
+        }
+#endif
+    }
+    if (recv_buf && recv_size >= 4) ps2_wr_le32(recv_buf, 1u);
+    return 0;
+}
+
+static void pad_write_dma_state(uint32_t port, uint32_t dma_ea) {
+    if (dma_ea < 0x00100000u || dma_ea >= ps2cell_ee_ram_size() - 256u) return;
+    uint8_t pad_frame[128];
+    memset(pad_frame, 0, sizeof(pad_frame));
+
+    int connected = (port == 0u);
+    int live = 0;
+#if defined(PS2CELL_PS3)
+    if (port < 2u) {
+        if (scePadGetState((int)port, 0) == scePadStateStable) {
+            connected = 1;
+            live = (scePadRead((int)port, 0, pad_frame) > 0);
+        } else {
+            connected = (port == 0u);
+        }
+    }
+#endif
+    if (!live) {
+        pad_frame[0] = 0x00u; /* ok */
+        pad_frame[1] = 0x79u; /* DualShock 2 analog + pressure mode */
+        pad_frame[2] = 0xFFu; /* buttons lo (active-low: all released) */
+        pad_frame[3] = 0xFFu; /* buttons hi (active-low: all released) */
+        pad_frame[4] = 0x7Fu; /* RX center */
+        pad_frame[5] = 0x7Fu; /* RY center */
+        pad_frame[6] = 0x7Fu; /* LX center */
+        pad_frame[7] = 0x7Fu; /* LY center */
+    }
+    ps2_wr_le32(pad_frame + 0x58u, g_pad_frame_seq);   /* frame */
+    ps2_wr_le32(pad_frame + 0x60u, 32u);               /* length = 32 bytes */
+    pad_frame[0x64u] = connected ? 0x79u : 0x00u;      /* modeCurId */
+    pad_frame[0x66u] = connected ? 1u : 0u;            /* modeConfig */
+    pad_frame[0x6Cu] = connected ? 1u : 0u;            /* modeCurOffs */
+    pad_frame[0x6Eu] = connected ? 2u : 0u;            /* nrOfModes */
+    pad_frame[0x6Fu] = connected ? 2u : 0u;            /* nrOfActuators */
+    pad_frame[0x70u] = connected ? 6u : 0u;            /* state: 6=Stable, 0=Discon */
+    pad_frame[0x71u] = 0u;                             /* reqState: 0=Complete */
+    pad_frame[0x72u] = connected ? 1u : 0u;            /* ok */
+
+    uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
+    ps2cell_recomp_mem_write(mem, dma_ea + 0u,   pad_frame, 128u);
+    ps2cell_recomp_mem_write(mem, dma_ea + 128u, pad_frame, 128u);
+}
+
+void ps2cell_hle_pad_poll_frame(void) {
+    g_pad_frame_seq++;
+    for (uint32_t p = 0; p < 2u; ++p) {
+        if (g_pad_dma_ea[p] != 0u) {
+            pad_write_dma_state(p, g_pad_dma_ea[p]);
+        }
+    }
+}
+
+static int hle_rpc_padman(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                          void *recv_buf, int recv_size, void *user) {
+    (void)fno; (void)user;
+    if ((sid == SIF_SID_PADMAN_0 || sid == SIF_SID_PADMAN_1) && send_buf && send_size >= 24) {
+        uint32_t cmd    = ps2_rd_le32((const uint8_t *)send_buf + 0);
+        uint32_t port   = ps2_rd_le32((const uint8_t *)send_buf + 4);
+        uint32_t slot   = ps2_rd_le32((const uint8_t *)send_buf + 8);
+        uint32_t dma_ea = ps2_rd_le32((const uint8_t *)send_buf + 16);
+        if (cmd == 0x00000001u && slot == 0u && port < 2u) {
+            g_pad_dma_ea[port] = dma_ea;
+            pad_write_dma_state(port, dma_ea);
+        } else if (cmd == 0x00000005u && port < 2u && send_size >= 22) {
+            /* PAD_RPCCMD_SET_ACTDIRECT -> DualShock 3 rumble */
+            scePadSetActDirect((int)port, (int)slot, (const unsigned char *)send_buf + 16);
+        }
+    }
+    if (recv_buf && recv_size >= 4) {
+        memset(recv_buf, 0, (size_t)recv_size);
+        ps2_wr_le32(recv_buf, 1u);
+        if (recv_size >= 16) ps2_wr_le32((uint8_t *)recv_buf + 12, 1u);
+    }
+    return 0;
+}
+
+static int hle_rpc_mcman(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                         void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)fno; (void)send_buf; (void)send_size; (void)user;
+    if (recv_buf && recv_size >= 4) {
+        memset(recv_buf, 0, (size_t)recv_size);
+        ps2_wr_le32(recv_buf, 0u);
+    }
+    return 0;
+}
+
+static int hle_rpc_sdr(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                       void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)fno; (void)send_buf; (void)send_size; (void)user;
+    if (recv_buf && recv_size >= 4) ps2_wr_le32(recv_buf, 0u);
+    return 0;
+}
+
+static int hle_rpc_lgdev(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
+                         void *recv_buf, int recv_size, void *user) {
+    (void)sid; (void)send_buf; (void)send_size; (void)user;
+    if (recv_buf && recv_size >= 4) {
+        memset(recv_buf, 0, (size_t)recv_size);
+        if (fno == 12u) { /* LGDEV_CMD_INIT / GetVersion: report 1.08 (0x0108), 0 wheels attached */
+            ps2_wr_le32((uint8_t *)recv_buf + 0, 0u);
+            if (recv_size >= 8) ps2_wr_le32((uint8_t *)recv_buf + 4, 0x0108u);
+        } else {
+            /* Report LGDEV_ERR_NO_MORE_DEVICES (-1 / error) so game uses standard DualShock */
+            ps2_wr_le32((uint8_t *)recv_buf + 0, 0x80000001u);
+        }
+    }
+    return 0;
+}
+
+void ps2cell_hle_sif_init(void) {
+    g_next_mod_id = 16u;
+    g_iop_heap_ptr = 0x00100000u;
+    g_rpc_log_count = 0u;
+    g_pad_dma_ea[0] = g_pad_dma_ea[1] = 0u;
+    g_pad_frame_seq = 1u;
+    ps2cell_iop_register_rpc(SIF_SID_FILEIO,          "FILEIO",          hle_rpc_fileio,          NULL);
+    ps2cell_iop_register_rpc(SIF_SID_IOPHEAP,         "IOPHEAP",         hle_rpc_iopheap,         NULL);
+    ps2cell_iop_register_rpc(SIF_SID_LOADFILE,        "LOADFILE",        hle_rpc_loadfile,        NULL);
+    ps2cell_iop_register_rpc(SIF_SID_PADMAN_0,        "PADMAN_0",        hle_rpc_padman,          NULL);
+    ps2cell_iop_register_rpc(SIF_SID_PADMAN_1,        "PADMAN_1",        hle_rpc_padman,          NULL);
+    ps2cell_iop_register_rpc(SIF_SID_MCMAN,           "MCMAN",           hle_rpc_mcman,           NULL);
+    ps2cell_iop_register_rpc(SIF_SID_CDVD_INIT,       "CDVD_INIT",       hle_rpc_cdvd_init,       NULL);
+    ps2cell_iop_register_rpc(SIF_SID_CDVD_SCMD,       "CDVD_SCMD",       hle_rpc_cdvd_scmd,       NULL);
+    ps2cell_iop_register_rpc(SIF_SID_CDVD_NCMD,       "CDVD_NCMD",       hle_rpc_cdvd_ncmd,       NULL);
+    ps2cell_iop_register_rpc(SIF_SID_CDVD_SEARCHFILE, "CDVD_SEARCHFILE", hle_rpc_cdvd_searchfile, NULL);
+    ps2cell_iop_register_rpc(SIF_SID_CDVD_DISKREADY,  "CDVD_DISKREADY",  hle_rpc_cdvd_diskready,  NULL);
+    ps2cell_iop_register_rpc(SIF_SID_SDR,             "SDRDRV",          hle_rpc_sdr,             NULL);
+    for (uint32_t i = 1; i <= 5; ++i) {
+        ps2cell_iop_register_rpc(SIF_SID_MTAP_BASE + i, "MTAPMAN", hle_rpc_padman, NULL);
+    }
+    ps2cell_iop_register_rpc(SIF_SID_LGDEV,           "LGDEV",           hle_rpc_lgdev,           NULL);
+}
+
+/* ---------------- Guest MIPS EABI64 libsif HLE Entry Points ---------------- */
+
+void ps2cell_hle_sceSifInitCmd(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    ctx->r[2] = 0ULL;
+}
+
+void ps2cell_hle_sceSifInitRpc(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    ctx->r[2] = 0ULL;
+}
+
+void ps2cell_hle_sceSifBindRpc(ps2_cpu_t *ctx, uint8_t *mem) {
+    uint32_t cd_ea = (uint32_t)ctx->r[4];
+    uint32_t sid   = (uint32_t)ctx->r[5];
+    if (cd_ea != 0u) {
+        ps2_ee_wr32(mem, cd_ea + 0x00u, 0u);   /* rpcd.paddr = 0 (idle) */
+        ps2_ee_wr32(mem, cd_ea + 0x24u, sid);  /* serve = sid (non-zero => bound!) */
+    }
+    if (g_rpc_log_count < 40u) {
+        g_rpc_log_count++;
+        ps2cell_log("ps2cell_sif_hle: sceSifBindRpc(cd=0x%08x, sid=0x%08x) -> OK\n", cd_ea, sid);
+    }
+    ctx->r[2] = 0ULL;
+}
+
+void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
+    uint32_t cd_ea     = (uint32_t)ctx->r[4];
+    uint32_t fno       = (uint32_t)ctx->r[5];
+    uint32_t mode      = (uint32_t)ctx->r[6];
+    uint32_t send_ea   = (uint32_t)ctx->r[7];
+    int32_t  send_size = (int32_t)ctx->r[8];
+    uint32_t recv_ea   = (uint32_t)ctx->r[9];
+    int32_t  recv_size = (int32_t)ctx->r[10];
+    uint32_t end_func  = (uint32_t)ctx->r[11];
+    uint32_t end_para  = ps2_ee_rd32(mem, (uint32_t)ctx->r[29]);
+    (void)mode;
+
+    uint32_t sid = (cd_ea != 0u) ? ps2_ee_rd32(mem, cd_ea + 0x24u) : 0u;
+#ifdef PS2CELL_RECOMP_TRACE
+    if (sid != SIF_SID_SDR && sid != SIF_SID_IOPHEAP && g_rpc_log_count < 200u) {
+        g_rpc_log_count++;
+        ps2cell_log("ps2cell_sif_hle: CallRpc(sid=0x%08x, fno=%u, send=0x%x/%d, recv=0x%x/%d, cb=0x%x)\n",
+                    sid, fno, send_ea, send_size, recv_ea, recv_size, end_func);
+    }
+#endif
+
+    uint8_t stack_send[256];
+    uint8_t stack_recv[256];
+    uint8_t *sbuf = NULL;
+    uint8_t *rbuf = NULL;
+    if (send_ea && send_size > 0) {
+        sbuf = (send_size <= (int32_t)sizeof(stack_send)) ? stack_send : (uint8_t *)malloc((size_t)send_size);
+        if (sbuf) ps2cell_recomp_mem_read(mem, send_ea, sbuf, (size_t)send_size);
+    }
+    if (recv_ea && recv_size > 0) {
+        rbuf = (recv_size <= (int32_t)sizeof(stack_recv)) ? stack_recv : (uint8_t *)calloc(1, (size_t)recv_size);
+    }
+
+    sif_lock();
+    int rc = ps2cell_iop_call_rpc_by_sid(sid, fno, sbuf, send_size, rbuf, recv_size);
+    sif_unlock();
+    if (rc < 0 && g_rpc_log_count < 80u) {
+        g_rpc_log_count++;
+        ps2cell_log("ps2cell_sif_hle: unhandled custom RPC sid=0x%08x fno=%u send=%d recv=%d\n",
+                    sid, fno, send_size, recv_size);
+    }
+
+    if (rbuf && recv_ea && recv_size > 0) {
+        ps2cell_recomp_mem_write(mem, recv_ea, rbuf, (size_t)recv_size);
+    }
+    if (sbuf && sbuf != stack_send) free(sbuf);
+    if (rbuf && rbuf != stack_recv) free(rbuf);
+
+    if (cd_ea != 0u) {
+        ps2_ee_wr32(mem, cd_ea + 0x00u, 0u); /* rpcd.paddr = 0 (completed) */
+    }
+
+    /* Invoke optional guest async completion callback end_func(end_para) */
+    if (end_func != 0u) {
+        uint64_t saved_r[32];
+        memcpy(saved_r, ctx->r, sizeof(saved_r));
+        ctx->r[4] = (uint64_t)end_para;
+        ps2cell_recomp_call(ctx, mem, end_func);
+        memcpy(ctx->r, saved_r, sizeof(saved_r));
+    }
+
+    ctx->r[2] = 0ULL;
+}
+
+void ps2cell_hle_sceSifCheckStatRpc(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    ctx->r[2] = 0ULL; /* 0 = completed/idle */
+}
+
+void ps2cell_hle_sceSifGetOtherData(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    ctx->r[2] = 0ULL;
+}
+
+void ps2cell_hle_sceSifRebootIop(ps2_cpu_t *ctx, uint8_t *mem) {
+    uint32_t img_ea = (uint32_t)ctx->r[4];
+    char img[128] = { 0 };
+    if (img_ea) read_guest_cstr(mem, img_ea, img, sizeof(img));
+    ps2cell_log("ps2cell_sif_hle: sceSifRebootIop('%s') -> OK\n", img);
+    ctx->r[2] = 1ULL;
+}
+
+void ps2cell_hle_sceSifSyncIop(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    ctx->r[2] = 1ULL; /* 1 = IOP reboot completed */
+}

@@ -109,6 +109,18 @@ int ps2cell_iop_unregister_rpc(uint32_t sid) {
     return -1;
 }
 
+int ps2cell_iop_call_rpc_by_sid(uint32_t sid, uint32_t fno,
+                                void *send_buf, int send_size,
+                                void *recv_buf, int recv_size) {
+    for (int i = 0; i < MAX_RPC_SERVERS; ++i) {
+        if (g_rpc_slots[i].used && g_rpc_slots[i].sid == sid && g_rpc_slots[i].fn) {
+            return g_rpc_slots[i].fn(sid, fno, send_buf, send_size,
+                                     recv_buf, recv_size, g_rpc_slots[i].userdata);
+        }
+    }
+    return -1;
+}
+
 int ps2cell_iop_register_module_hook(const char *irx_basename,
                                      ps2cell_iop_module_fn fn, void *userdata) {
     if (!irx_basename || !fn) {

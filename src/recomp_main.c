@@ -19,6 +19,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(PS2CELL_PS3)
+#include <signal.h>
+#include <unistd.h>
+static ps2_cpu_t *g_watchdog_cpu = NULL;
+static void watchdog_handler(int sig) {
+    (void)sig;
+    if (g_watchdog_cpu) {
+        fprintf(stderr, "\n[WATCHDOG] pc=0x%08x ra=0x%08x syscalls=%llu indirect=%llu\n",
+                g_watchdog_cpu->pc, (uint32_t)g_watchdog_cpu->r[31],
+                (unsigned long long)g_watchdog_cpu->syscalls_executed,
+                (unsigned long long)g_watchdog_cpu->indirect_calls);
+        fflush(stderr);
+    }
+    _exit(124);
+}
+#endif
 
 #if defined(PS2CELL_PS3)
 #include <sys/process.h>
@@ -62,6 +78,7 @@ int main(int argc, char **argv) {
     ps2cell_gfx_init();
     ps2cell_rsx_init(0u, 0u);
     ps2cell_rsx_attach_gs(ps2cell_get_gs());
+    ps2cell_rsx_begin_frame(0xFF000000u);
 
     if (ps2cell_recomp_init(PS2_RECOMP_TEXT_BASE, PS2_RECOMP_TEXT_SIZE) != 0) {
         ps2cell_log("recomp_main: failed to init Tier 1B dispatch table\n");
@@ -107,6 +124,15 @@ int main(int argc, char **argv) {
     ps2cell_log("recomp_main: booting guest ELF entry=0x%08x end=0x%08x (text=0x%08x..0x%08x)\n",
                 entry_pc, end_addr, PS2_RECOMP_TEXT_BASE,
                 PS2_RECOMP_TEXT_BASE + PS2_RECOMP_TEXT_SIZE);
+
+#if !defined(PS2CELL_PS3)
+    const char *wd = getenv("SHAR_WATCHDOG_SEC");
+    if (wd && atoi(wd) > 0) {
+        g_watchdog_cpu = &cpu;
+        signal(SIGALRM, watchdog_handler);
+        alarm((unsigned)atoi(wd));
+    }
+#endif
 
     ps2cell_recomp_call(&cpu, mem, entry_pc);
 

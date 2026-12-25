@@ -35,6 +35,9 @@ void ps2cell_iop_shutdown(void);
 int  ps2cell_iop_register_rpc(uint32_t sid, const char *name,
                               ps2cell_iop_rpc_fn fn, void *userdata);
 int  ps2cell_iop_unregister_rpc(uint32_t sid);
+int  ps2cell_iop_call_rpc_by_sid(uint32_t sid, uint32_t fno,
+                                 void *send_buf, int send_size,
+                                 void *recv_buf, int recv_size);
 
 int  ps2cell_iop_register_module_hook(const char *irx_basename,
                                       ps2cell_iop_module_fn fn, void *userdata);

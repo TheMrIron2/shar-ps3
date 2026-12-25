@@ -7,6 +7,7 @@
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
+#include "sce/eekernel.h"
 #include "sce/libdma.h"
 
 #include <string.h>
@@ -171,17 +172,22 @@ static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
 static void vif1_swap_buffers_and_run(ps2_vif1_t *vif, uint16_t start_pc, bool cont) {
     vif->itop = vif->itops;
     vif->top  = vif->tops;
-    /* Toggle double-buffer TOPS between BASE and BASE + OFFSET */
-    if (vif->tops == vif->base) {
-        vif->tops = (uint16_t)((vif->base + vif->offset) & 0x3FFu);
-    } else {
-        vif->tops = vif->base;
-    }
+    /* Hardware VIF1 double-buffer: DBF toggles on MSCAL/MSCNT, TOPS = BASE + (DBF ? OFFSET : 0) */
+    vif->dbf ^= 1u;
+    vif->tops = (uint16_t)((vif->base + (vif->dbf ? vif->offset : 0u)) & 0x3FFu);
 
     if (vif->vu1) {
         vif->vu1->top  = vif->top;
         vif->vu1->itop = vif->itop;
         uint16_t pc = cont ? vif->vu1->pc : start_pc;
+#ifdef PS2CELL_GFX_TRACE
+        static uint32_t mscal_log = 0;
+        if (mscal_log < 15u) {
+            mscal_log++;
+            ps2cell_log("  [VIF1 %s #%u] pc=0x%03x top=0x%x itop=0x%x base=0x%x ofs=0x%x\n",
+                        cont ? "MSCNT" : "MSCAL", mscal_log, pc, vif->top, vif->itop, vif->base, vif->offset);
+        }
+#endif
         ps2_vu1_run(vif->vu1, pc, 200000u);
     }
 }
@@ -194,20 +200,104 @@ void ps2_vif1_init(ps2_vif1_t *vif, ps2_vu1_t *vu1, ps2_gs_t *gs) {
     vif->gs  = gs;
 }
 
+static uint32_t vif1_unpack_expected_words(const ps2_vif1_t *vif, uint32_t vifcode) {
+    uint32_t cmd  = (vifcode >> 24) & 0x7Fu;
+    uint32_t vn   = (cmd >> 2) & 3u;
+    uint32_t vl   = cmd & 3u;
+    uint32_t num  = (vifcode >> 16) & 0xFFu;
+    if (num == 0u) num = 256u;
+    uint32_t elem_bytes = (vl == 3u) ? 2u : ((vn + 1u) * (4u >> vl));
+    uint32_t wl = vif->wl;
+    uint32_t cl = vif->cl ? vif->cl : 1u;
+    uint32_t in_count = (wl == 0u || cl >= wl)
+        ? num
+        : ((num / wl) * cl + ((num % wl) < cl ? (num % wl) : cl));
+    return (in_count * elem_bytes + 3u) >> 2;
+}
+
 int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count) {
     if (!vif || !words_le) return -1;
 
     uint32_t i = 0;
     while (i < word_count) {
+        /* First drain any multi-word VIF command that spanned a previous TTE / DMA tag */
+        if (vif->stream_mode != 0u) {
+            uint32_t avail = word_count - i;
+            uint32_t take  = (avail < vif->stream_rem_words) ? avail : vif->stream_rem_words;
+
+            if (vif->stream_mode == 1u) { /* DIRECT / DIRECTHL */
+                for (uint32_t k = 0; k < take; ++k) {
+                    vif->stream_buf[vif->stream_pos++] = words_le[i++];
+                    if (vif->stream_pos == 4u) {
+                        if (vif->gs) ps2_gs_feed_gif(vif->gs, vif->stream_buf, 1u);
+                        vif->direct_qwords++;
+                        vif->stream_pos = 0u;
+                    }
+                }
+            } else if (vif->stream_mode == 2u) { /* MPG */
+                for (uint32_t k = 0; k < take; ++k) {
+                    vif->stream_buf[vif->stream_pos++] = words_le[i++];
+                    if (vif->stream_pos == 2u) {
+                        if (vif->vu1) {
+                            ps2_vu1_load_code(vif->vu1, vif->stream_code & 0x7FFu, vif->stream_buf, 1u);
+                        }
+                        vif->stream_code = (vif->stream_code + 1u) & 0x7FFu;
+                        vif->mpg_insns++;
+                        vif->stream_pos = 0u;
+                    }
+                }
+            } else if (vif->stream_mode == 3u) { /* UNPACK */
+                for (uint32_t k = 0; k < take; ++k) {
+                    if (vif->stream_pos < 2048u) {
+                        vif->stream_buf[vif->stream_pos++] = words_le[i];
+                    }
+                    i++;
+                }
+            } else if (vif->stream_mode == 4u) { /* STMASK */
+                vif->mask = read_u32_le(words_le, i++);
+                take = 1u;
+            } else if (vif->stream_mode == 5u) { /* STROW */
+                for (uint32_t k = 0; k < take; ++k) {
+                    if (vif->stream_pos < 4u) vif->row[vif->stream_pos++] = read_u32_le(words_le, i);
+                    i++;
+                }
+            } else if (vif->stream_mode == 6u) { /* STCOL */
+                for (uint32_t k = 0; k < take; ++k) {
+                    if (vif->stream_pos < 4u) vif->col[vif->stream_pos++] = read_u32_le(words_le, i);
+                    i++;
+                }
+            }
+
+            vif->stream_rem_words -= take;
+            if (vif->stream_rem_words == 0u) {
+                if (vif->stream_mode == 3u) {
+                    vif1_unpack(vif, vif->stream_code, vif->stream_buf, vif->stream_pos);
+                }
+                vif->stream_mode = 0u;
+                vif->stream_pos  = 0u;
+            }
+            continue;
+        }
+
         uint32_t code = read_u32_le(words_le, i++);
+        bool     irq  = (code & 0x80000000u) != 0u;
         uint32_t cmd  = (code >> 24) & 0x7Fu;
         uint32_t num  = (code >> 16) & 0xFFu;
         uint32_t imm  = code & 0xFFFFu;
 
         if ((cmd & 0x60u) == 0x60u) {
             /* UNPACK */
-            uint32_t used = vif1_unpack(vif, code, words_le + i, word_count - i);
-            i += used;
+            uint32_t need = vif1_unpack_expected_words(vif, code);
+            if (need <= word_count - i) {
+                uint32_t used = vif1_unpack(vif, code, words_le + i, word_count - i);
+                i += used;
+            } else {
+                vif->stream_mode      = 3u;
+                vif->stream_code      = code;
+                vif->stream_rem_words = need;
+                vif->stream_pos       = 0u;
+            }
+            if (irq) ps2cell_intc_raise(INTC_VIF1);
             continue;
         }
 
@@ -220,6 +310,7 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
                 break;
             case 0x02u: /* OFFSET */
                 vif->offset = (uint16_t)(imm & 0x3FFu);
+                vif->dbf    = 0u;
                 vif->tops   = vif->base;
                 break;
             case 0x03u: /* BASE */
@@ -252,50 +343,70 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
             case 0x20u: /* STMASK */
                 if (i < word_count) {
                     vif->mask = read_u32_le(words_le, i++);
+                } else {
+                    vif->stream_mode = 4u; vif->stream_rem_words = 1u; vif->stream_pos = 0u;
                 }
                 break;
             case 0x30u: /* STROW */
-                for (int k = 0; k < 4 && i < word_count; ++k) {
-                    vif->row[k] = read_u32_le(words_le, i++);
+                if (word_count - i >= 4u) {
+                    for (int k = 0; k < 4; ++k) vif->row[k] = read_u32_le(words_le, i++);
+                } else {
+                    vif->stream_mode = 5u; vif->stream_rem_words = 4u; vif->stream_pos = 0u;
                 }
                 break;
             case 0x31u: /* STCOL */
-                for (int k = 0; k < 4 && i < word_count; ++k) {
-                    vif->col[k] = read_u32_le(words_le, i++);
+                if (word_count - i >= 4u) {
+                    for (int k = 0; k < 4; ++k) vif->col[k] = read_u32_le(words_le, i++);
+                } else {
+                    vif->stream_mode = 6u; vif->stream_rem_words = 4u; vif->stream_pos = 0u;
                 }
                 break;
             case 0x4Au: { /* MPG (Upload VU1 microcode: num x 64-bit instructions) */
                 uint32_t insns = (num == 0u) ? 256u : num;
                 uint32_t words = insns * 2u;
-                if (words > word_count - i) {
-                    words = (word_count - i) & ~1u;
-                    insns = words / 2u;
+                if (words <= word_count - i) {
+                    if (vif->vu1) {
+                        ps2_vu1_load_code(vif->vu1, imm & 0x7FFu, words_le + i, insns);
+                    }
+                    vif->mpg_insns += insns;
+                    i += words;
+                } else {
+                    vif->stream_mode      = 2u;
+                    vif->stream_code      = imm & 0x7FFu;
+                    vif->stream_rem_words = words;
+                    vif->stream_pos       = 0u;
                 }
-                if (vif->vu1) {
-                    ps2_vu1_load_code(vif->vu1, imm & 0x7FFu, words_le + i, insns);
-                }
-                vif->mpg_insns += insns;
-                i += words;
                 break;
             }
             case 0x50u: /* DIRECT */
             case 0x51u: { /* DIRECTHL */
                 uint32_t qwc = (imm == 0u) ? 65536u : imm;
                 uint32_t words = qwc * 4u;
-                if (words > word_count - i) {
-                    words = (word_count - i) & ~3u;
-                    qwc = words / 4u;
+                if (words <= word_count - i) {
+                    if (vif->gs && qwc > 0u) {
+                        ps2_gs_feed_gif(vif->gs, words_le + i, qwc);
+                    }
+                    vif->direct_qwords += qwc;
+                    i += words;
+                } else {
+                    vif->stream_mode      = 1u;
+                    vif->stream_rem_words = words;
+                    vif->stream_pos       = 0u;
                 }
-                if (vif->gs && qwc > 0u) {
-                    ps2_gs_feed_gif(vif->gs, words_le + i, qwc);
-                }
-                vif->direct_qwords += qwc;
-                i += words;
                 break;
             }
             default:
-                /* Unknown/reserved VIFcode: skip gracefully */
                 break;
+        }
+        if (irq) {
+#ifdef PS2CELL_GFX_TRACE
+            static uint32_t vif_irq_log = 0;
+            if (vif_irq_log < 15u) {
+                vif_irq_log++;
+                ps2cell_log("  [VIF1 IRQ #%u] code=0x%08x mark=0x%04x\n", vif_irq_log, code, vif->mark);
+            }
+#endif
+            ps2cell_intc_raise(INTC_VIF1);
         }
     }
     return 0;

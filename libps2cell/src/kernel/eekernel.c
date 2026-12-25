@@ -183,6 +183,11 @@ static void dispatch_intc(int cause) {
     }
 }
 
+void ps2cell_intc_raise(int cause) {
+    if (!g_kern_inited) return;
+    dispatch_intc(cause);
+}
+
 #if defined(PS2CELL_PS3)
 static void timer_pump_entry(void *arg)
 #else
@@ -264,7 +269,7 @@ static void ensure_kernel_init(void) {
 
     g_tick_thread_run = 1;
 #if defined(PS2CELL_PS3)
-    sysThreadCreate(&g_tick_thread, timer_pump_entry, NULL, 900, 32768,
+    sysThreadCreate(&g_tick_thread, timer_pump_entry, NULL, 900, 131072,
                     THREAD_JOINABLE, (char *)"ps2cell_timer");
 #else
     pthread_create(&g_tick_thread, NULL, timer_pump_entry, NULL);
@@ -399,7 +404,7 @@ int StartThread(int tid, void *arg) {
     t->status = THS_READY;
 #if defined(PS2CELL_PS3)
     int prio = 1000 + (t->priority & 127);
-    if (sysThreadCreate(&t->native_thr, ee_thread_trampoline, t, prio, 65536,
+    if (sysThreadCreate(&t->native_thr, ee_thread_trampoline, t, prio, 262144,
                         THREAD_JOINABLE, (char *)"ee_thr") != 0) {
         return -1;
     }

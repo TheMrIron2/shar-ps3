@@ -11,6 +11,115 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#if defined(PS2CELL_PS3)
+#include <sys/mutex.h>
+static sys_mutex_t g_isr_lock;
+static int g_isr_lock_inited = 0;
+static void isr_lock(void) {
+    if (!g_isr_lock_inited) {
+        sys_mutex_attr_t a; sysMutexAttrInitialize(a);
+        sysMutexCreate(&g_isr_lock, &a);
+        g_isr_lock_inited = 1;
+    }
+    sysMutexLock(g_isr_lock, 0);
+}
+static void isr_unlock(void) { sysMutexUnlock(g_isr_lock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t g_isr_lock = PTHREAD_MUTEX_INITIALIZER;
+static void isr_lock(void)   { pthread_mutex_lock(&g_isr_lock); }
+static void isr_unlock(void) { pthread_mutex_unlock(&g_isr_lock); }
+#endif
+
+#define MAX_GUEST_THREADS  64
+#define MAX_GUEST_INTCS    32
+#define MAX_GUEST_ALARMS   32
+
+typedef struct {
+    int      used;
+    int      tid;
+    uint32_t func;
+    uint32_t stack;
+    uint32_t stack_size;
+    uint32_t gp;
+    uint32_t start_arg;
+} guest_thread_t;
+
+typedef struct {
+    int      used;
+    int      cause;
+    int      hid;
+    uint32_t func;
+    uint32_t arg;
+} guest_intc_t;
+
+typedef struct {
+    int      used;
+    int      aid;
+    uint32_t func;
+    uint32_t arg;
+} guest_alarm_t;
+
+static guest_thread_t g_guest_threads[MAX_GUEST_THREADS];
+static guest_intc_t   g_guest_intcs[MAX_GUEST_INTCS];
+static guest_alarm_t  g_guest_alarms[MAX_GUEST_ALARMS];
+static uint32_t       g_main_gp = 0x004AD500u;
+
+static inline uint8_t *recomp_mem_ptr(void) {
+    uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
+    return mem;
+}
+
+static void guest_thread_trampoline(void *p) {
+    guest_thread_t *gt = (guest_thread_t *)p;
+    if (!gt || !gt->func) return;
+    uint8_t *mem = recomp_mem_ptr();
+    ps2_cpu_t tctx;
+    uint32_t sp_top = (gt->stack + gt->stack_size - 16u) & ~15u;
+    if (sp_top < 0x00100000u || sp_top >= ps2cell_ee_ram_size()) {
+        sp_top = 0x01FC0000u - (uint32_t)(gt->tid * 0x4000);
+    }
+    ps2cell_recomp_cpu_reset(&tctx, gt->func, sp_top, gt->gp ? gt->gp : g_main_gp);
+    tctx.r[4] = (uint64_t)gt->start_arg;
+    ps2cell_recomp_call(&tctx, mem, gt->func);
+}
+
+static int guest_intc_trampoline(int cause, void *arg, void *addr) {
+    (void)addr;
+    guest_intc_t *slot = (guest_intc_t *)arg;
+    if (!slot || !slot->used || !slot->func) return 0;
+    isr_lock();
+    uint8_t *mem = recomp_mem_ptr();
+    ps2_cpu_t ictx;
+    ps2cell_recomp_cpu_reset(&ictx, slot->func, 0x01FFE000u, g_main_gp);
+    ictx.r[4] = (uint64_t)(uint32_t)cause;
+    ictx.r[5] = (uint64_t)slot->arg;
+    ps2cell_recomp_call(&ictx, mem, slot->func);
+    int r = (int)(int32_t)ictx.r[2];
+    isr_unlock();
+    return r;
+}
+
+static void guest_alarm_trampoline(int aid, uint16_t time_ticks, void *arg) {
+    guest_alarm_t *slot = (guest_alarm_t *)arg;
+    if (!slot || !slot->used || !slot->func) return;
+    uint32_t fn = slot->func;
+    uint32_t uarg = slot->arg;
+    slot->used = 0;
+    isr_lock();
+    uint8_t *mem = recomp_mem_ptr();
+    ps2_cpu_t actx;
+    ps2cell_recomp_cpu_reset(&actx, fn, 0x01FFC000u, g_main_gp);
+    actx.r[4] = (uint64_t)(uint32_t)aid;
+    actx.r[5] = (uint64_t)time_ticks;
+    actx.r[6] = (uint64_t)uarg;
+    ps2cell_recomp_call(&actx, mem, fn);
+    isr_unlock();
+}
 
 ps2_recomp_fn_t *g_ps2_recomp_table = NULL;
 uint32_t         g_ps2_recomp_base  = 0;
@@ -35,8 +144,12 @@ int ps2cell_recomp_init(uint32_t text_base, uint32_t text_size) {
     g_ps2_recomp_base  = text_base;
     g_ps2_recomp_slots = slots;
     memset(g_sif_regs, 0, sizeof(g_sif_regs));
+    memset(g_guest_threads, 0, sizeof(g_guest_threads));
+    memset(g_guest_intcs, 0, sizeof(g_guest_intcs));
+    memset(g_guest_alarms, 0, sizeof(g_guest_alarms));
     g_sif_regs[4] = 0x00060000u; /* SIF_REG_SMFLAG: IOP ready */
     ps2cell_mmio_reset();
+    ps2cell_hle_sif_init();
     return 0;
 }
 
@@ -209,10 +322,18 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
     uint32_t a3 = (uint32_t)ctx->r[7];
     int64_t  ret = 0;
 
-    if (ctx->syscalls_executed <= 80u) {
-        ps2cell_log("  [SYS #%llu] pc=0x%08x num=0x%02x (raw=0x%x) a0=0x%x a1=0x%x a2=0x%x a3=0x%x\n",
-                    (unsigned long long)ctx->syscalls_executed, ctx->pc, num, raw_num, a0, a1, a2, a3);
+#ifdef PS2CELL_RECOMP_TRACE
+    if (ctx->syscalls_executed <= 120u ||
+        num == 0x10u || num == 0x12u || num == 0x20u || num == 0x22u ||
+        num == 0x32u || num == 0x44u) {
+        static uint32_t interesting_log = 0;
+        if (ctx->syscalls_executed <= 80u || (num != 0x44u && interesting_log < 60u)) {
+            if (ctx->syscalls_executed > 80u) interesting_log++;
+            ps2cell_log("  [SYS #%llu] pc=0x%08x num=0x%02x (raw=0x%x) a0=0x%x a1=0x%x a2=0x%x a3=0x%x\n",
+                        (unsigned long long)ctx->syscalls_executed, ctx->pc, num, raw_num, a0, a1, a2, a3);
+        }
     }
+#endif
 
     switch (num) {
         case 0x02u: /* SetGsCrt(interlace, mode, ffmd) */
@@ -226,11 +347,35 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
             ctx->halt = 1u;
             ret = 0;
             break;
-        case 0x10u: /* AddIntcHandler(cause, handler, next) */
-        case 0x11u: /* RemoveIntcHandler */
+        case 0x10u: { /* AddIntcHandler(cause, handler_pc, next) */
+            int hid = -1;
+            for (int i = 0; i < MAX_GUEST_INTCS; ++i) {
+                if (!g_guest_intcs[i].used) {
+                    g_guest_intcs[i].used  = 1;
+                    g_guest_intcs[i].cause = (int)a0;
+                    g_guest_intcs[i].func  = a1;
+                    g_guest_intcs[i].arg   = a3;
+                    hid = AddIntcHandler2((int)a0, guest_intc_trampoline, (int)a2, &g_guest_intcs[i]);
+                    g_guest_intcs[i].hid   = hid;
+                    break;
+                }
+            }
+            ret = hid;
+            break;
+        }
+        case 0x11u: { /* RemoveIntcHandler(cause, hid) */
+            ret = RemoveIntcHandler((int)a0, (int)a1);
+            for (int i = 0; i < MAX_GUEST_INTCS; ++i) {
+                if (g_guest_intcs[i].used && g_guest_intcs[i].cause == (int)a0 && g_guest_intcs[i].hid == (int)a1) {
+                    g_guest_intcs[i].used = 0;
+                    break;
+                }
+            }
+            break;
+        }
         case 0x12u: /* AddDmacHandler */
         case 0x13u: /* RemoveDmacHandler */
-            ret = 1; /* Handler ID stub (guest IRQ trampoline plugs here) */
+            ret = 1;
             break;
         case 0x14u: /* EnableIntc */
             ret = EnableIntc((int)a0);
@@ -244,27 +389,99 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
         case 0x17u: /* DisableDmac */
             ret = DisableDmac((int)a0);
             break;
-        case 0x20u: /* CreateThread(ThreadParam *guest_tp) */
-            ret = 1;
+        case 0x20u: { /* CreateThread(ThreadParam *guest_tp) */
+            struct ThreadParam tp;
+            memset(&tp, 0, sizeof(tp));
+            tp.entry        = guest_thread_trampoline;
+            tp.initPriority = (int)ps2_ee_rd32(mem, a0 + 0x14u);
+            int tid = CreateThread(&tp);
+            if (tid > 1 && tid < MAX_GUEST_THREADS) {
+                g_guest_threads[tid].used       = 1;
+                g_guest_threads[tid].tid        = tid;
+                g_guest_threads[tid].func       = ps2_ee_rd32(mem, a0 + 0x04u);
+                g_guest_threads[tid].stack      = ps2_ee_rd32(mem, a0 + 0x08u);
+                g_guest_threads[tid].stack_size = ps2_ee_rd32(mem, a0 + 0x0Cu);
+                g_guest_threads[tid].gp         = ps2_ee_rd32(mem, a0 + 0x10u);
+                g_guest_threads[tid].start_arg  = 0u;
+                ps2cell_log("  [GUEST THREAD CREATE] tid=%d func=0x%08x sp=0x%08x+0x%x prio=%d\n",
+                            tid, g_guest_threads[tid].func, g_guest_threads[tid].stack,
+                            g_guest_threads[tid].stack_size, tp.initPriority);
+            }
+            ret = tid;
             break;
+        }
         case 0x21u: /* DeleteThread */
-        case 0x22u: /* StartThread */
-        case 0x25u: /* TerminateThread */
-        case 0x29u: /* ChangeThreadPriority */
-        case 0x2Bu: /* RotateThreadReadyQueue */
-        case 0x32u: /* SleepThread */
-        case 0x33u: /* WakeupThread */
-        case 0x37u: /* SuspendThread */
-        case 0x39u: /* ResumeThread */
+            if (a0 > 1u && a0 < MAX_GUEST_THREADS) g_guest_threads[a0].used = 0;
+            ret = DeleteThread((int)a0);
+            break;
+        case 0x22u: { /* StartThread(tid, arg) */
+            int tid = (int)a0;
+            if (tid > 1 && tid < MAX_GUEST_THREADS && g_guest_threads[tid].used) {
+                g_guest_threads[tid].start_arg = a1;
+                ps2cell_log("  [GUEST THREAD START] tid=%d func=0x%08x arg=0x%08x\n",
+                            tid, g_guest_threads[tid].func, a1);
+                ret = StartThread(tid, &g_guest_threads[tid]);
+            } else {
+                ret = -1;
+            }
+            break;
+        }
+        case 0x23u: /* ExitThread */
+            ExitThread();
             ret = 0;
+            break;
+        case 0x24u: /* ExitDeleteThread */
+            ExitDeleteThread();
+            ret = 0;
+            break;
+        case 0x25u: /* TerminateThread */
+            ret = TerminateThread((int)a0);
+            break;
+        case 0x29u: /* ChangeThreadPriority */
+        case 0x2Au: /* iChangeThreadPriority */
+            ret = ChangeThreadPriority((int)a0, (int)a1);
+            break;
+        case 0x2Bu: /* RotateThreadReadyQueue */
+        case 0x2Cu: /* iRotateThreadReadyQueue */
+            ret = RotateThreadReadyQueue((int)a0);
+            if (num == 0x2Bu) usleep(100);
             break;
         case 0x2Fu: /* GetThreadId */
             ret = GetThreadId();
             break;
         case 0x30u: /* ReferThreadStatus(tid, ThreadParam *out) */
-            ret = 0;
+        case 0x31u: { /* iReferThreadStatus */
+            struct ThreadParam tp;
+            ret = ReferThreadStatus((int)a0, &tp);
+            if (ret >= 0 && a1 != 0u) {
+                ps2_ee_wr32(mem, a1 + 0x00u, (uint32_t)tp.status);
+                ps2_ee_wr32(mem, a1 + 0x14u, (uint32_t)tp.initPriority);
+                ps2_ee_wr32(mem, a1 + 0x18u, (uint32_t)tp.currentPriority);
+                ps2_ee_wr32(mem, a1 + 0x2Cu, (uint32_t)tp.wakeupCount);
+            }
+            break;
+        }
+        case 0x32u: /* SleepThread */
+            ret = SleepThread();
+            break;
+        case 0x33u: /* WakeupThread */
+        case 0x34u: /* iWakeupThread */
+            ret = WakeupThread((int)a0);
+            break;
+        case 0x35u: /* CancelWakeupThread */
+        case 0x36u: /* iCancelWakeupThread */
+            ret = CancelWakeupThread((int)a0);
+            break;
+        case 0x37u: /* SuspendThread */
+        case 0x38u: /* iSuspendThread */
+            ret = SuspendThread((int)a0);
+            break;
+        case 0x39u: /* ResumeThread */
+        case 0x3Au: /* iResumeThread */
+            ret = ResumeThread((int)a0);
             break;
         case 0x3Cu: /* InitMainThread(gp, stack, stack_size, args, root) -> stack_top */
+            if (a0 != 0u) g_main_gp = a0;
             ret = (a1 != 0u) ? (int64_t)(a1 + a2) : (int64_t)0x01FFF000u;
             break;
         case 0x3Du: /* InitHeap(heap, heap_size) -> heap_end */
@@ -274,11 +491,11 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
         case 0x3Eu: /* EndOfHeap() */
             ret = (int64_t)g_heap_end;
             break;
-        case 0x40u: { /* CreateSema(SemaParam *guest_sp) */
+        case 0x40u: { /* CreateSema(SemaParam *guest_sp): +0=curr, +4=max, +8=init */
             struct SemaParam sp;
             memset(&sp, 0, sizeof(sp));
-            sp.initCount = (int)ps2_ee_rd32(mem, a0 + 4u);
-            sp.maxCount  = (int)ps2_ee_rd32(mem, a0 + 8u);
+            sp.maxCount  = (int)ps2_ee_rd32(mem, a0 + 4u);
+            sp.initCount = (int)ps2_ee_rd32(mem, a0 + 8u);
             ret = CreateSema(&sp);
             break;
         }
@@ -286,14 +503,65 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
             ret = DeleteSema((int)a0);
             break;
         case 0x42u: /* SignalSema */
+        case 0x43u: /* iSignalSema */
             ret = SignalSema((int)a0);
             break;
-        case 0x44u: /* WaitSema */
-            ret = WaitSema((int)a0);
+        case 0x44u: { /* WaitSema */
+            int r = PollSema((int)a0);
+            if (r < 0) {
+                static uint32_t ws_log = 0;
+                if (ws_log < 30u) {
+                    ws_log++;
+                    ps2cell_log("  [WaitSema SLEEP #%u] tid=%d sid=%u pc=0x%08x ra=0x%08x\n",
+                                ws_log, GetThreadId(), a0, ctx->pc, (uint32_t)ctx->r[31]);
+                }
+                ret = WaitSema((int)a0);
+            } else {
+                ret = r;
+            }
             break;
+        }
         case 0x45u: /* PollSema */
+        case 0x46u: /* iPollSema */
             ret = PollSema((int)a0);
             break;
+        case 0x47u: /* ReferSemaStatus(sid, SemaParam *out) */
+        case 0x48u: { /* iReferSemaStatus */
+            struct SemaParam sp;
+            ret = ReferSemaStatus((int)a0, &sp);
+            if (ret >= 0 && a1 != 0u) {
+                ps2_ee_wr32(mem, a1 + 0x00u, (uint32_t)sp.currentCount);
+                ps2_ee_wr32(mem, a1 + 0x04u, (uint32_t)sp.maxCount);
+                ps2_ee_wr32(mem, a1 + 0x08u, (uint32_t)sp.initCount);
+                ps2_ee_wr32(mem, a1 + 0x0Cu, (uint32_t)sp.numWaitThreads);
+            }
+            break;
+        }
+        case 0xFCu: { /* SetAlarm(hsync_ticks, callback_pc, common_arg) */
+            int aid = -1;
+            for (int i = 0; i < MAX_GUEST_ALARMS; ++i) {
+                if (!g_guest_alarms[i].used) {
+                    g_guest_alarms[i].used = 1;
+                    g_guest_alarms[i].func = a1;
+                    g_guest_alarms[i].arg  = a2;
+                    aid = SetAlarm((uint16_t)a0, guest_alarm_trampoline, &g_guest_alarms[i]);
+                    g_guest_alarms[i].aid  = aid;
+                    break;
+                }
+            }
+            ret = aid;
+            break;
+        }
+        case 0xFEu: { /* ReleaseAlarm(aid) */
+            ret = ReleaseAlarm((int)a0);
+            for (int i = 0; i < MAX_GUEST_ALARMS; ++i) {
+                if (g_guest_alarms[i].used && g_guest_alarms[i].aid == (int)a0) {
+                    g_guest_alarms[i].used = 0;
+                    break;
+                }
+            }
+            break;
+        }
         case 0x64u: /* FlushCache(op) */
             FlushCache((int)a0);
             ret = 0;
@@ -331,6 +599,9 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
             break;
         case 0x7Au: /* sceSifGetReg(reg) */
             ret = (a0 < 32u) ? (int64_t)g_sif_regs[a0] : 0;
+            break;
+        case 0x7Cu: /* Deci2Call — retail PS2 has no DECI2 devkit; return -1 so TTY doesn't block */
+            ret = -1;
             break;
         case 0x7Fu: /* GetMemorySize() -> 32 MB */
             ret = (int64_t)ps2cell_ee_ram_size();

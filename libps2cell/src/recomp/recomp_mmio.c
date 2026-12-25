@@ -6,10 +6,12 @@
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/recomp.h"
+#include "ps2cell/spu2.h"
 #include "sce/eekernel.h"
 #include "sce/eeregs.h"
 #include "sce/libdma.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct ps2_dmac_chan_regs {
@@ -30,6 +32,118 @@ static uint32_t g_dmac_sqwc   = 0;
 static uint32_t g_dmac_rbsr   = 0;
 static uint32_t g_dmac_rbor   = 0;
 static uint32_t g_dmac_enabler = 0;
+static int      g_mfifo_armed  = 0;
+
+static inline uint32_t mfifo_wrap(uint32_t addr) {
+    return g_dmac_rbor | (addr & g_dmac_rbsr);
+}
+
+static inline int dmac_is_mfifo_chan(int ch) {
+    uint32_t mfd = (g_dmac_ctrl >> 2) & 3u;
+    if (mfd == 2u && ch == SCE_DMA_VIF1) return 1;
+    if (mfd == 3u && ch == SCE_DMA_GIF)  return 1;
+    return 0;
+}
+
+static inline void dmac_read_bus(const uint8_t *mem, uint32_t bus_addr, void *dst, uint32_t len) {
+    if ((bus_addr & 0x80000000u) != 0u || (bus_addr & 0xF0000000u) == 0x70000000u) {
+        const uint8_t *spr = ps2cell_scratchpad_base();
+        uint32_t off = bus_addr & 0x3FFFu;
+        if (spr && off + len <= PS2_SCRATCHPAD_SIZE) {
+            memcpy(dst, spr + off, len);
+        } else {
+            memset(dst, 0, len);
+        }
+    } else {
+        ps2cell_recomp_mem_read(mem, bus_addr & 0x1FFFFFFFu, dst, len);
+    }
+}
+
+static inline void dmac_read_mfifo_ring(const uint8_t *mem, uint32_t ring_addr, void *dst, uint32_t len) {
+    uint8_t *out = (uint8_t *)dst;
+    uint32_t ring_size = g_dmac_rbsr + 16u;
+    if (ring_size == 0u || (ring_size & (ring_size - 1u)) != 0u) {
+        ps2cell_recomp_mem_read(mem, ring_addr, out, len);
+        return;
+    }
+    uint32_t cur = mfifo_wrap(ring_addr);
+    while (len > 0u) {
+        uint32_t end_ring = g_dmac_rbor + ring_size;
+        uint32_t chunk = end_ring - cur;
+        if (chunk > len) chunk = len;
+        ps2cell_recomp_mem_read(mem, cur, out, chunk);
+        out += chunk;
+        len -= chunk;
+        cur = mfifo_wrap(cur + chunk);
+    }
+}
+
+static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
+    ps2_dmac_chan_regs_t *r = &g_dmac[ch];
+    bool tte = ((r->chcr >> 6) & 1u) != 0u;
+    uint32_t write_ptr = mfifo_wrap(g_dmac[SCE_DMA_fromSPR].madr);
+    uint32_t cur = mfifo_wrap(r->tadr);
+    uint32_t call_stk[2] = { 0, 0 };
+    int asp = 0;
+
+    for (uint32_t steps = 0; steps < 65536u && cur != write_ptr; ++steps) {
+        uint8_t tag_raw[16];
+        dmac_read_mfifo_ring(mem, cur, tag_raw, 16u);
+        uint32_t w0 = ps2_rd_le32(tag_raw + 0);
+        uint32_t w1 = ps2_rd_le32(tag_raw + 4);
+        uint32_t qwc = w0 & 0xFFFFu;
+        uint32_t id  = (w0 >> 28) & 7u;
+        uint32_t addr32 = w1; /* bit 31 = SPR flag */
+
+        if (tte && ch == SCE_DMA_VIF1) {
+            ps2_vif1_t *vif = ps2cell_get_vif1();
+            if (vif) {
+                uint32_t tte_words[2];
+                memcpy(tte_words, tag_raw + 8, 8u);
+                ps2_vif1_feed(vif, tte_words, 2u);
+            }
+        }
+
+        uint32_t after_tag = mfifo_wrap(cur + 16u);
+        uint32_t bytes = qwc * 16u;
+        if (bytes > 0u) {
+            uint8_t *tmp = (uint8_t *)malloc(bytes);
+            if (tmp) {
+                if (id == 0u || id == 3u || id == 4u) {
+                    /* REFE / REF / REFS: source is external EE RAM or Scratchpad */
+                    dmac_read_bus(mem, addr32, tmp, bytes);
+                } else {
+                    /* CNT / NEXT / CALL / RET / END: payload lives inside MFIFO ring */
+                    dmac_read_mfifo_ring(mem, after_tag, tmp, bytes);
+                }
+                ps2_dmac_send_normal(ch, tmp, qwc);
+                free(tmp);
+            }
+        }
+
+        uint32_t next_seq = mfifo_wrap(after_tag + bytes);
+        if (id == 0u || id == 7u) {
+            cur = (id == 7u) ? next_seq : after_tag;
+            g_mfifo_armed = 0;
+            r->chcr &= ~(1u << 8);
+            break;
+        } else if (id == 1u) {
+            cur = next_seq;
+        } else if (id == 2u) {
+            cur = mfifo_wrap(addr32);
+        } else if (id == 3u || id == 4u) {
+            cur = after_tag;
+        } else if (id == 5u) {
+            if (asp < 2) call_stk[asp++] = next_seq;
+            cur = mfifo_wrap(addr32);
+        } else if (id == 6u) {
+            if (asp > 0) cur = call_stk[--asp];
+            else { cur = next_seq; break; }
+        }
+    }
+    r->tadr = cur;
+    r->qwc  = 0u;
+}
 
 static uint32_t g_intc_stat   = 0;
 static uint32_t g_intc_mask   = 0;
@@ -49,7 +163,7 @@ static uint64_t g_gs_display1 = 0;
 static uint64_t g_gs_dispfb2  = 0;
 static uint64_t g_gs_display2 = 0;
 static uint64_t g_gs_bgcolor  = 0;
-static uint64_t g_gs_csr      = 0x0000000000000008ULL; /* VSINT bit */
+static uint64_t g_gs_csr      = 0x000000000000400AULL; /* FIFO=01 (empty) | VSINT | FINISH */
 static uint64_t g_gs_imr      = 0x0000FF00ULL;
 static uint64_t g_gs_busdir   = 0;
 static uint64_t g_gs_siglblid = 0;
@@ -63,6 +177,7 @@ void ps2cell_mmio_reset(void) {
     g_dmac_rbsr = 0;
     g_dmac_rbor = 0;
     g_dmac_enabler = 0;
+    g_mfifo_armed  = 0;
     g_intc_stat = 0;
     g_intc_mask = 0;
     g_sif_mscom = 0;
@@ -75,7 +190,7 @@ void ps2cell_mmio_reset(void) {
     g_gs_dispfb1 = g_gs_display1 = 0;
     g_gs_dispfb2 = g_gs_display2 = 0;
     g_gs_bgcolor = 0;
-    g_gs_csr    = 0x00000008ULL;
+    g_gs_csr    = 0x000000000000400AULL;
     g_gs_imr    = 0x0000FF00ULL;
     g_gs_busdir = 0;
     g_gs_siglblid = 0;
@@ -103,36 +218,120 @@ static void dmac_kick_channel(int ch) {
     ps2_dmac_chan_regs_t *r = &g_dmac[ch];
     uint32_t mode = (r->chcr >> 2) & 3u;  /* 0=Normal, 1=Chain, 2=Interleave */
     bool     tte  = ((r->chcr >> 6) & 1u) != 0u;
+    uint8_t *mem  = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
 
     if (ch == SCE_DMA_VIF1 || ch == SCE_DMA_GIF) {
+#ifdef PS2CELL_RECOMP_TRACE
+        static uint32_t dmac_gfx_kicks = 0;
+        if (dmac_gfx_kicks < 30u) {
+            dmac_gfx_kicks++;
+            ps2cell_log("  [DMAC KICK #%u] ch=%d (%s) mode=%u tte=%d madr=0x%08x qwc=%u tadr=0x%08x (mfd=%u)\n",
+                        dmac_gfx_kicks, ch, (ch == SCE_DMA_VIF1) ? "VIF1" : "GIF",
+                        mode, (int)tte, r->madr, r->qwc, r->tadr, (g_dmac_ctrl >> 2) & 3u);
+        }
+#endif
         if (mode == 0u) {
-            void *src = ps2cell_ee_to_host(r->madr);
-            if (src && r->qwc > 0u) {
-                ps2_dmac_send_normal(ch, src, r->qwc);
+            uint32_t bytes = r->qwc * 16u;
+            if (bytes > 0u) {
+                uint8_t *tmp = (uint8_t *)malloc(bytes);
+                if (tmp) {
+                    dmac_read_bus(mem, r->madr, tmp, bytes);
+                    ps2_dmac_send_normal(ch, tmp, r->qwc);
+                    free(tmp);
+                }
             }
-            r->madr += r->qwc * 16u;
+            r->madr += bytes;
             r->qwc = 0u;
+        } else if (dmac_is_mfifo_chan(ch) && g_dmac_rbsr != 0u) {
+            g_mfifo_armed = 1;
+            dmac_drain_mfifo(ch, mem);
         } else {
-            void *tag = ps2cell_ee_to_host(r->tadr);
-            if (tag) {
-                ps2_dmac_send_chain(ch, tag, tte);
+            /* Generic EE RAM + Scratchpad (bit 31) DMAC source-chain walker */
+            uint32_t cur = r->tadr;
+            uint32_t call_stk[2] = { 0, 0 };
+            int asp = 0;
+            for (uint32_t steps = 0; steps < 100000u; ++steps) {
+                uint8_t tag_raw[16];
+                dmac_read_bus(mem, cur, tag_raw, 16u);
+                uint32_t w0     = ps2_rd_le32(tag_raw + 0);
+                uint32_t w1     = ps2_rd_le32(tag_raw + 4);
+                uint32_t qwc    = w0 & 0xFFFFu;
+                uint32_t id     = (w0 >> 28) & 7u;
+                uint32_t addr32 = w1; /* bit 31 = SPR */
+                if (tte && ch == SCE_DMA_VIF1) {
+                    ps2_vif1_t *vif = ps2cell_get_vif1();
+                    if (vif) {
+                        uint32_t tte_words[2];
+                        memcpy(tte_words, tag_raw + 8, 8u);
+                        ps2_vif1_feed(vif, tte_words, 2u);
+                    }
+                }
+                uint32_t src_ea = (id == 0u || id == 3u || id == 4u) ? addr32 : (cur + 16u);
+                if (qwc > 0u) {
+                    uint32_t bytes = qwc * 16u;
+                    uint8_t *tmp = (uint8_t *)malloc(bytes);
+                    if (tmp) {
+                        dmac_read_bus(mem, src_ea, tmp, bytes);
+                        ps2_dmac_send_normal(ch, tmp, qwc);
+                        free(tmp);
+                    }
+                }
+                uint32_t next_seq = cur + 16u + qwc * 16u;
+                if (id == 0u || id == 7u) { cur = (id == 7u) ? next_seq : (cur + 16u); break; }
+                else if (id == 1u) cur = next_seq;
+                else if (id == 2u) { cur = addr32; if (!cur) break; }
+                else if (id == 3u || id == 4u) cur += 16u;
+                else if (id == 5u) { if (asp < 2) call_stk[asp++] = next_seq; cur = addr32; if (!cur) break; }
+                else if (id == 6u) { if (asp > 0) cur = call_stk[--asp]; else break; }
             }
-            r->qwc = 0u;
+            r->tadr = cur;
+            r->qwc  = 0u;
         }
     } else if (ch == SCE_DMA_fromSPR || ch == SCE_DMA_toSPR) {
         uint8_t *spr = ps2cell_scratchpad_base();
-        void    *ram = ps2cell_ee_to_host(r->madr);
         uint32_t bytes = r->qwc * 16u;
-        if (spr && ram && bytes > 0u && (r->sadr & 0x3FFFu) + bytes <= PS2_SCRATCHPAD_SIZE) {
-            if (ch == SCE_DMA_fromSPR) {
-                memcpy(ram, spr + (r->sadr & 0x3FFFu), bytes);
+        if (spr && bytes > 0u) {
+            uint32_t mfd = (g_dmac_ctrl >> 2) & 3u;
+            if (ch == SCE_DMA_fromSPR && (mfd == 2u || mfd == 3u) && g_dmac_rbsr != 0u) {
+                /* Write into MFIFO ring buffer with wrap-around */
+                uint32_t ring_size = g_dmac_rbsr + 16u;
+                uint32_t cur = mfifo_wrap(r->madr);
+                uint32_t soff = r->sadr & 0x3FFFu;
+                uint32_t rem = bytes;
+                while (rem > 0u) {
+                    uint32_t chunk = (g_dmac_rbor + ring_size) - cur;
+                    if (chunk > rem) chunk = rem;
+                    if (soff + chunk <= PS2_SCRATCHPAD_SIZE) {
+                        ps2cell_recomp_mem_write(mem, cur, spr + soff, chunk);
+                    }
+                    cur  = mfifo_wrap(cur + chunk);
+                    soff = (soff + chunk) & 0x3FFFu;
+                    rem -= chunk;
+                }
+                r->madr = cur;
+                r->sadr = soff;
+                r->qwc  = 0u;
+                if (g_mfifo_armed) {
+                    dmac_drain_mfifo((mfd == 2u) ? SCE_DMA_VIF1 : SCE_DMA_GIF, mem);
+                }
             } else {
-                memcpy(spr + (r->sadr & 0x3FFFu), ram, bytes);
+                if ((r->sadr & 0x3FFFu) + bytes <= PS2_SCRATCHPAD_SIZE) {
+                    if (ch == SCE_DMA_fromSPR) {
+                        ps2cell_recomp_mem_write(mem, r->madr, spr + (r->sadr & 0x3FFFu), bytes);
+                    } else {
+                        ps2cell_recomp_mem_read(mem, r->madr, spr + (r->sadr & 0x3FFFu), bytes);
+                    }
+                }
+                r->madr += bytes;
+                r->sadr = (r->sadr + bytes) & 0x3FFFu;
+                r->qwc  = 0u;
             }
+        } else {
+            r->qwc = 0u;
         }
-        r->madr += bytes;
-        r->sadr = (r->sadr + bytes) & 0x3FFFu;
-        r->qwc  = 0u;
     }
 
     /* Clear STR bit (transfer finished synchronously) and latch CIS bit in D_STAT */
@@ -140,13 +339,14 @@ static void dmac_kick_channel(int ch) {
     g_dmac_stat |= (1u << (uint32_t)ch);
 }
 
-static uint32_t g_mmio_trace_cnt = 0;
-
 uint32_t ps2cell_mmio_rd32(uint32_t addr) {
+#ifdef PS2CELL_RECOMP_TRACE
+    static uint32_t g_mmio_trace_cnt = 0;
     if (g_mmio_trace_cnt < 40u) {
         g_mmio_trace_cnt++;
         ps2cell_log("  [MMIO RD32 #%u] addr=0x%08x\n", g_mmio_trace_cnt, addr);
     }
+#endif
     /* Timers T0..T3 (0x10000000..0x10001830) */
     if (addr >= 0x10000000u && addr < 0x10002000u) {
         uint32_t idx = (addr - 0x10000000u) >> 11;
@@ -203,8 +403,12 @@ uint32_t ps2cell_mmio_rd32(uint32_t addr) {
         case 0x1000E040u: return g_dmac_rbsr;
         case 0x1000E050u: return g_dmac_rbor;
         case 0x1000F520u: return g_dmac_enabler;
-        /* INTC */
-        case 0x1000F000u: return g_intc_stat;
+        /* INTC: assert VBlank Start/End (bits 2 & 3) when polled so sceGsSyncV advances */
+        case 0x1000F000u: {
+            uint32_t v = g_intc_stat | 0x0Cu;
+            g_intc_stat = v;
+            return v;
+        }
         case 0x1000F010u: return g_intc_mask;
         /* SIF */
         case 0x1000F200u: return g_sif_mscom;
@@ -212,9 +416,13 @@ uint32_t ps2cell_mmio_rd32(uint32_t addr) {
         case 0x1000F220u: return g_sif_msflg;
         case 0x1000F230u: return g_sif_smflg;
         case 0x1000F240u: return g_sif_ctrl;
-        /* VIF1 / GIF status (always idle/ready) */
+        /* VIF1 / GIF status & MARK register */
         case 0x10003020u: return 0u; /* GIF_STAT */
         case 0x10003C00u: return 0u; /* VIF1_STAT */
+        case 0x10003C30u: {
+            ps2_vif1_t *vif = ps2cell_get_vif1();
+            return vif ? vif->mark : 0u;
+        }
         default: break;
     }
 
@@ -235,9 +443,9 @@ uint64_t ps2cell_mmio_rd64(uint32_t addr) {
         case 0x120000A0u: return g_gs_display2;
         case 0x120000E0u: return g_gs_bgcolor;
         case 0x12001000u: {
-            /* Toggle FIELD bit (bit 13) and assert VSINT (bit 3) so VSync polls advance */
+            /* Toggle FIELD (bit 13), keep FIFO=01 (empty, 0x4000), assert VSINT (bit 3) & FINISH (bit 1) */
             g_gs_csr ^= (1ULL << 13);
-            g_gs_csr |= (1ULL << 3);
+            g_gs_csr = (g_gs_csr & ~0xC000ULL) | 0x400AULL;
             return g_gs_csr;
         }
         case 0x12001010u: return g_gs_imr;
@@ -249,6 +457,13 @@ uint64_t ps2cell_mmio_rd64(uint32_t addr) {
 }
 
 void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
+#ifdef PS2CELL_RECOMP_TRACE
+    static uint32_t wr_trace_cnt = 0;
+    if (wr_trace_cnt < 40u) {
+        wr_trace_cnt++;
+        ps2cell_log("  [MMIO WR32 #%u] addr=0x%08x val=0x%08x\n", wr_trace_cnt, addr, val);
+    }
+#endif
     /* Timers T0..T3 */
     if (addr >= 0x10000000u && addr < 0x10002000u) {
         uint32_t idx = (addr - 0x10000000u) >> 11;
@@ -317,6 +532,11 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
         /* INTC: STAT is W1C, MASK is write-1-to-toggle */
         case 0x1000F000u: g_intc_stat &= ~val; return;
         case 0x1000F010u: g_intc_mask ^=  val; return;
+        case 0x10003C30u: {
+            ps2_vif1_t *vif = ps2cell_get_vif1();
+            if (vif) vif->mark = val & 0xFFFFu;
+            return;
+        }
         /* SIF */
         case 0x1000F200u: g_sif_mscom = val; return;
         case 0x1000F220u: g_sif_msflg |= val; return;
@@ -336,13 +556,41 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
         case 0x12000020u: g_gs_smode2   = val; return;
         case 0x12000070u: g_gs_dispfb1  = val; return;
         case 0x12000080u: g_gs_display1 = val; return;
-        case 0x12000090u: g_gs_dispfb2  = val; return;
+        case 0x12000090u: {
+            g_gs_dispfb2 = val;
+            static uint32_t g_frame_flips = 0;
+            g_frame_flips++;
+            ps2_gs_t *gs = ps2cell_get_gs();
+            ps2_vu1_t *vu1 = ps2cell_get_vu1();
+            if (g_frame_flips <= 10u || (g_frame_flips % 60u) == 0u) {
+                ps2cell_log("  [GS FRAME FLIP #%u] dispfb2=0x%016llx (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
+                            g_frame_flips, (unsigned long long)val,
+                            gs ? (unsigned long long)gs->giftags_parsed : 0ULL,
+                            gs ? (unsigned long long)gs->verts_kicked : 0ULL,
+                            gs ? (unsigned long long)gs->prims_drawn : 0ULL,
+                            gs ? (unsigned long long)gs->vram_bytes_uploaded : 0ULL,
+                            vu1 ? (unsigned long long)vu1->insns_executed : 0ULL);
+            }
+            if (gs) {
+                ps2_gs_flush_batch(gs);
+                ps2cell_rsx_end_frame_and_flip();
+                if (!ps2cell_poll_system()) {
+                    ps2cell_rsx_shutdown();
+                    ps2cell_spu2_shutdown();
+                    ps2cell_shutdown();
+                    exit(0);
+                }
+                ps2cell_hle_pad_poll_frame();
+                ps2cell_rsx_begin_frame(0xFF000000u);
+            }
+            return;
+        }
         case 0x120000A0u: g_gs_display2 = val; return;
         case 0x120000E0u: g_gs_bgcolor  = val; return;
         case 0x12001000u:
             /* GS_CSR: low 5 bits W1C; bit 9 = reset */
             if (val & (1ULL << 9)) {
-                g_gs_csr = 0x00000008ULL;
+                g_gs_csr = 0x000000000000400AULL;
             } else {
                 g_gs_csr &= ~(val & 0x1FULL);
             }

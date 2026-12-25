@@ -245,6 +245,19 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     rdata[5] = (uint8_t)pd.ANA_R_V;
     rdata[6] = (uint8_t)pd.ANA_L_H;
     rdata[7] = (uint8_t)pd.ANA_L_V;
+    /* DualShock 2 analog pressure bytes (8..19) mapped natively from DualShock 3 */
+    rdata[8]  = (uint8_t)pd.PRE_RIGHT;
+    rdata[9]  = (uint8_t)pd.PRE_LEFT;
+    rdata[10] = (uint8_t)pd.PRE_UP;
+    rdata[11] = (uint8_t)pd.PRE_DOWN;
+    rdata[12] = (uint8_t)pd.PRE_TRIANGLE;
+    rdata[13] = (uint8_t)pd.PRE_CIRCLE;
+    rdata[14] = (uint8_t)pd.PRE_CROSS;
+    rdata[15] = (uint8_t)pd.PRE_SQUARE;
+    rdata[16] = (uint8_t)pd.PRE_L1;
+    rdata[17] = (uint8_t)pd.PRE_R1;
+    rdata[18] = (uint8_t)pd.PRE_L2;
+    rdata[19] = (uint8_t)pd.PRE_R2;
     return 32;
 }
 

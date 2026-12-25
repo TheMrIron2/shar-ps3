@@ -44,6 +44,9 @@ uint64_t ps2cell_time_us(void);
 /* Logging (routes to stdout on host, and optionally UDP telemetry with sin_len set on PS3). */
 void ps2cell_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* Raise an EE hardware interrupt cause synchronously (e.g. INTC_VIF1 on VIFcode I-bit). */
+void ps2cell_intc_raise(int cause);
+
 /* Full 64-bit PPC64 ELFv1 cooperative fiber context switch (saves r14-r31, r2, CR, LR).
  * Safe on both Linux PPC64 QEMU and PS3 Cell PPU (avoids stock newlib 32-bit setjmp bug). */
 void ps2cell_fiber_switch(uint32_t *old_sp, uint32_t *old_pc, uint32_t new_sp, uint32_t new_pc);

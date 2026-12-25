@@ -141,9 +141,10 @@ static inline uint32_t csm1_swizzle_index(uint32_t idx) {
 
 static uint32_t read_clut_csm1_rgba8(const uint8_t *vram, uint32_t cbp, uint32_t cpsm,
                                      uint32_t csa, uint32_t idx, bool is_8bit) {
-    uint32_t swz = is_8bit ? csm1_swizzle_index(idx) : idx;
+    uint32_t entry = is_8bit ? idx : ((csa & 15u) * 16u + (idx & 15u));
+    uint32_t swz = (is_8bit || csa != 0u) ? csm1_swizzle_index(entry) : entry;
     uint32_t cx, cy;
-    if (is_8bit) {
+    if (is_8bit || csa != 0u) {
         cx = swz & 15u;
         cy = swz >> 4;
     } else {
@@ -151,8 +152,6 @@ static uint32_t read_clut_csm1_rgba8(const uint8_t *vram, uint32_t cbp, uint32_t
         cy = swz >> 3;
     }
     uint32_t bp_pages = cbp >> 5; /* CBP is in 64-word blocks (32 blocks/page) */
-    uint32_t base_x = (csa & 15u) * 8u; /* CSA offset in 16-entry units */
-    (void)base_x;
 
     if (cpsm == 0u) { /* PSMCT32 */
         return ps2_gs_vram_read_psmct32(vram, bp_pages, 1u, cx, cy);
@@ -358,6 +357,17 @@ static void gs_write_hwreg_image(ps2_gs_t *gs, const uint8_t *qword_le) {
             ps2_gs_vram_write_psmct32(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, px);
             if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
         }
+    } else if (dpsm == 0x02u || dpsm == 0x0Au) { /* PSMCT16 / PSMCT16S: 8 pixels per qword */
+        for (uint32_t p = 0; p < 8u && gs->trx_y < rrh; ++p) {
+            uint16_t px16 = ps2_rd_le16(qword_le + p * 2u);
+            uint32_t px_x = dsax + gs->trx_x;
+            uint32_t px_y = dsay + gs->trx_y;
+            uint32_t cur  = ps2_gs_vram_read_psmct32(gs->vram, dbp, dbw, px_x >> 1, px_y);
+            if (px_x & 1u) cur = (cur & 0x0000FFFFu) | ((uint32_t)px16 << 16);
+            else           cur = (cur & 0xFFFF0000u) | (uint32_t)px16;
+            ps2_gs_vram_write_psmct32(gs->vram, dbp, dbw, px_x >> 1, px_y, cur);
+            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+        }
     } else if (dpsm == 0x13u) { /* PSMT8: 16 pixels per 16-byte qword */
         for (uint32_t p = 0; p < 16u && gs->trx_y < rrh; ++p) {
             ps2_gs_vram_write_psmt8(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, qword_le[p]);
@@ -444,6 +454,32 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
                 gs->trx_active = 1u;
                 gs->trx_x = 0u;
                 gs->trx_y = 0u;
+                uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu) >> 5;
+                uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
+                uint32_t dpsm = (uint32_t)((gs->bitbltbuf >> 56) & 0x3Fu);
+                uint32_t rrw  = (uint32_t)(gs->trxreg & 0xFFFu);
+                uint32_t rrh  = (uint32_t)((gs->trxreg >> 32) & 0xFFFu);
+                uint32_t pw   = (dpsm == 0x13u || dpsm == 0x14u) ? 128u : 64u;
+                uint32_t ph   = (dpsm == 0x14u) ? 128u : ((dpsm == 0x13u) ? 64u : 32u);
+                uint32_t px_w = (rrw + pw - 1u) / pw;
+                uint32_t px_h = (rrh + ph - 1u) / ph;
+                uint32_t stride_p = (dpsm == 0x13u || dpsm == 0x14u) ? ((dbw + 1u) >> 1) : dbw;
+                if (stride_p == 0u) stride_p = 1u;
+                if (px_w == 0u) px_w = 1u;
+                if (px_h == 0u) px_h = 1u;
+                for (uint32_t py = 0; py < px_h && py < 32u; ++py) {
+                    for (uint32_t px = 0; px < px_w && px < 32u; ++px) {
+                        gs->vram_page_gen[(dbp + py * stride_p + px) & 511u]++;
+                    }
+                }
+#ifdef PS2CELL_GFX_TRACE
+                static uint32_t trx_log = 0;
+                if (trx_log < 15u) {
+                    trx_log++;
+                    ps2cell_log("  [GS TRXDIR #%u] Host->Local dbp=%u dbw=%u dpsm=0x%x %ux%u\n",
+                                trx_log, dbp, dbw, dpsm, rrw, rrh);
+                }
+#endif
             } else {
                 gs->trx_active = 0u;
             }
@@ -508,63 +544,120 @@ static void gs_exec_packed(ps2_gs_t *gs, uint8_t desc, const uint8_t *qw_le) {
     }
 }
 
-int ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords) {
+static int gs_feed_gif_impl(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords, bool stop_at_eop) {
     if (!gs || !qwords_le || max_qwords == 0u) return 0;
+
+    /* PATH1 (XGKICK) starts on a fresh GIFtag and stops immediately at EOP=1
+     * without disturbing any in-flight PATH2/PATH3 streaming state. */
+    uint8_t  saved_active   = gs->gif_active;
+    uint8_t  saved_flg      = gs->gif_flg;
+    uint8_t  saved_eop      = gs->gif_eop;
+    uint8_t  saved_nreg     = gs->gif_nreg;
+    uint8_t  saved_reg_idx  = gs->gif_reg_idx;
+    uint32_t saved_loop_rem = gs->gif_loop_rem;
+    uint64_t saved_regs     = gs->gif_regs;
+    if (stop_at_eop) {
+        gs->gif_active = 0u;
+    }
 
     const uint8_t *p = (const uint8_t *)qwords_le;
     uint32_t q = 0;
 
     while (q < max_qwords) {
-        uint64_t tag_lo = ps2_rd_le64(p + q * 16u);
-        uint64_t tag_hi = ps2_rd_le64(p + q * 16u + 8u);
-        q++;
+        if (!gs->gif_active) {
+            uint64_t tag_lo = ps2_rd_le64(p + q * 16u);
+            uint64_t tag_hi = ps2_rd_le64(p + q * 16u + 8u);
+            q++;
 
-        uint32_t nloop = (uint32_t)(tag_lo & 0x7FFFu);
-        bool     eop   = ((tag_lo >> 15) & 1u) != 0u;
-        bool     pre   = ((tag_lo >> 46) & 1u) != 0u;
-        uint32_t prim  = (uint32_t)((tag_lo >> 47) & 0x7FFu);
-        uint32_t flg   = (uint32_t)((tag_lo >> 58) & 3u);
-        uint32_t nreg  = (uint32_t)((tag_lo >> 60) & 0xFu);
-        if (nreg == 0u) nreg = 16u;
+            uint32_t nloop = (uint32_t)(tag_lo & 0x7FFFu);
+            uint8_t  eop   = (uint8_t)((tag_lo >> 15) & 1u);
+            bool     pre   = ((tag_lo >> 46) & 1u) != 0u;
+            uint32_t prim  = (uint32_t)((tag_lo >> 47) & 0x7FFu);
+            uint8_t  flg   = (uint8_t)((tag_lo >> 58) & 3u);
+            uint8_t  nreg  = (uint8_t)((tag_lo >> 60) & 0xFu);
+            if (nreg == 0u) nreg = 16u;
 
-        gs->giftags_parsed++;
+            gs->giftags_parsed++;
 
-        if (flg == 0u) { /* PACKED */
-            if (pre) {
+            if ((flg == 0u || flg == 1u) && pre) {
                 gs_write_reg(gs, 0x00u, (uint64_t)prim);
             }
-            for (uint32_t l = 0; l < nloop && q < max_qwords; ++l) {
-                for (uint32_t r = 0; r < nreg && q < max_qwords; ++r) {
-                    uint8_t desc = (uint8_t)((tag_hi >> (r * 4u)) & 0xFu);
-                    gs_exec_packed(gs, desc, p + q * 16u);
-                    q++;
+
+            if (nloop == 0u) {
+                if (eop) {
+                    ps2_gs_flush_batch(gs);
+                    if (stop_at_eop) break;
+                }
+                continue;
+            }
+
+            gs->gif_active   = 1u;
+            gs->gif_flg      = flg;
+            gs->gif_eop      = eop;
+            gs->gif_nreg     = nreg;
+            gs->gif_reg_idx  = 0u;
+            gs->gif_loop_rem = (flg == 1u) ? (nloop * (uint32_t)nreg) : nloop;
+            gs->gif_regs     = tag_hi;
+            continue;
+        }
+
+        if (gs->gif_flg == 0u) { /* PACKED: 1 register per qword */
+            uint8_t desc = (uint8_t)((gs->gif_regs >> (gs->gif_reg_idx * 4u)) & 0xFu);
+            gs_exec_packed(gs, desc, p + q * 16u);
+            q++;
+            if (++gs->gif_reg_idx >= gs->gif_nreg) {
+                gs->gif_reg_idx = 0u;
+                if (--gs->gif_loop_rem == 0u) {
+                    gs->gif_active = 0u;
+                    if (gs->gif_eop) {
+                        ps2_gs_flush_batch(gs);
+                        if (stop_at_eop) break;
+                    }
                 }
             }
-        } else if (flg == 1u) { /* REGLIST (2 x 64-bit regs per qword) */
-            if (pre) {
-                gs_write_reg(gs, 0x00u, (uint64_t)prim);
-            }
-            uint32_t total_regs = nloop * nreg;
-            uint32_t total_qws  = (total_regs + 1u) >> 1;
-            for (uint32_t idx = 0; idx < total_regs && (q + (idx >> 1)) < max_qwords; ++idx) {
-                uint8_t desc = (uint8_t)((tag_hi >> ((idx % nreg) * 4u)) & 0xFu);
-                uint64_t val = ps2_rd_le64(p + (q + (idx >> 1)) * 16u + ((idx & 1u) ? 8u : 0u));
+        } else if (gs->gif_flg == 1u) { /* REGLIST: 2 x 64-bit regs per qword */
+            for (int half = 0; half < 2 && gs->gif_loop_rem > 0u; ++half) {
+                uint8_t desc = (uint8_t)((gs->gif_regs >> (gs->gif_reg_idx * 4u)) & 0xFu);
+                uint64_t val = ps2_rd_le64(p + q * 16u + (uint32_t)(half * 8));
                 if (desc != 0xFu) gs_write_reg(gs, desc, val);
+                if (++gs->gif_reg_idx >= gs->gif_nreg) gs->gif_reg_idx = 0u;
+                gs->gif_loop_rem--;
             }
-            q += total_qws;
+            q++;
+            if (gs->gif_loop_rem == 0u) {
+                gs->gif_active = 0u;
+                if (gs->gif_eop) {
+                    ps2_gs_flush_batch(gs);
+                    if (stop_at_eop) break;
+                }
+            }
         } else { /* IMAGE (flg == 2 or 3): NLOOP raw 16-byte image quadwords */
-            for (uint32_t l = 0; l < nloop && q < max_qwords; ++l) {
-                gs_write_hwreg_image(gs, p + q * 16u);
-                q++;
+            gs_write_hwreg_image(gs, p + q * 16u);
+            q++;
+            if (--gs->gif_loop_rem == 0u) {
+                gs->gif_active = 0u;
+                if (gs->gif_eop) {
+                    ps2_gs_flush_batch(gs);
+                    if (stop_at_eop) break;
+                }
             }
-        }
-
-        if (eop) {
-            ps2_gs_flush_batch(gs);
-            break;
         }
     }
+
+    if (stop_at_eop) {
+        gs->gif_active   = saved_active;
+        gs->gif_flg      = saved_flg;
+        gs->gif_eop      = saved_eop;
+        gs->gif_nreg     = saved_nreg;
+        gs->gif_reg_idx  = saved_reg_idx;
+        gs->gif_loop_rem = saved_loop_rem;
+        gs->gif_regs     = saved_regs;
+    }
     return (int)q;
+}
+
+int ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords) {
+    return gs_feed_gif_impl(gs, qwords_le, max_qwords, false);
 }
 
 int ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user) {
@@ -599,16 +692,16 @@ static bool       g_gfx_inited = false;
 static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
     ps2_gs_t *gs = (ps2_gs_t *)user;
     if (!vu || !gs) return;
-    /* VU1 data memory holds host-endian u32s; repack to LE quadwords for GIF parser */
-    uint32_t max_qws = PS2_VU1_DATA_QWORDS - (qword_addr & 0x3FFu);
+    /* PATH1 XGKICK wraps across 1024-qword VU1 data memory and terminates at EOP=1 */
     uint8_t  tmp_le[PS2_VU1_DATA_BYTES];
     uint32_t base = qword_addr & 0x3FFu;
-    for (uint32_t q = 0; q < max_qws; ++q) {
+    for (uint32_t q = 0; q < PS2_VU1_DATA_QWORDS; ++q) {
+        uint32_t idx = (base + q) & 0x3FFu;
         for (int lane = 0; lane < 4; ++lane) {
-            ps2_wr_le32(tmp_le + q * 16u + (uint32_t)lane * 4u, vu->data[base + q].u[lane]);
+            ps2_wr_le32(tmp_le + q * 16u + (uint32_t)lane * 4u, vu->data[idx].u[lane]);
         }
     }
-    ps2_gs_feed_gif(gs, tmp_le, max_qws);
+    gs_feed_gif_impl(gs, tmp_le, PS2_VU1_DATA_QWORDS, true);
 }
 
 int ps2cell_gfx_init(void) {
