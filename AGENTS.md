@@ -120,4 +120,4 @@ make recomp-gen && make recomp-host
 make recomp-ps3
 ```
 
-When fixing bugs or adding feature improvements to PSL1GHT, `newlib`, or `ps3toolchain`, document the finding (including disassembly/hardware proof) in [docs/PSL1GHT.md](docs/PSL1GHT.md) and place clean patches in `upstream/<repo>/` so they can be contributed back to `ps3dev`. Commit when a suitable opportunity appears but do not push.
+When fixing bugs or adding feature improvements to PSL1GHT, `newlib`, or `ps3toolchain`, document the finding (including disassembly/hardware proof) in [docs/PSL1GHT.md](docs/PSL1GHT.md) and place clean patches in `upstream/<repo>/` so they can be contributed back to `ps3dev`. Commit when a suitable opportunity appears but do not push. (For commits: keep titles concise and non-technical and use lowercase writing; details can be in the full message)
