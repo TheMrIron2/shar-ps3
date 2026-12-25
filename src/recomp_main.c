@@ -16,6 +16,8 @@
 
 #include "recomp_decls.h"
 
+extern void shar_radsound_rpc_register(void);
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +86,7 @@ int main(int argc, char **argv) {
         ps2cell_log("recomp_main: failed to init Tier 1B dispatch table\n");
         return 2;
     }
+    shar_radsound_rpc_register();
     ps2_recomp_register_all();
 
     /* Load retail ELF segments directly into EE RAM */

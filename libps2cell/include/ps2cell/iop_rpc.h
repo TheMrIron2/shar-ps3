@@ -29,8 +29,14 @@ typedef int (*ps2cell_iop_module_fn)(
     void       *userdata
 );
 
-void ps2cell_iop_init(void);
-void ps2cell_iop_shutdown(void);
+#define PS2_IOP_RAM_SIZE (2u * 1024u * 1024u)
+
+void     ps2cell_iop_init(void);
+void     ps2cell_iop_shutdown(void);
+
+/* 2 MB virtual IOP RAM arena (backing EE->IOP sceSifSetDma & custom IRX transfer buffers). */
+uint8_t *ps2cell_iop_ram_base(void);
+uint32_t ps2cell_iop_alloc(uint32_t bytes);
 
 int  ps2cell_iop_register_rpc(uint32_t sid, const char *name,
                               ps2cell_iop_rpc_fn fn, void *userdata);

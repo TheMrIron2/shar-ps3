@@ -481,21 +481,21 @@ static void test_ps2_gfx_pipeline(void) {
               "VU1 hardware XTOP (0x6BC) & XITOP (0x6BD) decode exact VIF TOP/ITOP registers");
     }
 
-    /* 3. PS2 GS VRAM Swizzle + CSM1 CLUT Test (PSMT8 16x16 & PSMT4 16x16) */
-    uint32_t clut_bp_blk = 32u * 10u; /* Page 10 */
-    uint32_t tex8_bp_blk = 32u * 20u; /* Page 20 */
-    uint32_t tex4_bp_blk = 32u * 30u; /* Page 30 */
+    /* 3. PS2 GS VRAM Swizzle + CSM1 CLUT Test (sub-page block addressing: CLUT & PSMT8 in SAME page!) */
+    uint32_t clut_bp_blk = 32u * 10u + 0u; /* Page 10, block 0 (4 blocks for 16x16 CLUT) */
+    uint32_t tex8_bp_blk = 32u * 10u + 4u; /* Page 10, block 4 (sub-page texture right after CLUT!) */
+    uint32_t tex4_bp_blk = 32u * 30u + 2u; /* Page 30, block 2 */
 
-    /* Write 256 unique RGBA colors into CSM1 swizzled CLUT at Page 10 */
+    /* Write 256 unique RGBA colors into CSM1 swizzled CLUT at Page 10, block 0 */
     for (uint32_t idx = 0; idx < 256u; ++idx) {
         uint32_t swz = (idx & 0xE7u) | ((idx & 0x08u) << 1) | ((idx & 0x10u) >> 1);
         uint32_t rgba = 0x80000000u | (idx) | (((idx * 3u) & 0xFFu) << 8) | (((255u - idx) & 0xFFu) << 16);
-        ps2_gs_vram_write_psmct32(gs->vram, clut_bp_blk >> 5, 1u, swz & 15u, swz >> 4, rgba);
+        ps2_gs_vram_write_psmct32(gs->vram, clut_bp_blk, 1u, swz & 15u, swz >> 4, rgba);
     }
-    /* Write 16x16 PSMT8 texture containing all 256 palette indices (0..255) */
+    /* Write 16x16 PSMT8 texture at Page 10, block 4 (must NOT overwrite CLUT at block 0!) */
     for (uint32_t y = 0; y < 16u; ++y) {
         for (uint32_t x = 0; x < 16u; ++x) {
-            ps2_gs_vram_write_psmt8(gs->vram, tex8_bp_blk >> 5, 1u, x, y, (uint8_t)(y * 16u + x));
+            ps2_gs_vram_write_psmt8(gs->vram, tex8_bp_blk, 1u, x, y, (uint8_t)(y * 16u + x));
         }
     }
     uint64_t tex0_8 = (uint64_t)tex8_bp_blk | (1ULL << 14) | (0x13ULL << 20) |
@@ -507,12 +507,12 @@ static void test_ps2_gfx_pipeline(void) {
         uint32_t expect = 0x80000000u | (idx) | (((idx * 3u) & 0xFFu) << 8) | (((255u - idx) & 0xFFu) << 16);
         if (decoded8[idx] != expect) bad8++;
     }
-    CHECK(n8 == 256 && bad8 == 0, "PS2 GS PSMT8 + CSM1 256-color CLUT unswizzle matches 256/256 pixels");
+    CHECK(n8 == 256 && bad8 == 0, "PS2 GS sub-page PSMT8 + CSM1 256-color CLUT unswizzle matches 256/256 pixels");
 
     /* Write 16x16 PSMT4 texture and verify 4-bit nibble unswizzle + CLUT */
     for (uint32_t y = 0; y < 16u; ++y) {
         for (uint32_t x = 0; x < 16u; ++x) {
-            ps2_gs_vram_write_psmt4(gs->vram, tex4_bp_blk >> 5, 1u, x, y, (uint8_t)((x + y) & 15u));
+            ps2_gs_vram_write_psmt4(gs->vram, tex4_bp_blk, 1u, x, y, (uint8_t)((x + y) & 15u));
         }
     }
     uint64_t tex0_4 = (uint64_t)tex4_bp_blk | (1ULL << 14) | (0x14ULL << 20) |
@@ -587,6 +587,9 @@ static void test_tier1b_recomp_layer(void) {
           "Tier 1B recomp_init allocates direct-indexed dispatch table");
 
     uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
     ps2_cpu_t cpu;
     ps2cell_recomp_cpu_reset(&cpu, 0x00100008u, 0x01FFF000u, 0x004AD500u);
 

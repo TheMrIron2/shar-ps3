@@ -480,7 +480,12 @@ void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
         if (sbuf) ps2cell_recomp_mem_read(mem, send_ea, sbuf, (size_t)send_size);
     }
     if (recv_ea && recv_size > 0) {
-        rbuf = (recv_size <= (int32_t)sizeof(stack_recv)) ? stack_recv : (uint8_t *)calloc(1, (size_t)recv_size);
+        if (recv_size <= (int32_t)sizeof(stack_recv)) {
+            rbuf = stack_recv;
+            memset(rbuf, 0, (size_t)recv_size);
+        } else {
+            rbuf = (uint8_t *)calloc(1, (size_t)recv_size);
+        }
     }
 
     sif_lock();

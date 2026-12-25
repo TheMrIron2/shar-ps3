@@ -37,7 +37,11 @@ typedef struct __attribute__((aligned(16))) ps2_spu2_voice {
     int32_t  env_level;     /* Current ADSR level (0..0x7FFF) */
     uint32_t env_state;     /* 0=Off, 1=Attack, 2=Decay, 3=Sustain, 4=Release */
 
-    uint32_t _pad[4];
+    /* Lock-free PPU->SPE command counters & SPE->PPU playback telemetry (64 B total) */
+    volatile uint32_t keyon_seq;  /* PPU increments on KeyOn */
+    volatile uint32_t keyoff_seq; /* PPU increments on KeyOff */
+    volatile uint32_t spu_nax;    /* SPE writes current VAG byte offset (SD_VA_NAX) */
+    volatile uint32_t spu_endx;   /* SPE writes 1 when voice hits end block (SD_S_ENDX) */
 } ps2_spu2_voice_t;
 
 #define PS2_SPU2_VOICE_ACTIVE   (1u << 0)

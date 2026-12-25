@@ -46,20 +46,20 @@ static const uint8_t k_block_4[32] = {
     21, 23, 29, 31
 };
 
-uint32_t ps2_gs_addr_psmct32(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
+uint32_t ps2_gs_addr_psmct32(uint32_t x, uint32_t y, uint32_t bp_blk, uint32_t bw) {
     if (bw == 0u) bw = 1u;
-    uint32_t page = bp + (y >> 5) * bw + (x >> 6);
-    uint32_t blk  = k_block_32[((y >> 3) & 3u) * 8u + ((x >> 3) & 7u)];
+    uint32_t page = (y >> 5) * bw + (x >> 6);
+    uint32_t blk  = bp_blk + (page << 5) + k_block_32[((y >> 3) & 3u) * 8u + ((x >> 3) & 7u)];
     uint32_t col  = (y >> 1) & 3u;
     uint32_t pix  = k_col_32[(y & 1u) * 8u + (x & 7u)];
-    return (((page << 11) + (blk << 6) + (col << 4) + pix) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
+    return (((blk << 6) + (col << 4) + pix) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
 }
 
-uint32_t ps2_gs_addr_psmt8(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
+uint32_t ps2_gs_addr_psmt8(uint32_t x, uint32_t y, uint32_t bp_blk, uint32_t bw) {
     uint32_t pages_w = (bw + 1u) >> 1;
     if (pages_w == 0u) pages_w = 1u;
-    uint32_t page = bp + (y >> 6) * pages_w + (x >> 7);
-    uint32_t blk  = k_block_8[((y >> 4) & 3u) * 8u + ((x >> 4) & 7u)];
+    uint32_t page = (y >> 6) * pages_w + (x >> 7);
+    uint32_t blk  = bp_blk + (page << 5) + k_block_8[((y >> 4) & 3u) * 8u + ((x >> 4) & 7u)];
     uint32_t col  = (y >> 2) & 3u;
     /* Odd columns swap upper/lower 8-pixel halves in PSMT8 */
     uint32_t cx   = x & 15u;
@@ -67,19 +67,16 @@ uint32_t ps2_gs_addr_psmt8(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
     if (col & 1u) {
         cx ^= 4u;
     }
-    uint32_t off = ((cy & 2u) << 4) | ((cx & 8u) << 2) | ((cy & 1u) << 3) | ((cx & 4u) << 0) | (cx & 3u);
-    /* Reconstruct exact 64-byte column byte offset */
     uint32_t byte_in_col = ((cx & 8u) ? 32u : 0u) + ((cy & 1u) ? 16u : 0u) +
                            ((cx & 4u) ? 8u : 0u)  + ((cy & 2u) ? 4u : 0u) + (cx & 3u);
-    (void)off;
-    return ((page << 13) + (blk << 8) + (col << 6) + byte_in_col) & (PS2_GS_VRAM_SIZE - 1u);
+    return ((blk << 8) + (col << 6) + byte_in_col) & (PS2_GS_VRAM_SIZE - 1u);
 }
 
-uint32_t ps2_gs_addr_psmt4(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
+uint32_t ps2_gs_addr_psmt4(uint32_t x, uint32_t y, uint32_t bp_blk, uint32_t bw) {
     uint32_t pages_w = (bw + 1u) >> 1;
     if (pages_w == 0u) pages_w = 1u;
-    uint32_t page = bp + (y >> 7) * pages_w + (x >> 7);
-    uint32_t blk  = k_block_4[((y >> 4) & 7u) * 4u + ((x >> 5) & 3u)];
+    uint32_t page = (y >> 7) * pages_w + (x >> 7);
+    uint32_t blk  = bp_blk + (page << 5) + k_block_4[((y >> 4) & 7u) * 4u + ((x >> 5) & 3u)];
     uint32_t col  = (y >> 2) & 3u;
     uint32_t cx   = x & 31u;
     uint32_t cy   = y & 3u;
@@ -89,7 +86,7 @@ uint32_t ps2_gs_addr_psmt4(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw) {
     /* Returns nibble index (divide by 2 for byte offset, bit 0 selects low/high nibble) */
     uint32_t nib_in_col = ((cx & 16u) ? 64u : 0u) + ((cy & 1u) ? 32u : 0u) +
                           ((cx & 8u)  ? 16u : 0u) + ((cy & 2u) ? 8u : 0u) + (cx & 7u);
-    return (((page << 14) + (blk << 9) + (col << 7) + nib_in_col)) & ((PS2_GS_VRAM_SIZE * 2u) - 1u);
+    return ((blk << 9) + (col << 7) + nib_in_col) & ((PS2_GS_VRAM_SIZE * 2u) - 1u);
 }
 
 void ps2_gs_vram_write_psmct32(uint8_t *vram, uint32_t bp, uint32_t bw,
@@ -151,13 +148,11 @@ static uint32_t read_clut_csm1_rgba8(const uint8_t *vram, uint32_t cbp, uint32_t
         cx = swz & 7u;
         cy = swz >> 3;
     }
-    uint32_t bp_pages = cbp >> 5; /* CBP is in 64-word blocks (32 blocks/page) */
-
-    if (cpsm == 0u) { /* PSMCT32 */
-        return ps2_gs_vram_read_psmct32(vram, bp_pages, 1u, cx, cy);
+    if (cpsm == 0u) { /* PSMCT32 (CBP is in 64-word blocks directly!) */
+        return ps2_gs_vram_read_psmct32(vram, cbp, 1u, cx, cy);
     }
     /* PSMCT16 / PSMCT16S: expand RGB5A1 to RGBA8888 */
-    uint32_t raw32 = ps2_gs_vram_read_psmct32(vram, bp_pages, 1u, cx >> 1, cy);
+    uint32_t raw32 = ps2_gs_vram_read_psmct32(vram, cbp, 1u, cx >> 1, cy);
     uint16_t p16 = (cx & 1u) ? (uint16_t)(raw32 >> 16) : (uint16_t)(raw32 & 0xFFFFu);
     uint32_t r = ((p16 >> 0) & 31u) << 3;
     uint32_t g = ((p16 >> 5) & 31u) << 3;
@@ -183,18 +178,26 @@ int ps2_gs_decode_tex0_rgba8(const uint8_t *vram, uint64_t tex0,
     if (th > 1024u) th = 1024u;
     if (tw * th > max_pixels) return -2;
 
-    uint32_t bp_pages = tbp0 >> 5;
-
     for (uint32_t y = 0; y < th; ++y) {
         for (uint32_t x = 0; x < tw; ++x) {
             uint32_t rgba = 0xFF00FFFFu; /* Magenta fallback for unsupported PSM */
             if (psm == 0x00u) { /* PSMCT32 */
-                rgba = ps2_gs_vram_read_psmct32(vram, bp_pages, tbw, x, y);
+                rgba = ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x, y);
+            } else if (psm == 0x01u) { /* PSMCT24 */
+                rgba = (ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x, y) & 0x00FFFFFFu) | 0x80000000u;
+            } else if (psm == 0x02u || psm == 0x0Au) { /* PSMCT16 / PSMCT16S */
+                uint32_t raw32 = ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x >> 1, y);
+                uint16_t p16 = (x & 1u) ? (uint16_t)(raw32 >> 16) : (uint16_t)(raw32 & 0xFFFFu);
+                uint32_t r = ((p16 >> 0) & 31u) << 3;
+                uint32_t g = ((p16 >> 5) & 31u) << 3;
+                uint32_t b = ((p16 >> 10) & 31u) << 3;
+                uint32_t a = (p16 & 0x8000u) ? 0x80u : 0x00u;
+                rgba = r | (g << 8) | (b << 16) | (a << 24);
             } else if (psm == 0x13u) { /* PSMT8 */
-                uint8_t idx = ps2_gs_vram_read_psmt8(vram, bp_pages, tbw, x, y);
+                uint8_t idx = ps2_gs_vram_read_psmt8(vram, tbp0, tbw, x, y);
                 rgba = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, idx, true);
             } else if (psm == 0x14u) { /* PSMT4 */
-                uint8_t idx = ps2_gs_vram_read_psmt4(vram, bp_pages, tbw, x, y);
+                uint8_t idx = ps2_gs_vram_read_psmt4(vram, tbp0, tbw, x, y);
                 rgba = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, idx, false);
             }
             out_rgba[y * tw + x] = rgba;
@@ -324,10 +327,11 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
                 gs->prims_drawn++;
             }
             break;
-        case 6: /* SPRITE (2 vertices -> 2 triangles) */
+        case 6: /* SPRITE (2 vertices -> 2 triangles; PS2 GS uses 2nd vertex RGBA/Z across entire sprite) */
             if (gs->vq_count >= 2u) {
                 ps2_gs_vertex_t a = gs->vq[0];
                 ps2_gs_vertex_t b = gs->vq[1];
+                a.r = b.r; a.g = b.g; a.b = b.b; a.a = b.a; a.z = b.z;
                 ps2_gs_vertex_t tr = b; tr.y = a.y; tr.t = a.t;
                 ps2_gs_vertex_t bl = b; bl.x = a.x; bl.s = a.s;
                 gs_push_vertex(gs, &a);  gs_push_vertex(gs, &tr); gs_push_vertex(gs, &b);
@@ -344,8 +348,8 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
 static void gs_write_hwreg_image(ps2_gs_t *gs, const uint8_t *qword_le) {
     if (!gs->vram || !gs->trx_active) return;
 
-    uint32_t dbp = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu) >> 5;
-    uint32_t dbw = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
+    uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu); /* 64-word block address! */
+    uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
     uint32_t dpsm = (uint32_t)((gs->bitbltbuf >> 56) & 0x3Fu);
     uint32_t dsax = (uint32_t)((gs->trxpos >> 32) & 0x7FFu);
     uint32_t dsay = (uint32_t)((gs->trxpos >> 48) & 0x7FFu);

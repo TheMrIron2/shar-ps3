@@ -315,9 +315,16 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     uint32_t tcc  = (uint32_t)((tex0 >> 34) & 1u);
     bool ate      = (gs->test[ctxt] & 1u) != 0u;
     uint32_t atst = (uint32_t)((gs->test[ctxt] >> 1) & 7u);
-    f32 aref      = (ate && (atst == 5u || atst == 6u))
-                  ? ((f32)((gs->test[ctxt] >> 4) & 0xFFu) / 128.0f)
-                  : -1.0f;
+    uint32_t raw_aref = (uint32_t)((gs->test[ctxt] >> 4) & 0xFFu);
+    f32 aref      = -1.0f;
+    if (ate) {
+        if (atst == 5u || atst == 6u) {
+            aref = (f32)raw_aref / 128.0f;
+            if (atst == 6u) aref += (0.5f / 128.0f);
+        } else if (atst == 7u && raw_aref == 0u) {
+            aref = 0.5f / 128.0f; /* NOTEQUAL 0 == GREATER 0 */
+        }
+    }
 
     f32 fp_tscale[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
     u8 tex_unit = g_fp_tex0 ? g_fp_tex0->index : 0u;

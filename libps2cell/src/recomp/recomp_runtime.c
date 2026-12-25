@@ -3,6 +3,7 @@
  * Microbenchmark (comparing ctx-> vs C-locals vs byte-reversed EE RAM). */
 
 #include "ps2cell/gfx_pipeline.h"
+#include "ps2cell/iop_rpc.h"
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/recomp.h"
@@ -632,6 +633,20 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
             break;
         }
         case 0x77u: { /* sceSifSetDma(SifDmaTransfer *sdd, int len) */
+            uint8_t *iop_ram = ps2cell_iop_ram_base();
+            int32_t count = (int32_t)a1;
+            if (iop_ram && a0 != 0u && count > 0 && count <= 64) {
+                for (int32_t i = 0; i < count; ++i) {
+                    uint32_t ent  = a0 + (uint32_t)i * 16u;
+                    uint32_t src  = ps2_ee_rd32(mem, ent + 0u);  /* EE src EA */
+                    uint32_t dst  = ps2_ee_rd32(mem, ent + 4u);  /* IOP dst addr */
+                    uint32_t size = ps2_ee_rd32(mem, ent + 8u);  /* byte count */
+                    uint32_t dst_off = dst & (PS2_IOP_RAM_SIZE - 1u);
+                    if (src != 0u && size > 0u && dst_off + size <= PS2_IOP_RAM_SIZE) {
+                        ps2cell_recomp_mem_read(mem, src, iop_ram + dst_off, (size_t)size);
+                    }
+                }
+            }
             ret = 1; /* Completed transfer ID */
             break;
         }

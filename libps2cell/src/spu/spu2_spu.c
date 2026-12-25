@@ -14,7 +14,20 @@
 #define DMA_TAG_OUT   2u
 #define SPU_TICKS_PER_US 80u
 
+typedef struct spu_local_voice {
+    uint32_t cur_addr;
+    uint32_t loop_addr;
+    uint32_t phase;
+    int32_t  s_1;
+    int32_t  s_2;
+    uint32_t active;
+    uint32_t endx;
+    uint32_t last_keyon_seq;
+    uint32_t last_keyoff_seq;
+} spu_local_voice_t;
+
 static ps2_spu2_shared_t g_sh __attribute__((aligned(128)));
+static spu_local_voice_t g_loc[PS2_SPU2_TOTAL_VOICES];
 static uint8_t           g_vag_buf[PS2_SPU2_VAG_BLOCK_BYTES] __attribute__((aligned(128)));
 static int16_t           g_pcm_cache[PS2_SPU2_TOTAL_VOICES][PS2_SPU2_VAG_BLOCK_SAMPS + 4] __attribute__((aligned(16)));
 static float             g_out_block[PS2_SPU2_BLOCK_SAMPLES * 2] __attribute__((aligned(128)));
@@ -51,19 +64,50 @@ static void fetch_vag_block(uint64_t spu2_ram_ea, uint32_t offset, uint8_t out[1
     memcpy(out, g_vag_buf, 16u);
 }
 
-static void mix_block(void) {
+static void mix_block(uint64_t shared_ea) {
     memset(g_out_block, 0, sizeof(g_out_block));
 
     for (uint32_t v = 0; v < PS2_SPU2_TOTAL_VOICES; ++v) {
-        ps2_spu2_voice_t *vc = &g_sh.voices[v];
-        if (!(vc->flags & PS2_SPU2_VOICE_ACTIVE) || vc->pitch == 0) {
+        ps2_spu2_voice_t  *vc  = &g_sh.voices[v];
+        spu_local_voice_t *loc = &g_loc[v];
+
+        int state_changed = 0;
+
+        /* Latch lock-free KeyOff / KeyOn transitions from PPU */
+        if (vc->keyoff_seq != loc->last_keyoff_seq) {
+            loc->last_keyoff_seq = vc->keyoff_seq;
+            loc->active = 0u;
+            state_changed = 1;
+        }
+        if (vc->keyon_seq != loc->last_keyon_seq) {
+            loc->last_keyon_seq = vc->keyon_seq;
+            loc->cur_addr  = vc->start_addr & 0x1FFFF0u;
+            loc->loop_addr = vc->loop_addr ? (vc->loop_addr & 0x1FFFF0u) : loc->cur_addr;
+            loc->phase     = PS2_SPU2_VAG_BLOCK_SAMPS << 12;
+            loc->s_1       = 0;
+            loc->s_2       = 0;
+            loc->active    = 1u;
+            loc->endx      = 0u;
+            memset(g_pcm_cache[v], 0, sizeof(g_pcm_cache[v]));
+            state_changed = 1;
+        }
+
+        if (!loc->active || vc->pitch == 0u) {
+            if (state_changed) {
+                size_t nax_ofs = (size_t)((uint8_t *)&vc->spu_nax - (uint8_t *)&g_sh);
+                vc->spu_nax  = loc->cur_addr;
+                vc->spu_endx = loc->endx;
+                /* Both g_sh and shared_ea are 128-byte aligned -> low 4 bits match for 8-byte MFC DMA */
+                mfc_put(&vc->spu_nax, shared_ea + nax_ofs, 8u, DMA_TAG_CTRL, 0, 0);
+                mfc_wait_tag(DMA_TAG_CTRL);
+            }
             continue;
         }
-        float gain_l = ((float)vc->vol_left  / 32768.0f) * (1.0f / 32768.0f);
-        float gain_r = ((float)vc->vol_right / 32768.0f) * (1.0f / 32768.0f);
+        float gain_l = ((float)vc->vol_left  / 16384.0f) * (1.0f / 32768.0f);
+        float gain_r = ((float)vc->vol_right / 16384.0f) * (1.0f / 32768.0f);
 
         for (uint32_t i = 0; i < PS2_SPU2_BLOCK_SAMPLES; ++i) {
-            uint32_t samp_idx = vc->phase >> 12;
+            uint32_t samp_idx = loc->phase >> 12;
             while (samp_idx >= PS2_SPU2_VAG_BLOCK_SAMPS) {
                 /* Shift last 4 samples for 4-tap Gaussian continuity */
                 g_pcm_cache[v][0] = g_pcm_cache[v][PS2_SPU2_VAG_BLOCK_SAMPS + 0];
@@ -72,31 +116,31 @@ static void mix_block(void) {
                 g_pcm_cache[v][3] = g_pcm_cache[v][PS2_SPU2_VAG_BLOCK_SAMPS + 3];
 
                 uint8_t blk[16];
-                fetch_vag_block(g_sh.spu2_ram_ea, vc->cur_addr, blk);
+                fetch_vag_block(g_sh.spu2_ram_ea, loc->cur_addr, blk);
                 uint8_t flags = ps2_spu2_decode_vag_block(
-                    blk, &g_pcm_cache[v][4], &vc->s_1, &vc->s_2);
+                    blk, &g_pcm_cache[v][4], &loc->s_1, &loc->s_2);
 
                 if (flags & 0x04u) {
-                    vc->loop_addr = vc->cur_addr;
+                    loc->loop_addr = loc->cur_addr;
                 }
                 if (flags & 0x01u) {
+                    loc->endx = 1u;
                     if (flags & 0x02u) {
-                        vc->cur_addr = vc->loop_addr;
+                        loc->cur_addr = loc->loop_addr;
                     } else {
-                        vc->flags &= ~PS2_SPU2_VOICE_ACTIVE;
-                        vc->flags |= PS2_SPU2_VOICE_ENDX;
+                        loc->active = 0u;
                         break;
                     }
                 } else {
-                    vc->cur_addr = (vc->cur_addr + 16u) & 0x1FFFFFu;
+                    loc->cur_addr = (loc->cur_addr + 16u) & 0x1FFFFFu;
                 }
-                vc->phase -= (PS2_SPU2_VAG_BLOCK_SAMPS << 12);
-                samp_idx = vc->phase >> 12;
+                loc->phase -= (PS2_SPU2_VAG_BLOCK_SAMPS << 12);
+                samp_idx = loc->phase >> 12;
             }
-            if (!(vc->flags & PS2_SPU2_VOICE_ACTIVE)) {
+            if (!loc->active) {
                 break;
             }
-            uint8_t frac = (uint8_t)((vc->phase >> 4) & 0xFFu);
+            uint8_t frac = (uint8_t)((loc->phase >> 4) & 0xFFu);
             int16_t s = ps2_spu2_gauss_interp(
                 g_pcm_cache[v][samp_idx + 0],
                 g_pcm_cache[v][samp_idx + 1],
@@ -106,8 +150,15 @@ static void mix_block(void) {
             float sf = (float)s;
             g_out_block[i * 2 + 0] += sf * gain_l;
             g_out_block[i * 2 + 1] += sf * gain_r;
-            vc->phase += vc->pitch;
+            loc->phase += vc->pitch;
         }
+
+        /* Write back ONLY spu_nax & spu_endx (8 bytes at +56 in voice struct; low 4 bits match!). */
+        size_t nax_ofs = (size_t)((uint8_t *)&vc->spu_nax - (uint8_t *)&g_sh);
+        vc->spu_nax  = loc->cur_addr;
+        vc->spu_endx = loc->endx;
+        mfc_put(&vc->spu_nax, shared_ea + nax_ofs, 8u, DMA_TAG_CTRL, 0, 0);
+        mfc_wait_tag(DMA_TAG_CTRL);
     }
 }
 
@@ -148,7 +199,7 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
         }
 
         if (ahead < 2u) {
-            mix_block();
+            mix_block(shared_ea);
             uint64_t dst_ea = g_sh.port_data_ea +
                 (uint64_t)write_block * (PS2_SPU2_BLOCK_SAMPLES * 2u * sizeof(float));
             mfc_put(g_out_block, dst_ea, sizeof(g_out_block), DMA_TAG_OUT, 0, 0);

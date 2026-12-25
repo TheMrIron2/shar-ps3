@@ -45,7 +45,7 @@ LIB_INC      := -Ilibps2cell/include -Ilibps2cell/include/sce
 LIB_HDRS     := $(wildcard libps2cell/include/ps2cell/*.h libps2cell/include/sce/*.h)
 
 WARN_FLAGS   := -Wall -Wextra -Werror=implicit-function-declaration -Wno-unused-parameter
-REV_MEM      ?= 0
+REV_MEM      ?= 1
 HOST_CFLAGS  := -O2 -g -std=gnu11 -fno-strict-aliasing $(WARN_FLAGS) $(LIB_INC) -DPS2CELL_HOST=1 -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM)
 PPU_CFLAGS   := -O2 -g -std=gnu11 -mcpu=cell -mhard-float -ffunction-sections -fdata-sections \
                 -fno-strict-aliasing $(WARN_FLAGS) $(LIB_INC) \
@@ -140,12 +140,12 @@ $(PS3_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) -mcpu=cell -mhard-float -ffunction-sections -fdata-sections $(RECOMP_CFLAGS) -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -c $< -o $@
 
-recomp-host: $(HOST_OBJS) $(RECOMP_HOST_OBJS) src/recomp_main.c
-	$(HOST_CC) $(HOST_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c $(HOST_OBJS) $(RECOMP_HOST_OBJS) -lpthread -lm -o $(HOST_DIR)/shar_recomp_host
+recomp-host: $(HOST_OBJS) $(RECOMP_HOST_OBJS) src/recomp_main.c src/shar_radsound_rpc.c
+	$(HOST_CC) $(HOST_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c src/shar_radsound_rpc.c $(HOST_OBJS) $(RECOMP_HOST_OBJS) -lpthread -lm -o $(HOST_DIR)/shar_recomp_host
 	@echo "=== Built PPC64 QEMU Recomp Host Binary: $(HOST_DIR)/shar_recomp_host (REV_MEM=$(REV_MEM)) ==="
 
-recomp-ps3: $(LIBPS2CELL_A) $(RECOMP_PS3_OBJS) src/recomp_main.c
-	$(PPU_CC) $(PPU_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c $(RECOMP_PS3_OBJS) $(LIBPS2CELL_A) $(PPU_LDFLAGS) $(PPU_LIBS) -o $(PS3_DIR)/shar_recomp.elf
+recomp-ps3: $(LIBPS2CELL_A) $(RECOMP_PS3_OBJS) src/recomp_main.c src/shar_radsound_rpc.c
+	$(PPU_CC) $(PPU_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c src/shar_radsound_rpc.c $(RECOMP_PS3_OBJS) $(LIBPS2CELL_A) $(PPU_LDFLAGS) $(PPU_LIBS) -o $(PS3_DIR)/shar_recomp.elf
 	@! ppu-readelf -SW $(PS3_DIR)/shar_recomp.elf | grep -E ' \.(lib\.stub|data\.sceFStub|rodata\.sceFNID)\.' || \
 	  { echo "ERROR: stray PRX import sections outside import table!"; rm -f $(PS3_DIR)/shar_recomp.elf; exit 1; }
 	$(SPRXLINKER) $(PS3_DIR)/shar_recomp.elf

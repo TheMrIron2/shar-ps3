@@ -35,6 +35,8 @@ typedef struct {
 static rpc_slot_t g_rpc_slots[MAX_RPC_SERVERS];
 static mod_hook_t g_mod_hooks[MAX_MODULE_HOOKS];
 static uint32_t   g_iop_used = 0;
+static uint8_t   *g_iop_ram = NULL;
+static uint32_t   g_iop_bump = 0x00040000u;
 
 static int str_ieq(const char *a, const char *b) {
     while (*a && *b) {
@@ -61,12 +63,39 @@ void ps2cell_iop_init(void) {
     memset(g_rpc_slots, 0, sizeof(g_rpc_slots));
     memset(g_mod_hooks, 0, sizeof(g_mod_hooks));
     g_iop_used = 0;
+    if (!g_iop_ram) {
+        g_iop_ram = (uint8_t *)calloc(1, PS2_IOP_RAM_SIZE);
+    } else {
+        memset(g_iop_ram, 0, PS2_IOP_RAM_SIZE);
+    }
+    g_iop_bump = 0x00040000u;
 }
 
 void ps2cell_iop_shutdown(void) {
     memset(g_rpc_slots, 0, sizeof(g_rpc_slots));
     memset(g_mod_hooks, 0, sizeof(g_mod_hooks));
     g_iop_used = 0;
+    free(g_iop_ram);
+    g_iop_ram = NULL;
+    g_iop_bump = 0x00040000u;
+}
+
+uint8_t *ps2cell_iop_ram_base(void) {
+    if (!g_iop_ram) {
+        g_iop_ram = (uint8_t *)calloc(1, PS2_IOP_RAM_SIZE);
+    }
+    return g_iop_ram;
+}
+
+uint32_t ps2cell_iop_alloc(uint32_t bytes) {
+    uint32_t aligned = (bytes + 63u) & ~63u;
+    if (aligned == 0u) aligned = 64u;
+    if (g_iop_bump + aligned > PS2_IOP_RAM_SIZE) {
+        return 0u;
+    }
+    uint32_t addr = g_iop_bump;
+    g_iop_bump += aligned;
+    return addr;
 }
 
 int ps2cell_iop_register_rpc(uint32_t sid, const char *name,

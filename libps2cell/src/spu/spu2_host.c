@@ -130,8 +130,53 @@ int ps2cell_spu2_upload_ram(uint32_t spu2_addr, const void *src, size_t bytes) {
     return 0;
 }
 
+int ps2cell_spu2_zero_ram(uint32_t spu2_addr, size_t bytes) {
+    if (!g_spu2_ram) return -1;
+    if (spu2_addr >= PS2_SPU2_RAM_SIZE) return -1;
+    if (bytes > (PS2_SPU2_RAM_SIZE - spu2_addr)) bytes = PS2_SPU2_RAM_SIZE - spu2_addr;
+    memset(g_spu2_ram + spu2_addr, 0, bytes);
+#if defined(PS2CELL_PS3)
+    __asm__ volatile("lwsync" ::: "memory");
+#endif
+    return 0;
+}
+
 uint8_t *ps2cell_spu2_ram_base(void) {
     return g_spu2_ram;
+}
+
+void ps2cell_spu2_voice_set_pitch(uint32_t voice, uint32_t pitch) {
+    if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
+    g_spu2_sh->voices[voice].pitch = pitch;
+}
+
+void ps2cell_spu2_voice_set_vol(uint32_t voice, int16_t vol_l, int16_t vol_r) {
+    if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
+    g_spu2_sh->voices[voice].vol_left  = vol_l;
+    g_spu2_sh->voices[voice].vol_right = vol_r;
+}
+
+void ps2cell_spu2_voice_set_start(uint32_t voice, uint32_t start_addr) {
+    if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
+    g_spu2_sh->voices[voice].start_addr = start_addr & 0x1FFFF0u;
+}
+
+void ps2cell_spu2_voice_set_loop(uint32_t voice, uint32_t loop_addr) {
+    if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
+    g_spu2_sh->voices[voice].loop_addr = loop_addr & 0x1FFFF0u;
+}
+
+void ps2cell_spu2_voice_keyon_current(uint32_t voice) {
+    if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
+    ps2_spu2_voice_t *vc = &g_spu2_sh->voices[voice];
+    vc->flags = PS2_SPU2_VOICE_ACTIVE | PS2_SPU2_VOICE_KEYON;
+#if defined(PS2CELL_PS3)
+    __asm__ volatile("lwsync" ::: "memory");
+#endif
+    vc->keyon_seq++;
+#if defined(PS2CELL_PS3)
+    __asm__ volatile("lwsync" ::: "memory");
+#endif
 }
 
 int ps2cell_spu2_voice_keyon(uint32_t voice, uint32_t start_addr, uint32_t pitch,
@@ -144,10 +189,14 @@ int ps2cell_spu2_voice_keyon(uint32_t voice, uint32_t start_addr, uint32_t pitch
     vc->pitch      = pitch;
     vc->vol_left   = vol_l;
     vc->vol_right  = vol_r;
-    vc->phase      = PS2_SPU2_VAG_BLOCK_SAMPS << 12; /* Force immediate first VAG block decode */
+    vc->phase      = PS2_SPU2_VAG_BLOCK_SAMPS << 12;
     vc->s_1        = 0;
     vc->s_2        = 0;
     vc->flags      = PS2_SPU2_VOICE_ACTIVE | PS2_SPU2_VOICE_KEYON;
+#if defined(PS2CELL_PS3)
+    __asm__ volatile("lwsync" ::: "memory");
+#endif
+    vc->keyon_seq++;
 #if defined(PS2CELL_PS3)
     __asm__ volatile("lwsync" ::: "memory");
 #endif
@@ -156,8 +205,34 @@ int ps2cell_spu2_voice_keyon(uint32_t voice, uint32_t start_addr, uint32_t pitch
 
 void ps2cell_spu2_voice_keyoff(uint32_t voice) {
     if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
-    g_spu2_sh->voices[voice].flags &= ~PS2_SPU2_VOICE_ACTIVE;
-    g_spu2_sh->voices[voice].flags |= PS2_SPU2_VOICE_KEYOFF;
+    ps2_spu2_voice_t *vc = &g_spu2_sh->voices[voice];
+    vc->flags &= ~PS2_SPU2_VOICE_ACTIVE;
+    vc->flags |= PS2_SPU2_VOICE_KEYOFF;
+#if defined(PS2CELL_PS3)
+    __asm__ volatile("lwsync" ::: "memory");
+#endif
+    vc->keyoff_seq++;
+#if defined(PS2CELL_PS3)
+    __asm__ volatile("lwsync" ::: "memory");
+#endif
+}
+
+uint32_t ps2cell_spu2_voice_get_nax(uint32_t voice) {
+    if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return 0u;
+    uint32_t nax = g_spu2_sh->voices[voice].spu_nax;
+    return nax ? nax : g_spu2_sh->voices[voice].start_addr;
+}
+
+uint32_t ps2cell_spu2_get_endx(uint32_t core) {
+    if (!g_spu2_sh || core >= PS2_SPU2_CORES) return 0u;
+    uint32_t mask = 0u;
+    uint32_t base = core * PS2_SPU2_VOICES_PER_CORE;
+    for (uint32_t v = 0; v < PS2_SPU2_VOICES_PER_CORE; ++v) {
+        if (g_spu2_sh->voices[base + v].spu_endx) {
+            mask |= (1u << v);
+        }
+    }
+    return mask;
 }
 
 uint32_t ps2cell_spu2_blocks_mixed(void) {
