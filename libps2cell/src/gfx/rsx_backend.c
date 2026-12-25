@@ -244,9 +244,23 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     if (!g_rsx_inited || !gs || !verts || count == 0u || !g_vp || !g_fp) return;
 
     uint8_t ctxt = verts[0].ctxt & 1u;
+    uint64_t active_prim = gs->prmodecont ? gs->prim : ((gs->prim & 7ULL) | (gs->prmode & ~7ULL));
+    bool tme = ((verts[0].flags >> 1) & 1u) != 0u;
+    bool fst = (verts[0].flags & 1u) != 0u;
+    uint64_t tex0 = gs->tex0[ctxt];
+
+    /* Skip PS2 backbuffer->frontbuffer VRAM self-blit / SwapBuffers copy passes:
+     * RSX renders straight into the native 1080p display surface, so sampling the
+     * unrendered 4 MB virtual GS VRAM framebuffer would overwrite the screen! */
+    uint32_t fb0_tbp = (uint32_t)((gs->frame[0] & 0x1FFu) << 5);
+    uint32_t tex_tbp = (uint32_t)(tex0 & 0x3FFFu);
+    if (tme && fb0_tbp != 0u && tex_tbp == fb0_tbp) {
+        return;
+    }
+
     ps2_rsx_blend_state_t bstate;
     ps2_rsx_depth_state_t dstate;
-    ps2_gs_translate_blend(gs->prim, gs->alpha[ctxt], &bstate);
+    ps2_gs_translate_blend(active_prim, gs->alpha[ctxt], &bstate);
     ps2_gs_translate_depth(gs->test[ctxt], gs->zbuf[ctxt], &dstate);
 
     /* Blend state (with solid-draw blend elision!) */
@@ -297,13 +311,13 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     if (g_vp_scale_c) rsxSetVertexProgramParameter(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_scale_c, vp_scale);
     if (g_vp_bias_c)  rsxSetVertexProgramParameter(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_bias_c, vp_bias);
 
-    bool tme = ((gs->prim >> 4) & 1u) != 0u;
-    bool fst = ((gs->prim >> 8) & 1u) != 0u;
-    uint64_t tex0 = gs->tex0[ctxt];
     uint32_t tfx  = (uint32_t)((tex0 >> 35) & 3u);
     uint32_t tcc  = (uint32_t)((tex0 >> 34) & 1u);
     bool ate      = (gs->test[ctxt] & 1u) != 0u;
-    f32 aref      = ate ? ((f32)((gs->test[ctxt] >> 4) & 0xFFu) / 128.0f) : -1.0f;
+    uint32_t atst = (uint32_t)((gs->test[ctxt] >> 1) & 7u);
+    f32 aref      = (ate && (atst == 5u || atst == 6u))
+                  ? ((f32)((gs->test[ctxt] >> 4) & 0xFFu) / 128.0f)
+                  : -1.0f;
 
     f32 fp_tscale[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
     u8 tex_unit = g_fp_tex0 ? g_fp_tex0->index : 0u;

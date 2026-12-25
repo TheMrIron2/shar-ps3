@@ -416,7 +416,10 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
 
 static int dmac_dispatch_payload(int channel, const void *data_le, uint32_t qwc) {
     if (!data_le || qwc == 0u) return 0;
-    if (channel == SCE_DMA_VIF1) {
+    if (channel == SCE_DMA_VIF0) {
+        ps2_vif1_t *vif0 = ps2cell_get_vif0();
+        return vif0 ? ps2_vif1_feed(vif0, (const uint32_t *)data_le, qwc * 4u) : -1;
+    } else if (channel == SCE_DMA_VIF1) {
         ps2_vif1_t *vif = ps2cell_get_vif1();
         return vif ? ps2_vif1_feed(vif, (const uint32_t *)data_le, qwc * 4u) : -1;
     } else if (channel == SCE_DMA_GIF) {
@@ -454,8 +457,8 @@ int ps2_dmac_send_chain(int channel, const void *tag_ptr, bool tte) {
         uint32_t addr32 = (uint32_t)((tag_lo >> 32) & 0x7FFFFFFFu);
 
         /* TTE (Tag Transfer Enable): transfer upper 64 bits of DMAtag as 2 VIF words! */
-        if (tte && channel == SCE_DMA_VIF1) {
-            ps2_vif1_t *vif = ps2cell_get_vif1();
+        if (tte && (channel == SCE_DMA_VIF0 || channel == SCE_DMA_VIF1)) {
+            ps2_vif1_t *vif = (channel == SCE_DMA_VIF0) ? ps2cell_get_vif0() : ps2cell_get_vif1();
             if (vif) {
                 ps2_vif1_feed(vif, (const uint32_t *)(cur + 8), 2u);
             }

@@ -705,18 +705,19 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
                 return (f"{{ uint64_t _a0={u64_expr(rs)}, _a1={(f'ctx->r_hi[{rs}]' if rs else '0ULL')}, _b0={u64_expr(rt)}, _b1={(f'ctx->r_hi[{rt}]' if rt else '0ULL')}; "
                         f"uint32_t _w0=(uint32_t)_a0-(uint32_t)_b0, _w1=(uint32_t)(_a0>>32)-(uint32_t)(_b0>>32), _w2=(uint32_t)_a1-(uint32_t)_b1, _w3=(uint32_t)(_a1>>32)-(uint32_t)(_b1>>32); "
                         f"r[{rd}]=((uint64_t)_w1<<32)|_w0; ctx->r_hi[{rd}]=((uint64_t)_w3<<32)|_w2; }}" if rd else ""), None
-            if sa == 0x09:  # PSUBB
-                return (f"{{ uint8_t _o[16], _a[16], _b[16]; uint64_t _a0={u64_expr(rs)}, _a1={(f'ctx->r_hi[{rs}]' if rs else '0ULL')}, _b0={u64_expr(rt)}, _b1={(f'ctx->r_hi[{rt}]' if rt else '0ULL')}; "
-                        f"memcpy(_a,&_a0,8); memcpy(_a+8,&_a1,8); memcpy(_b,&_b0,8); memcpy(_b+8,&_b1,8); "
-                        f"for(int _k=0;_k<16;++_k) _o[_k]=(uint8_t)(_a[_k]-_b[_k]); memcpy(&r[{rd}],_o,8); memcpy(&ctx->r_hi[{rd}],_o+8,8); }}" if rd else ""), None
+            if sa == 0x09:  # PSUBB (little-endian 16-byte lane subtraction)
+                return (f"{{ uint8_t _o[16], _a[16], _b[16]; "
+                        f"ps2_wr_le64(_a, {u64_expr(rs)}); ps2_wr_le64(_a+8, {(f'ctx->r_hi[{rs}]' if rs else '0ULL')}); "
+                        f"ps2_wr_le64(_b, {u64_expr(rt)}); ps2_wr_le64(_b+8, {(f'ctx->r_hi[{rt}]' if rt else '0ULL')}); "
+                        f"for(int _k=0;_k<16;++_k) _o[_k]=(uint8_t)(_a[_k]-_b[_k]); "
+                        f"r[{rd}] = ps2_rd_le64(_o); ctx->r_hi[{rd}] = ps2_rd_le64(_o+8); }}" if rd else ""), None
         if fn == 0x28:  # MMI1
-            if sa == 0x1B:  # PADDUW / PCPYUD variant (MMI1 0x1b = PADDUW? Wait: MMI1 0x1B is PCPYUD? No: MMI0 0x1B=PEXT5, MMI1 0x1B=PPAC5? Check: MMI1 0x1B is PEXTUW / PEXT5 / PPAC5 - actually MMI1 0x1B = PCPYUD is MMI3 0x0E; MMI1 0x1B = PABSW? Let's be exact: MMI1 0x10=PADDUW, 0x14=PADDUH, 0x18=PADDUB, 0x1B=QFSRV? No, MMI1 0x1B is PEXT5? No, MMI1 0x1A=PEXCH, 0x1B=PCPYH! Wait: MMI3 0x1B is PCPYH, MMI1 0x1B is PEXCW!)
-                # MMI1 op 0x1B = PEXCW (exchange even/odd words across upper/lower halves -> wait: in R5900 manual, MMI1 0x1B = 27 = PCPYUD? No: MMI1 funct 0x1B (27) = PEXTUH? No: 0x01=PABSW, 0x05=PABSH, 0x06=PCEQW, 0x0A=PCEQH, 0x0E=PCEQB, 0x10=PADDSW, 0x11=PSUBSW, 0x12=PEXTLW->no, 0x1A=PEXCH, 0x1B=PCPYH is MMI3; MMI1 0x1B = PEXTUB? No: MMI1 0x1B = 0b11011 = PEXTUW? Actually R5900 EE Core Instruction Set Manual: MMI1: 0x01=PABSW, 0x02=PCEQW, 0x03=PMINW, 0x04=PADSBH, 0x05=PABSH, 0x06=PCEQH, 0x07=PMINH, 0x0A=PCEQB, 0x10=PADDUW, 0x11=PSUBUW, 0x12=PEXTUW, 0x14=PADDUH, 0x15=PSUBUH, 0x16=PEXTUH, 0x18=PADDUB, 0x19=PSUBUB, 0x1A=PEXTUB, 0x1B=QFSRV!)
-                # YES! MMI1 0x1B = QFSRV (Quadword Funnel Shift Right Variable using ctx->sa)!
-                return (f"{{ uint8_t _cat[32], _out[16]; uint64_t _t0={u64_expr(rt)}, _t1={(f'ctx->r_hi[{rt}]' if rt else '0ULL')}, _s0={u64_expr(rs)}, _s1={(f'ctx->r_hi[{rs}]' if rs else '0ULL')}; "
-                        f"memcpy(_cat,&_t0,8); memcpy(_cat+8,&_t1,8); memcpy(_cat+16,&_s0,8); memcpy(_cat+24,&_s1,8); "
-                        f"uint32_t _sh = (ctx->sa >> 3) & 15U; memcpy(_out, _cat + _sh, 16); "
-                        f"memcpy(&r[{rd}], _out, 8); memcpy(&ctx->r_hi[{rd}], _out+8, 8); }}" if rd else ""), None
+            if sa == 0x1B:  # QFSRV (Quadword Funnel Shift Right Variable using ctx->sa, LE byte order)
+                return (f"{{ uint8_t _cat[32]; "
+                        f"ps2_wr_le64(_cat, {u64_expr(rt)}); ps2_wr_le64(_cat+8, {(f'ctx->r_hi[{rt}]' if rt else '0ULL')}); "
+                        f"ps2_wr_le64(_cat+16, {u64_expr(rs)}); ps2_wr_le64(_cat+24, {(f'ctx->r_hi[{rs}]' if rs else '0ULL')}); "
+                        f"uint32_t _sh = (ctx->sa >> 3) & 15U; "
+                        f"r[{rd}] = ps2_rd_le64(_cat + _sh); ctx->r_hi[{rd}] = ps2_rd_le64(_cat + _sh + 8); }}" if rd else ""), None
         if fn == 0x09:  # MMI2
             if sa == 0x0E:  # PCPYLD (rd.lo = rt.lo, rd.hi = rs.lo)
                 return (f"r[{rd}] = {u64_expr(rt)}; ctx->r_hi[{rd}] = {u64_expr(rs)};" if rd else ""), None
@@ -763,6 +764,7 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
                 return (f"ctx->vi[{rd}] = {u32_expr(rt)} & 0xFFFFU;" if rd else ""), None
             if rd == 21: return f"ctx->vu0_i = {u32_expr(rt)};", None
             if rd == 22: return f"{{ uint32_t _b = {u32_expr(rt)}; memcpy(&ctx->vu0_q, &_b, 4); }}", None
+            if rd == 27: return f"ctx->vu0_cmsar0 = {u32_expr(rt)} & 0x7FFU;", None
             return "/* ctc2 */", None
         if rs >= 0x10:  # VU0 macro special1 / special2 vector instructions
             dest = (w >> 21) & 0xF
@@ -771,93 +773,199 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             fd = (w >> 6) & 0x1F
             bc = fn & 3
             lanes = [l for l in range(4) if (dest & (8 >> l))]
-            # Special1
-            if (fn & 0x3C) == 0x08:  # VMADDbc
-                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] + ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc}];" for l in lanes] if fd else []
-                return " ".join(stmts), None
-            if (fn & 0x3C) == 0x18:  # VMULbc
-                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc}];" for l in lanes] if fd else []
-                return " ".join(stmts), None
-            if fn == 0x1C:  # VMULq
-                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes] if fd else []
-                return " ".join(stmts), None
-            if fn == 0x28:  # VADD
-                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vf[{ft}].f[{l}];" for l in lanes] if fd else []
-                return " ".join(stmts), None
-            if fn == 0x2A:  # VMUL
-                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes] if fd else []
-                return " ".join(stmts), None
-            if fn == 0x2C:  # VSUB
-                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vf[{ft}].f[{l}];" for l in lanes] if fd else []
-                return " ".join(stmts), None
-            if fn == 0x2E:  # VOPMSUB
-                if fd:
-                    return (f"{{ float _x = ctx->vu0_acc[0] - ctx->vf[{fs}].f[1]*ctx->vf[{ft}].f[2], "
-                            f"_y = ctx->vu0_acc[1] - ctx->vf[{fs}].f[2]*ctx->vf[{ft}].f[0], "
-                            f"_z = ctx->vu0_acc[2] - ctx->vf[{fs}].f[0]*ctx->vf[{ft}].f[1]; "
-                            f"ctx->vf[{fd}].f[0]=_x; ctx->vf[{fd}].f[1]=_y; ctx->vf[{fd}].f[2]=_z; }}"), None
-                return "", None
-            if fn == 0x38:  # VCALLMS
-                return "/* vcallms */", None
-            # Special2 (fn == 0x3C..0x3F)
-            if fn >= 0x3C:
-                sp2 = ((w >> 6) & 0x1F) | ((fn & 3) << 5)
-                bc2 = fn & 3
-                if (sp2 & 0x7C) == 0x08:  # VMADDAbc
-                    return " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc2}];" for l in lanes), None
-                if (sp2 & 0x7C) == 0x18:  # VMULAbc
-                    return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc2}];" for l in lanes), None
-                if sp2 == 0x1C:  # VFTIO0 / VITOF0
-                    if sp2 == 0x1C:  # VITOF0 = 0x10..0x17, VFTIO0 = 0x14..0x17, VABS = 0x1D
-                        pass
-                if sp2 == 0x14:  # VITOF0
-                    return " ".join(f"ctx->vf[{ft}].f[{l}] = (float)ctx->vf[{fs}].s[{l}];" for l in lanes) if ft else "", None
-                if sp2 == 0x1D:  # VABS
-                    return " ".join(f"ctx->vf[{ft}].f[{l}] = fabsf(ctx->vf[{fs}].f[{l}]);" for l in lanes) if ft else "", None
-                if sp2 == 0x1E:  # VCLIPw.xyz
-                    return (f"{{ float _w = fabsf(ctx->vf[{ft}].f[3]); uint32_t _c = 0U; "
-                            f"if (ctx->vf[{fs}].f[0] > _w) _c |= 1U; if (ctx->vf[{fs}].f[0] < -_w) _c |= 2U; "
-                            f"if (ctx->vf[{fs}].f[1] > _w) _c |= 4U; if (ctx->vf[{fs}].f[1] < -_w) _c |= 8U; "
-                            f"if (ctx->vf[{fs}].f[2] > _w) _c |= 16U; if (ctx->vf[{fs}].f[2] < -_w) _c |= 32U; "
-                            f"ctx->vu0_clip = ((ctx->vu0_clip << 6) | _c) & 0xFFFFFFU; }}"), None
-                if sp2 == 0x2E:  # VOPMULA
-                    return (f"ctx->vu0_acc[0] = ctx->vf[{fs}].f[1] * ctx->vf[{ft}].f[2]; "
-                            f"ctx->vu0_acc[1] = ctx->vf[{fs}].f[2] * ctx->vf[{ft}].f[0]; "
-                            f"ctx->vu0_acc[2] = ctx->vf[{fs}].f[0] * ctx->vf[{ft}].f[1];"), None
-                if sp2 == 0x2F:  # VNOP
-                    return "/* vnop */", None
-                if sp2 == 0x30:  # VMOVE
-                    return " ".join(f"ctx->vf[{ft}].u[{l}] = ctx->vf[{fs}].u[{l}];" for l in lanes) if ft else "", None
-                if sp2 == 0x31:  # VMR32
-                    if ft:
-                        return (f"{{ uint32_t _t0=ctx->vf[{fs}].u[1], _t1=ctx->vf[{fs}].u[2], _t2=ctx->vf[{fs}].u[3], _t3=ctx->vf[{fs}].u[0]; "
-                                + " ".join(f"ctx->vf[{ft}].u[{l}] = _t{l};" for l in lanes) + " }"), None
+            # Special1 (fn < 0x3C): hoist broadcast scalar _bc before writing fd to avoid fd==ft aliasing!
+            if fn < 0x3C:
+                if (fn & 0x3C) == 0x00:  # VADDbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] + _bc;" for l in lanes)), None
+                if (fn & 0x3C) == 0x04:  # VSUBbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] - _bc;" for l in lanes)), None
+                if (fn & 0x3C) == 0x08:  # VMADDbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] + ctx->vf[{fs}].f[{l}] * _bc;" for l in lanes)), None
+                if (fn & 0x3C) == 0x0C:  # VMSUBbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] - ctx->vf[{fs}].f[{l}] * _bc;" for l in lanes)), None
+                if (fn & 0x3C) == 0x10:  # VMAXbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = (ctx->vf[{fs}].f[{l}] > _bc) ? ctx->vf[{fs}].f[{l}] : _bc;" for l in lanes)), None
+                if (fn & 0x3C) == 0x14:  # VMINIbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = (ctx->vf[{fs}].f[{l}] < _bc) ? ctx->vf[{fs}].f[{l}] : _bc;" for l in lanes)), None
+                if (fn & 0x3C) == 0x18:  # VMULbc
+                    if not fd: return "", None
+                    return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc, " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * _bc;" for l in lanes)), None
+                if fn == 0x1C:  # VMULq
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes) if fd else ""), None
+                if fn == 0x1D:  # VMAXi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = (ctx->vf[{fs}].f[{l}] > _fi) ? ctx->vf[{fs}].f[{l}] : _fi;" for l in lanes), None
+                if fn == 0x1E:  # VMULi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * _fi;" for l in lanes), None
+                if fn == 0x1F:  # VMINIi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = (ctx->vf[{fs}].f[{l}] < _fi) ? ctx->vf[{fs}].f[{l}] : _fi;" for l in lanes), None
+                if fn == 0x20:  # VADDq
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vu0_q;" for l in lanes) if fd else ""), None
+                if fn == 0x21:  # VMADDq
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] + ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes) if fd else ""), None
+                if fn == 0x22:  # VADDi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] + _fi;" for l in lanes), None
+                if fn == 0x23:  # VMADDi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] + ctx->vf[{fs}].f[{l}] * _fi;" for l in lanes), None
+                if fn == 0x24:  # VSUBq
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vu0_q;" for l in lanes) if fd else ""), None
+                if fn == 0x25:  # VMSUBq
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] - ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes) if fd else ""), None
+                if fn == 0x26:  # VSUBi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] - _fi;" for l in lanes), None
+                if fn == 0x27:  # VMSUBi
+                    if not fd: return "", None
+                    return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] - ctx->vf[{fs}].f[{l}] * _fi;" for l in lanes), None
+                if fn == 0x28:  # VADD
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x29:  # VMADD
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] + ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x2A:  # VMUL
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x2B:  # VMAX
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = (ctx->vf[{fs}].f[{l}] > ctx->vf[{ft}].f[{l}]) ? ctx->vf[{fs}].f[{l}] : ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x2C:  # VSUB
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x2D:  # VMSUB
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] - ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x2E:  # VOPMSUB
+                    if fd:
+                        return (f"{{ float _x = ctx->vu0_acc[0] - ctx->vf[{fs}].f[1]*ctx->vf[{ft}].f[2], "
+                                f"_y = ctx->vu0_acc[1] - ctx->vf[{fs}].f[2]*ctx->vf[{ft}].f[0], "
+                                f"_z = ctx->vu0_acc[2] - ctx->vf[{fs}].f[0]*ctx->vf[{ft}].f[1]; "
+                                f"ctx->vf[{fd}].f[0]=_x; ctx->vf[{fd}].f[1]=_y; ctx->vf[{fd}].f[2]=_z; }}"), None
                     return "", None
-                if sp2 == 0x38:  # VDIV
-                    fsf = (w >> 21) & 3
-                    ftf = (w >> 23) & 3
-                    return f"ctx->vu0_q = ctx->vf[{fs}].f[{fsf}] / ctx->vf[{ft}].f[{ftf}];", None
-                if sp2 == 0x39:  # VSQRT
-                    ftf = (w >> 23) & 3
-                    return f"ctx->vu0_q = sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}]));", None
-                if sp2 == 0x3A:  # VRSQRT
-                    fsf = (w >> 21) & 3
-                    ftf = (w >> 23) & 3
-                    return f"ctx->vu0_q = ctx->vf[{fs}].f[{fsf}] / sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}]));", None
-                if sp2 == 0x3B:  # VWAITQ
-                    return "/* vwaitq */", None
-                if sp2 in (0x1F, 0x2A, 0x28, 0x29, 0x2B, 0x2C, 0x3C, 0x3D, 0x3E, 0x3F):
-                    # Generic VU0 macro ops: VFTIO/VADD/VMULA/VMADDA/VSUBA/VRGET/etc.
-                    if sp2 == 0x2A:  # VMULA
-                        return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
-                    if sp2 == 0x28:  # VADDA
-                        return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vf[{ft}].f[{l}];" for l in lanes), None
-                    if sp2 == 0x2C:  # VSUBA
-                        return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vf[{ft}].f[{l}];" for l in lanes), None
-                    if sp2 == 0x29:  # VMADDA
-                        return " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
-                    return f"/* vu0 sp2=0x{sp2:02x} */", None
-            return f"/* vu0 rs=0x{rs:x} fn=0x{fn:x} */", None
+                if fn == 0x2F:  # VMINI
+                    return (" ".join(f"ctx->vf[{fd}].f[{l}] = (ctx->vf[{fs}].f[{l}] < ctx->vf[{ft}].f[{l}]) ? ctx->vf[{fs}].f[{l}] : ctx->vf[{ft}].f[{l}];" for l in lanes) if fd else ""), None
+                if fn == 0x30:  # VIADD
+                    return (f"ctx->vi[{fd & 15}] = (ctx->vi[{fs & 15}] + ctx->vi[{ft & 15}]) & 0xFFFFU;" if (fd & 15) else ""), None
+                if fn == 0x31:  # VISUB
+                    return (f"ctx->vi[{fd & 15}] = (ctx->vi[{fs & 15}] - ctx->vi[{ft & 15}]) & 0xFFFFU;" if (fd & 15) else ""), None
+                if fn == 0x32:  # VIADDI
+                    imm5 = fd - 32 if (fd & 16) else fd
+                    return (f"ctx->vi[{ft & 15}] = (ctx->vi[{fs & 15}] + ({imm5})) & 0xFFFFU;" if (ft & 15) else ""), None
+                if fn == 0x34:  # VIAND
+                    return (f"ctx->vi[{fd & 15}] = (ctx->vi[{fs & 15}] & ctx->vi[{ft & 15}]) & 0xFFFFU;" if (fd & 15) else ""), None
+                if fn == 0x35:  # VIOR
+                    return (f"ctx->vi[{fd & 15}] = (ctx->vi[{fs & 15}] | ctx->vi[{ft & 15}]) & 0xFFFFU;" if (fd & 15) else ""), None
+                if fn == 0x38:  # VCALLMS (execute VU0 microprogram at imm15)
+                    imm15 = (w >> 6) & 0x7FFF
+                    return f"ps2cell_recomp_vu0_callms(ctx, 0x{imm15:x}U);", None
+                if fn == 0x39:  # VCALLMSR (execute VU0 microprogram at CMSAR0)
+                    return "ps2cell_recomp_vu0_callms(ctx, ctx->vu0_cmsar0);", None
+                return f"/* vu0 sp1 fn=0x{fn:02x} */", None
+
+            # Special2 (fn == 0x3C..0x3F): exact PS2 encoding sp2 = ((w>>6)&0x1F)<<2 | (fn&3)
+            sp2 = (((w >> 6) & 0x1F) << 2) | (fn & 3)
+            bc2 = fn & 3
+            if (sp2 & 0x7C) == 0x00:  # VADDAbc
+                return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc2, " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] + _bc;" for l in lanes)), None
+            if (sp2 & 0x7C) == 0x04:  # VSUBAbc
+                return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc2, " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] - _bc;" for l in lanes)), None
+            if (sp2 & 0x7C) == 0x08:  # VMADDAbc
+                return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc2, " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * _bc;" for l in lanes)), None
+            if (sp2 & 0x7C) == 0x0C:  # VMSUBAbc
+                return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc2, " ".join(f"ctx->vu0_acc[{l}] -= ctx->vf[{fs}].f[{l}] * _bc;" for l in lanes)), None
+            if (sp2 & 0x7C) == 0x10:  # VITOF0 / 4 / 12 / 15
+                sc = ("1.0f", "0.0625f", "0.000244140625f", "0.000030517578125f")[bc2]
+                return (" ".join(f"ctx->vf[{ft}].f[{l}] = (float)ctx->vf[{fs}].s[{l}] * {sc};" for l in lanes) if ft else ""), None
+            if (sp2 & 0x7C) == 0x14:  # VFTOI0 / 4 / 12 / 15
+                sc = ("1.0f", "16.0f", "4096.0f", "32768.0f")[bc2]
+                return (" ".join(f"ctx->vf[{ft}].s[{l}] = (int32_t)(ctx->vf[{fs}].f[{l}] * {sc});" for l in lanes) if ft else ""), None
+            if (sp2 & 0x7C) == 0x18:  # VMULAbc
+                return "{ float _bc = ctx->vf[%d].f[%d]; %s }" % (ft, bc2, " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * _bc;" for l in lanes)), None
+            if sp2 == 0x1C:  # VMULAq
+                return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes), None
+            if sp2 == 0x1D:  # VABS
+                return (" ".join(f"ctx->vf[{ft}].f[{l}] = fabsf(ctx->vf[{fs}].f[{l}]);" for l in lanes) if ft else ""), None
+            if sp2 == 0x1E:  # VMULAi
+                return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * _fi;" for l in lanes), None
+            if sp2 == 0x1F:  # VCLIPw.xyz
+                return (f"{{ float _w = fabsf(ctx->vf[{ft}].f[3]); uint32_t _c = 0U; "
+                        f"if (ctx->vf[{fs}].f[0] > _w) _c |= 1U; if (ctx->vf[{fs}].f[0] < -_w) _c |= 2U; "
+                        f"if (ctx->vf[{fs}].f[1] > _w) _c |= 4U; if (ctx->vf[{fs}].f[1] < -_w) _c |= 8U; "
+                        f"if (ctx->vf[{fs}].f[2] > _w) _c |= 16U; if (ctx->vf[{fs}].f[2] < -_w) _c |= 32U; "
+                        f"ctx->vu0_clip = ((ctx->vu0_clip << 6) | _c) & 0xFFFFFFU; }}"), None
+            if sp2 == 0x20:  # VADDAq
+                return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vu0_q;" for l in lanes), None
+            if sp2 == 0x21:  # VMADDAq
+                return " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes), None
+            if sp2 == 0x22:  # VADDAi
+                return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] + _fi;" for l in lanes), None
+            if sp2 == 0x23:  # VMADDAi
+                return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * _fi;" for l in lanes), None
+            if sp2 == 0x24:  # VSUBAq
+                return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vu0_q;" for l in lanes), None
+            if sp2 == 0x25:  # VMSUBAq
+                return " ".join(f"ctx->vu0_acc[{l}] -= ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes), None
+            if sp2 == 0x26:  # VSUBAi
+                return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] - _fi;" for l in lanes), None
+            if sp2 == 0x27:  # VMSUBAi
+                return "{ float _fi; memcpy(&_fi, &ctx->vu0_i, 4); %s }" % " ".join(f"ctx->vu0_acc[{l}] -= ctx->vf[{fs}].f[{l}] * _fi;" for l in lanes), None
+            if sp2 == 0x28:  # VADDA
+                return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vf[{ft}].f[{l}];" for l in lanes), None
+            if sp2 == 0x29:  # VMADDA
+                return " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
+            if sp2 == 0x2A:  # VMULA
+                return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
+            if sp2 == 0x2C:  # VSUBA
+                return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vf[{ft}].f[{l}];" for l in lanes), None
+            if sp2 == 0x2D:  # VMSUBA
+                return " ".join(f"ctx->vu0_acc[{l}] -= ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
+            if sp2 == 0x2E:  # VOPMULA
+                return (f"ctx->vu0_acc[0] = ctx->vf[{fs}].f[1] * ctx->vf[{ft}].f[2]; "
+                        f"ctx->vu0_acc[1] = ctx->vf[{fs}].f[2] * ctx->vf[{ft}].f[0]; "
+                        f"ctx->vu0_acc[2] = ctx->vf[{fs}].f[0] * ctx->vf[{ft}].f[1];"), None
+            if sp2 == 0x2F:  # VNOP
+                return "/* vnop */", None
+            if sp2 == 0x30:  # VMOVE
+                return (" ".join(f"ctx->vf[{ft}].u[{l}] = ctx->vf[{fs}].u[{l}];" for l in lanes) if ft else ""), None
+            if sp2 == 0x31:  # VMR32
+                if ft:
+                    return (f"{{ uint32_t _t0=ctx->vf[{fs}].u[1], _t1=ctx->vf[{fs}].u[2], _t2=ctx->vf[{fs}].u[3], _t3=ctx->vf[{fs}].u[0]; "
+                            + " ".join(f"ctx->vf[{ft}].u[{l}] = _t{l};" for l in lanes) + " }"), None
+                return "", None
+            if sp2 == 0x38:  # VDIV
+                fsf = (w >> 21) & 3
+                ftf = (w >> 23) & 3
+                return f"ctx->vu0_q = (ctx->vf[{ft}].f[{ftf}] == 0.0f) ? 3.4e38f : (ctx->vf[{fs}].f[{fsf}] / ctx->vf[{ft}].f[{ftf}]);", None
+            if sp2 == 0x39:  # VSQRT
+                ftf = (w >> 23) & 3
+                return f"ctx->vu0_q = sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}]));", None
+            if sp2 == 0x3A:  # VRSQRT
+                fsf = (w >> 21) & 3
+                ftf = (w >> 23) & 3
+                return f"{{ float _d = sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}])); ctx->vu0_q = (_d == 0.0f) ? 3.4e38f : (ctx->vf[{fs}].f[{fsf}] / _d); }}", None
+            if sp2 == 0x3B:  # VWAITQ
+                return "/* vwaitq */", None
+            if sp2 == 0x3C:  # VMTIR
+                fsf = (w >> 21) & 3
+                return (f"ctx->vi[{ft & 15}] = ctx->vf[{fs}].u[{fsf}] & 0xFFFFU;" if (ft & 15) else ""), None
+            if sp2 == 0x3D:  # VMFIR
+                return (f"{{ int32_t _sv = (int32_t)(int16_t)ctx->vi[{fs & 15}]; " + " ".join(f"ctx->vf[{ft}].s[{l}] = _sv;" for l in lanes) + " }" if ft else ""), None
+            if sp2 == 0x40:  # VRNEXT
+                return (f"{{ uint32_t _x=(ctx->vu0_r>>4)&1U, _y=(ctx->vu0_r>>22)&1U; ctx->vu0_r=0x3F800000U|(((ctx->vu0_r<<1)^(_x^_y))&0x7FFFFFU); "
+                        + " ".join(f"ctx->vf[{ft}].u[{l}]=ctx->vu0_r;" for l in lanes) + " }" if ft else ""), None
+            if sp2 == 0x41:  # VRGET
+                return (" ".join(f"ctx->vf[{ft}].u[{l}] = ctx->vu0_r;" for l in lanes) if ft else ""), None
+            if sp2 == 0x42:  # VRINIT
+                fsf = (w >> 21) & 3
+                return f"ctx->vu0_r = 0x3F800000U | (ctx->vf[{fs}].u[{fsf}] & 0x7FFFFFU);", None
+            if sp2 == 0x43:  # VRXOR
+                fsf = (w >> 21) & 3
+                return f"ctx->vu0_r = 0x3F800000U | ((ctx->vu0_r ^ ctx->vf[{fs}].u[{fsf}]) & 0x7FFFFFU);", None
+            return f"/* vu0 sp2=0x{sp2:02x} */", None
 
     return f"/* UNK op=0x{op:02x} w=0x{w:08x} */", f"OP:{op:#x}"
 

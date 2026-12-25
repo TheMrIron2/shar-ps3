@@ -207,6 +207,8 @@ int  ps2_dmac_send_normal(int channel, const void *data_ptr, uint32_t qwc);
 /* Global active Tier 1 pipeline (bound automatically by ps2cell_gfx_init) */
 int        ps2cell_gfx_init(void);
 void       ps2cell_gfx_shutdown(void);
+ps2_vif1_t *ps2cell_get_vif0(void);
+ps2_vu1_t  *ps2cell_get_vu0(void);
 ps2_vif1_t *ps2cell_get_vif1(void);
 ps2_vu1_t  *ps2cell_get_vu1(void);
 ps2_gs_t   *ps2cell_get_gs(void);

@@ -42,6 +42,7 @@ PSL1GHT      ?= $(PS3DEV)
 
 # Common include paths (strictly one-way: libps2cell NEVER includes src/ or reference/)
 LIB_INC      := -Ilibps2cell/include -Ilibps2cell/include/sce
+LIB_HDRS     := $(wildcard libps2cell/include/ps2cell/*.h libps2cell/include/sce/*.h)
 
 WARN_FLAGS   := -Wall -Wextra -Werror=implicit-function-declaration -Wno-unused-parameter
 REV_MEM      ?= 0
@@ -245,7 +246,6 @@ ftech-radcore: $(LIBRADCORE_A)
 # ---------------------------------------------------------------------------
 # Host big-endian PPC64 verification tests (QEMU)
 # ---------------------------------------------------------------------------
-LIB_HDRS := $(wildcard libps2cell/include/ps2cell/*.h libps2cell/include/sce/*.h)
 
 $(HOST_DIR)/%.o: %.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)

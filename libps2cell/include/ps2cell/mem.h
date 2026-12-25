@@ -93,6 +93,13 @@ static inline void ps2_wr_le32(void *p, uint32_t v) {
     memcpy(p, &v, sizeof(v));
 }
 
+static inline void ps2_wr_le64(void *p, uint64_t v) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    v = __builtin_bswap64(v);
+#endif
+    memcpy(p, &v, sizeof(v));
+}
+
 #ifdef __cplusplus
 }
 #endif

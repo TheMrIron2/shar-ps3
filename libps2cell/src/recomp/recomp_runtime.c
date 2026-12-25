@@ -305,6 +305,51 @@ void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
     ctx->halt = 1u;
 }
 
+void ps2cell_recomp_vu0_callms(ps2_cpu_t *ctx, uint32_t start_pc) {
+    ps2_vu1_t *vu0 = ps2cell_get_vu0();
+    if (!ctx || !vu0) return;
+
+    /* Sync EE COP2 macro registers -> VU0 micro-mode state */
+    for (int i = 0; i < 32; ++i) {
+        vu0->vf[i].u[0] = ctx->vf[i].u[0];
+        vu0->vf[i].u[1] = ctx->vf[i].u[1];
+        vu0->vf[i].u[2] = ctx->vf[i].u[2];
+        vu0->vf[i].u[3] = ctx->vf[i].u[3];
+    }
+    memcpy(vu0->acc, ctx->vu0_acc, sizeof(vu0->acc));
+    for (int i = 0; i < 16; ++i) {
+        vu0->vi[i] = (uint16_t)(ctx->vi[i] & 0xFFFFu);
+    }
+    vu0->q            = ctx->vu0_q;
+    vu0->p            = ctx->vu0_p;
+    vu0->i_reg        = ctx->vu0_i;
+    vu0->r_reg        = ctx->vu0_r;
+    vu0->mac_flags    = (uint16_t)ctx->vu0_mac;
+    vu0->status_flags = (uint16_t)ctx->vu0_status;
+    vu0->clip_flags   = ctx->vu0_clip;
+
+    ps2_vu1_run(vu0, (uint16_t)(start_pc & 0x1FFu), 65536u);
+
+    /* Sync VU0 micro-mode results -> EE COP2 macro registers */
+    for (int i = 1; i < 32; ++i) {
+        ctx->vf[i].u[0] = vu0->vf[i].u[0];
+        ctx->vf[i].u[1] = vu0->vf[i].u[1];
+        ctx->vf[i].u[2] = vu0->vf[i].u[2];
+        ctx->vf[i].u[3] = vu0->vf[i].u[3];
+    }
+    memcpy(ctx->vu0_acc, vu0->acc, sizeof(ctx->vu0_acc));
+    for (int i = 1; i < 16; ++i) {
+        ctx->vi[i] = (uint32_t)vu0->vi[i];
+    }
+    ctx->vu0_q      = vu0->q;
+    ctx->vu0_p      = vu0->p;
+    ctx->vu0_i      = vu0->i_reg;
+    ctx->vu0_r      = vu0->r_reg;
+    ctx->vu0_mac    = vu0->mac_flags;
+    ctx->vu0_status = vu0->status_flags;
+    ctx->vu0_clip   = vu0->clip_flags;
+}
+
 /* ---------------- Clean-Room PS2 EE BIOS Syscall Dispatcher ----------------
  * Standard PS2 EE BIOS syscall numbers (v1 = num; negative numbers are ISR i* variants).
  * Arguments: a0=r[4], a1=r[5], a2=r[6], a3=r[7]; Return value: v0=r[2]. */

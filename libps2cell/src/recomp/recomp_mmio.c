@@ -223,13 +223,13 @@ static void dmac_kick_channel(int ch) {
     mem += ps2cell_ee_ram_size();
 #endif
 
-    if (ch == SCE_DMA_VIF1 || ch == SCE_DMA_GIF) {
+    if (ch == SCE_DMA_VIF0 || ch == SCE_DMA_VIF1 || ch == SCE_DMA_GIF) {
 #ifdef PS2CELL_RECOMP_TRACE
         static uint32_t dmac_gfx_kicks = 0;
         if (dmac_gfx_kicks < 30u) {
             dmac_gfx_kicks++;
             ps2cell_log("  [DMAC KICK #%u] ch=%d (%s) mode=%u tte=%d madr=0x%08x qwc=%u tadr=0x%08x (mfd=%u)\n",
-                        dmac_gfx_kicks, ch, (ch == SCE_DMA_VIF1) ? "VIF1" : "GIF",
+                        dmac_gfx_kicks, ch, (ch == SCE_DMA_VIF0) ? "VIF0" : ((ch == SCE_DMA_VIF1) ? "VIF1" : "GIF"),
                         mode, (int)tte, r->madr, r->qwc, r->tadr, (g_dmac_ctrl >> 2) & 3u);
         }
 #endif
@@ -261,8 +261,8 @@ static void dmac_kick_channel(int ch) {
                 uint32_t qwc    = w0 & 0xFFFFu;
                 uint32_t id     = (w0 >> 28) & 7u;
                 uint32_t addr32 = w1; /* bit 31 = SPR */
-                if (tte && ch == SCE_DMA_VIF1) {
-                    ps2_vif1_t *vif = ps2cell_get_vif1();
+                if (tte && (ch == SCE_DMA_VIF0 || ch == SCE_DMA_VIF1)) {
+                    ps2_vif1_t *vif = (ch == SCE_DMA_VIF0) ? ps2cell_get_vif0() : ps2cell_get_vif1();
                     if (vif) {
                         uint32_t tte_words[2];
                         memcpy(tte_words, tag_raw + 8, 8u);
@@ -426,6 +426,20 @@ uint32_t ps2cell_mmio_rd32(uint32_t addr) {
         default: break;
     }
 
+    if (addr >= 0x11000000u && addr < 0x11010000u) {
+        ps2_vu1_t *vu = (addr < 0x11008000u) ? ps2cell_get_vu0() : ps2cell_get_vu1();
+        if (!vu) return 0u;
+        uint32_t off = addr & 0x7FFFu;
+        if (off < 0x4000u) {
+            uint32_t idx = (off >> 3) & ((addr < 0x11008000u) ? 0x1FFu : 0x7FFu);
+            return (off & 4u) ? (uint32_t)(vu->code[idx] >> 32) : (uint32_t)(vu->code[idx] & 0xFFFFFFFFu);
+        } else {
+            uint32_t doff = off - 0x4000u;
+            uint32_t qw   = (doff >> 4) & ((addr < 0x11008000u) ? 0xFFu : 0x3FFu);
+            return vu->data[qw].u[(doff >> 2) & 3u];
+        }
+    }
+
     if (addr >= 0x12000000u && addr < 0x12002000u) {
         uint64_t v64 = ps2cell_mmio_rd64(addr & ~7u);
         return (addr & 4u) ? (uint32_t)(v64 >> 32) : (uint32_t)(v64 & 0xFFFFFFFFu);
@@ -545,6 +559,22 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
         default: break;
     }
 
+    if (addr >= 0x11000000u && addr < 0x11010000u) {
+        ps2_vu1_t *vu = (addr < 0x11008000u) ? ps2cell_get_vu0() : ps2cell_get_vu1();
+        if (!vu) return;
+        uint32_t off = addr & 0x7FFFu;
+        if (off < 0x4000u) {
+            uint32_t idx = (off >> 3) & ((addr < 0x11008000u) ? 0x1FFu : 0x7FFu);
+            if (off & 4u) vu->code[idx] = (vu->code[idx] & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
+            else          vu->code[idx] = (vu->code[idx] & 0xFFFFFFFF00000000ULL) | (uint64_t)val;
+        } else {
+            uint32_t doff = off - 0x4000u;
+            uint32_t qw   = (doff >> 4) & ((addr < 0x11008000u) ? 0xFFu : 0x3FFu);
+            vu->data[qw].u[(doff >> 2) & 3u] = val;
+        }
+        return;
+    }
+
     if (addr >= 0x12000000u && addr < 0x12002000u) {
         ps2cell_mmio_wr64(addr & ~7u, (uint64_t)val);
     }
@@ -611,7 +641,11 @@ void ps2cell_mmio_wr128(uint32_t addr, uint64_t lo, uint64_t hi) {
     ps2_wr_le32(&qw_le[2], (uint32_t)(hi & 0xFFFFFFFFu));
     ps2_wr_le32(&qw_le[3], (uint32_t)(hi >> 32));
 
-    if (addr >= 0x10005000u && addr < 0x10006000u) {
+    if (addr >= 0x10004000u && addr < 0x10005000u) {
+        /* Direct VIF0 FIFO write */
+        ps2_vif1_t *vif0 = ps2cell_get_vif0();
+        if (vif0) ps2_vif1_feed(vif0, qw_le, 4u);
+    } else if (addr >= 0x10005000u && addr < 0x10006000u) {
         /* Direct VIF1 FIFO write */
         ps2_vif1_t *vif = ps2cell_get_vif1();
         if (vif) ps2_vif1_feed(vif, qw_le, 4u);
@@ -619,6 +653,11 @@ void ps2cell_mmio_wr128(uint32_t addr, uint64_t lo, uint64_t hi) {
         /* Direct GIF FIFO write (PATH3) */
         ps2_gs_t *gs = ps2cell_get_gs();
         if (gs) ps2_gs_feed_gif(gs, qw_le, 1u);
+    } else if (addr >= 0x11000000u && addr < 0x11010000u) {
+        ps2cell_mmio_wr32(addr + 0u,  (uint32_t)(lo & 0xFFFFFFFFu));
+        ps2cell_mmio_wr32(addr + 4u,  (uint32_t)(lo >> 32));
+        ps2cell_mmio_wr32(addr + 8u,  (uint32_t)(hi & 0xFFFFFFFFu));
+        ps2cell_mmio_wr32(addr + 12u, (uint32_t)(hi >> 32));
     } else {
         ps2cell_mmio_wr64(addr, lo);
     }

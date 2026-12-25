@@ -75,6 +75,7 @@ typedef struct ps2_cpu {
     uint32_t     vu0_mac;
     uint32_t     vu0_status;
     uint32_t     vu0_clip;
+    uint32_t     vu0_cmsar0;
 
     /* Runtime control & counters */
     uint32_t     halt;
@@ -134,9 +135,10 @@ static inline void ps2cell_recomp_call(ps2_cpu_t *ctx, uint8_t *mem, uint32_t gu
     ps2cell_recomp_call_slow(ctx, mem, guest_pc);
 }
 
-/* ---------------- EE BIOS Syscall & Hardware MMIO Entry Points ---------------- */
+/* ---------------- EE BIOS Syscall, VU0 Micro-Mode & Hardware MMIO Entry Points ---------------- */
 
 void     ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t num);
+void     ps2cell_recomp_vu0_callms(ps2_cpu_t *ctx, uint32_t start_pc);
 
 uint32_t ps2cell_mmio_rd32(uint32_t addr);
 uint64_t ps2cell_mmio_rd64(uint32_t addr);

@@ -223,18 +223,20 @@ static void gs_push_vertex(ps2_gs_t *gs, const ps2_gs_vertex_t *v) {
 }
 
 static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_t raw_z, bool no_draw) {
-    uint8_t prim_type = (uint8_t)(gs->prim & 7u);
-    uint8_t ctxt      = (uint8_t)((gs->prim >> 9) & 1u);
-    uint64_t xyofs    = gs->xyoffset[ctxt];
-    int32_t ofx       = (int32_t)(xyofs & 0xFFFFu);
-    int32_t ofy       = (int32_t)((xyofs >> 32) & 0xFFFFu);
+    /* Hardware PS2 GS: when PRMODECONT == 0, attribute bits come from PRMODE instead of PRIM! */
+    uint64_t attr      = gs->prmodecont ? gs->prim : gs->prmode;
+    uint8_t  prim_type = (uint8_t)(gs->prim & 7u);
+    uint8_t  ctxt      = (uint8_t)((attr >> 9) & 1u);
+    uint64_t xyofs     = gs->xyoffset[ctxt];
+    int32_t  ofx       = (int32_t)(xyofs & 0xFFFFu);
+    int32_t  ofy       = (int32_t)((xyofs >> 32) & 0xFFFFu);
 
     ps2_gs_vertex_t v;
     v.x = (float)((int32_t)raw_x - ofx) * (1.0f / 16.0f);
     v.y = (float)((int32_t)raw_y - ofy) * (1.0f / 16.0f);
     v.z = (float)raw_z;
 
-    bool fst = ((gs->prim >> 8) & 1u) != 0u;
+    bool fst = ((attr >> 8) & 1u) != 0u;
     if (fst) {
         v.s = (float)(gs->uv & 0x3FFFu) * (1.0f / 16.0f);
         v.t = (float)((gs->uv >> 16) & 0x3FFFu) * (1.0f / 16.0f);
@@ -256,9 +258,9 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
     v.prim_type = prim_type;
     v.ctxt = ctxt;
     v.flags = (uint8_t)((fst ? 1u : 0u) |
-                        (((gs->prim >> 4) & 1u) << 1) |
-                        (((gs->prim >> 6) & 1u) << 2) |
-                        (((gs->prim >> 3) & 1u) << 3));
+                        (((attr >> 4) & 1u) << 1) |
+                        (((attr >> 6) & 1u) << 2) |
+                        (((attr >> 3) & 1u) << 3));
 
     gs->verts_kicked++;
 
@@ -392,9 +394,7 @@ static void gs_write_hwreg_image(ps2_gs_t *gs, const uint8_t *qword_le) {
 static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
     switch (reg) {
         case 0x00u: /* PRIM */
-            if ((gs->prim & 7u) != (val & 7u)) {
-                ps2_gs_flush_batch(gs);
-            }
+            if (gs->prim != val) ps2_gs_flush_batch(gs);
             gs->prim = val;
             gs->vq_count = 0u;
             break;
@@ -410,10 +410,10 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
             gs_kick_vertex(gs, (uint32_t)(val & 0xFFFFu), (uint32_t)((val >> 16) & 0xFFFFu),
                            (uint32_t)((val >> 32) & 0xFFFFFFFFu), false);
             break;
-        case 0x06u: gs->tex0[0] = val; break;
-        case 0x07u: gs->tex0[1] = val; break;
-        case 0x08u: gs->clamp[0] = val; break;
-        case 0x09u: gs->clamp[1] = val; break;
+        case 0x06u: if (gs->tex0[0] != val) ps2_gs_flush_batch(gs); gs->tex0[0] = val; break;
+        case 0x07u: if (gs->tex0[1] != val) ps2_gs_flush_batch(gs); gs->tex0[1] = val; break;
+        case 0x08u: if (gs->clamp[0] != val) ps2_gs_flush_batch(gs); gs->clamp[0] = val; break;
+        case 0x09u: if (gs->clamp[1] != val) ps2_gs_flush_batch(gs); gs->clamp[1] = val; break;
         case 0x0Au: gs->fog = (uint8_t)((val >> 56) & 0xFFu); break;
         case 0x0Cu: /* XYZF3 (no draw) */
             gs->fog = (uint8_t)((val >> 56) & 0xFFu);
@@ -428,24 +428,24 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
         case 0x15u: gs->tex1[1] = val; break;
         case 0x18u: gs->xyoffset[0] = val; break;
         case 0x19u: gs->xyoffset[1] = val; break;
-        case 0x1Au: gs->prmodecont = (uint8_t)(val & 1u); break;
-        case 0x1Bu: gs->prmode = val; break;
+        case 0x1Au: if (gs->prmodecont != (uint8_t)(val & 1u)) ps2_gs_flush_batch(gs); gs->prmodecont = (uint8_t)(val & 1u); break;
+        case 0x1Bu: if (gs->prmode != val) ps2_gs_flush_batch(gs); gs->prmode = val; break;
         case 0x3Du: gs->fogcol = val; break;
-        case 0x40u: gs->scissor[0] = val; break;
-        case 0x41u: gs->scissor[1] = val; break;
-        case 0x42u: gs->alpha[0] = val; break;
-        case 0x43u: gs->alpha[1] = val; break;
+        case 0x40u: if (gs->scissor[0] != val) ps2_gs_flush_batch(gs); gs->scissor[0] = val; break;
+        case 0x41u: if (gs->scissor[1] != val) ps2_gs_flush_batch(gs); gs->scissor[1] = val; break;
+        case 0x42u: if (gs->alpha[0] != val) ps2_gs_flush_batch(gs); gs->alpha[0] = val; break;
+        case 0x43u: if (gs->alpha[1] != val) ps2_gs_flush_batch(gs); gs->alpha[1] = val; break;
         case 0x45u: gs->dthe = val; break;
         case 0x46u: gs->colclamp = val; break;
-        case 0x47u: gs->test[0] = val; break;
-        case 0x48u: gs->test[1] = val; break;
+        case 0x47u: if (gs->test[0] != val) ps2_gs_flush_batch(gs); gs->test[0] = val; break;
+        case 0x48u: if (gs->test[1] != val) ps2_gs_flush_batch(gs); gs->test[1] = val; break;
         case 0x49u: gs->pabe = val; break;
         case 0x4Au: gs->fba[0] = val; break;
         case 0x4Bu: gs->fba[1] = val; break;
-        case 0x4Cu: gs->frame[0] = val; break;
-        case 0x4Du: gs->frame[1] = val; break;
-        case 0x4Eu: gs->zbuf[0] = val; break;
-        case 0x4Fu: gs->zbuf[1] = val; break;
+        case 0x4Cu: if (gs->frame[0] != val) ps2_gs_flush_batch(gs); gs->frame[0] = val; break;
+        case 0x4Du: if (gs->frame[1] != val) ps2_gs_flush_batch(gs); gs->frame[1] = val; break;
+        case 0x4Eu: if (gs->zbuf[0] != val) ps2_gs_flush_batch(gs); gs->zbuf[0] = val; break;
+        case 0x4Fu: if (gs->zbuf[1] != val) ps2_gs_flush_batch(gs); gs->zbuf[1] = val; break;
         case 0x50u: gs->bitbltbuf = val; break;
         case 0x51u: gs->trxpos = val; break;
         case 0x52u: gs->trxreg = val; break;
@@ -665,9 +665,10 @@ int ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user) {
     memset(gs, 0, sizeof(*gs));
     gs->vram = (uint8_t *)ps2cell_dma_alloc(128u, PS2_GS_VRAM_SIZE);
     if (!gs->vram) return -1;
-    gs->owns_vram = true;
-    gs->draw_cb   = cb;
-    gs->draw_user = user;
+    gs->owns_vram  = true;
+    gs->prmodecont = 1u; /* Hardware PS2 GS reset default: PRMODECONT = 1 (use PRIM) */
+    gs->draw_cb    = cb;
+    gs->draw_user  = user;
     return 0;
 }
 
@@ -684,6 +685,8 @@ void ps2_gs_shutdown(ps2_gs_t *gs) {
  * Active Global Tier 1 Pipeline Instance (VU1 <-> VIF1 <-> GS)
  * ============================================================================ */
 
+static ps2_vu1_t  g_vu0;
+static ps2_vif1_t g_vif0;
 static ps2_vu1_t  g_vu1;
 static ps2_vif1_t g_vif1;
 static ps2_gs_t   g_gs;
@@ -707,6 +710,8 @@ static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
 int ps2cell_gfx_init(void) {
     if (g_gfx_inited) return 0;
     if (ps2_gs_init(&g_gs, NULL, NULL) != 0) return -1;
+    ps2_vu1_init(&g_vu0, NULL, NULL);
+    ps2_vif1_init(&g_vif0, &g_vu0, NULL);
     ps2_vu1_init(&g_vu1, global_xgkick_cb, &g_gs);
     ps2_vif1_init(&g_vif1, &g_vu1, &g_gs);
     g_gfx_inited = true;
@@ -719,6 +724,8 @@ void ps2cell_gfx_shutdown(void) {
     g_gfx_inited = false;
 }
 
+ps2_vif1_t *ps2cell_get_vif0(void) { return g_gfx_inited ? &g_vif0 : NULL; }
+ps2_vu1_t  *ps2cell_get_vu0(void)  { return g_gfx_inited ? &g_vu0  : NULL; }
 ps2_vif1_t *ps2cell_get_vif1(void) { return g_gfx_inited ? &g_vif1 : NULL; }
 ps2_vu1_t  *ps2cell_get_vu1(void)  { return g_gfx_inited ? &g_vu1  : NULL; }
 ps2_gs_t   *ps2cell_get_gs(void)   { return g_gfx_inited ? &g_gs   : NULL; }
