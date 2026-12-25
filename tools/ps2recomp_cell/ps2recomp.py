@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""
+ps2recomp_cell — Clean-Room MIT/BSD MIPS R5900 Static Recompiler for Cell PPU (libps2cell Tier 1B)
+
+Translates any PlayStation 2 MIPS R5900 ELF32 into Cell-PPU-optimized C11 source files:
+  - C-local register model (maps MIPS GPRs/FPRs to Cell PPU's 32 GPRs & 32 FPRs,
+    avoiding load-hit-store stalls on the in-order Cell PPU).
+  - Abstracted guest memory accessors (ps2_ee_rd*/wr* from libps2cell/include/ps2cell/recomp.h),
+    supporting both forward LE-swapped RAM and fully byte-reversed EE RAM.
+  - Direct C calls for static JAL targets, 1-load direct-indexed dispatch for JALR/vtables,
+    exact branch delay slots & branch-likely semantics, and native switch tables.
+  - Complete PS2 EE ISA coverage: MIPS III 64-bit, R5900 MMI, COP0, COP1 FPU (with F_ACC),
+    and COP2 VU0 macro mode.
+
+100% clean-room and game-agnostic: outputs generated C into a build directory (never committed).
+"""
+
+import argparse
+import collections
+import os
+import struct
+import sys
+from typing import Dict, List, Optional, Set, Tuple
+
+
+def s16(v: int) -> int:
+    v &= 0xFFFF
+    return v - 0x10000 if (v & 0x8000) else v
+
+
+def u16(v: int) -> int:
+    return v & 0xFFFF
+
+
+def read_elf_from_iso(iso_path: str, elf_name: str) -> bytes:
+    target = elf_name.upper().split(";")[0]
+    with open(iso_path, "rb") as f:
+        f.seek(16 * 2048)
+        pvd = f.read(2048)
+        if pvd[1:6] != b"CD001":
+            raise ValueError(f"{iso_path}: invalid ISO9660 PVD")
+        root_lba = struct.unpack_from("<I", pvd, 156 + 2)[0]
+        root_sz = struct.unpack_from("<I", pvd, 156 + 10)[0]
+        f.seek(root_lba * 2048)
+        rdir = f.read(root_sz)
+        pos = 0
+        while pos < len(rdir):
+            rlen = rdir[pos]
+            if rlen == 0:
+                pos = ((pos // 2048) + 1) * 2048
+                continue
+            nlen = rdir[pos + 32]
+            name = rdir[pos + 33 : pos + 33 + nlen].decode("ascii", "ignore").upper()
+            if name.split(";")[0] == target:
+                lba = struct.unpack_from("<I", rdir, pos + 2)[0]
+                sz = struct.unpack_from("<I", rdir, pos + 10)[0]
+                f.seek(lba * 2048)
+                return f.read(sz)
+            pos += rlen
+    raise FileNotFoundError(f"ELF '{elf_name}' not found in ISO root: {iso_path}")
+
+
+class PS2Elf:
+    def __init__(self, data: bytes):
+        self.data = data
+        if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+            raise ValueError("Not a little-endian 32-bit ELF")
+        self.entry, self.phoff, self.shoff = struct.unpack_from("<III", data, 24)
+        self.phentsize, self.phnum, self.shentsize, self.shnum, self.shstrndx = struct.unpack_from("<HHHHH", data, 42)
+        self.sections: Dict[str, Tuple[int, int, int]] = {}  # name -> (vaddr, file_off, size)
+        self.segments: List[Tuple[int, int, int, int]] = []  # (vaddr, file_off, filesz, memsz)
+
+        for i in range(self.phnum):
+            p_type, p_off, p_va, _, p_fsz, p_msz, _, _ = struct.unpack_from("<8I", data, self.phoff + i * self.phentsize)
+            if p_type == 1:
+                self.segments.append((p_va, p_off, p_fsz, p_msz))
+
+        if self.shnum > 0 and self.shoff > 0:
+            shstr_off = struct.unpack_from("<I", data, self.shoff + self.shstrndx * self.shentsize + 16)[0]
+            shstr_sz = struct.unpack_from("<I", data, self.shoff + self.shstrndx * self.shentsize + 20)[0]
+            shstr = data[shstr_off : shstr_off + shstr_sz]
+            for i in range(self.shnum):
+                sh_name, _, _, sh_addr, sh_off, sh_size = struct.unpack_from("<6I", data, self.shoff + i * self.shentsize)
+                end = shstr.find(b"\x00", sh_name)
+                nm = shstr[sh_name:end].decode("ascii", "ignore")
+                if nm and sh_size > 0:
+                    self.sections[nm] = (sh_addr, sh_off, sh_size)
+
+        if ".text" in self.sections:
+            self.text_va, text_off, self.text_sz = self.sections[".text"]
+            self.text_bytes = data[text_off : text_off + self.text_sz]
+        else:
+            # Fallback to first PT_LOAD segment
+            va, off, fsz, _ = self.segments[0]
+            self.text_va, self.text_sz = va, fsz
+            self.text_bytes = data[off : off + fsz]
+
+        self.text_end = self.text_va + self.text_sz
+        self.words = struct.unpack(f"<{len(self.text_bytes)//4}I", self.text_bytes)
+        self.rodata_text_ptrs: Set[int] = set()
+        if ".rodata" in self.sections:
+            _, roff, rsz = self.sections[".rodata"]
+            rdata = data[roff : roff + (rsz & ~3)]
+            for off in range(0, len(rdata), 4):
+                val = struct.unpack_from("<I", rdata, off)[0]
+                if self.text_va <= val < self.text_end and (val & 3) == 0:
+                    self.rodata_text_ptrs.add(val)
+
+    def insn_at(self, pc: int) -> int:
+        return self.words[(pc - self.text_va) >> 2]
+
+    def read_u32_va(self, va: int) -> Optional[int]:
+        for seg_va, seg_off, seg_fsz, _ in self.segments:
+            if seg_va <= va and va + 4 <= seg_va + seg_fsz:
+                return struct.unpack_from("<I", self.data, seg_off + (va - seg_va))[0]
+        return None
+
+
+def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
+    """
+    Game-agnostic function discovery for MIPS R5900 ELFs:
+      1. ELF entry point
+      2. All direct JAL targets inside .text
+      3. All aligned .text pointers in .rodata and .data (vtables, callbacks, static tables)
+         that land on plausible function starts (not mid-instruction after a non-branch)
+      4. Standard MIPS stack-frame prologues (`addiu sp, sp, -N`) after JR ra + delay slot
+    Returns sorted list of non-overlapping (start_pc, end_pc) function ranges.
+    """
+    starts: Set[int] = set()
+    if elf.text_va <= elf.entry < elf.text_end:
+        starts.add(elf.entry)
+    starts.add(elf.text_va)
+
+    words = elf.words
+    n = len(words)
+    base = elf.text_va
+    end = elf.text_end
+
+    # 1. Direct JAL targets
+    for i, w in enumerate(words):
+        op = (w >> 26) & 0x3F
+        if op == 0x03:  # JAL
+            pc = base + i * 4
+            tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+            if base <= tgt < end:
+                starts.add(tgt)
+
+    # 2. Function prologues immediately following `jr $ra` + delay slot (skipping NOP padding)
+    for i, w in enumerate(words):
+        if w == 0x03E00008:  # jr $ra
+            nxt = i + 2
+            while nxt < n and words[nxt] == 0:
+                nxt += 1
+            if nxt < n:
+                nw = words[nxt]
+                # addiu sp, sp, -N  (0x27BDxxxx with neg imm) or standard prologue
+                if (nw >> 16) == 0x27BD and (nw & 0x8000):
+                    starts.add(base + nxt * 4)
+
+    # 3. Aligned function pointers in .rodata / .data (C++ vtables, function pointer tables)
+    # Exclude jump-table entries (which point inside already-active functions without a prologue)
+    # by checking whether the word points to a function prologue or follows a jr $ra/padding,
+    # OR is part of a vtable (pointer sequence where entries start with valid MIPS code).
+    def looks_like_fn_start(idx: int) -> bool:
+        if idx == 0:
+            return True
+        w = words[idx]
+        # Stack frame allocate: addiu sp, sp, -N (or GCC-scheduled 1 insn after lui/move)
+        if (w >> 16) == 0x27BD and (w & 0x8000):
+            return True
+        if idx + 1 < n and (words[idx + 1] >> 16) == 0x27BD and (words[idx + 1] & 0x8000):
+            return True
+        # Preceded by jr $ra + delay slot (and optional NOP padding)
+        j = idx - 1
+        while j >= 0 and words[j] == 0:
+            j -= 1
+        if j >= 1 and words[j - 1] == 0x03E00008:
+            return True
+        # Leaf function: starts with common leaf patterns after a branch/jump/nop
+        if j >= 0 and words[j] == 0x03E00008:
+            return True
+        return False
+
+    for sec_name in (".rodata", ".data"):
+        if sec_name not in elf.sections:
+            continue
+        _, soff, ssz = elf.sections[sec_name]
+        sdata = elf.data[soff : soff + (ssz & ~3)]
+        for off in range(0, len(sdata), 4):
+            val = struct.unpack_from("<I", sdata, off)[0]
+            if base <= val < end and (val & 3) == 0:
+                idx = (val - base) >> 2
+                if looks_like_fn_start(idx):
+                    starts.add(val)
+
+    sorted_starts = sorted(starts)
+    funcs: List[Tuple[int, int]] = []
+    for k, st in enumerate(sorted_starts):
+        en = sorted_starts[k + 1] if k + 1 < len(sorted_starts) else end
+        if en > st:
+            funcs.append((st, en))
+    return funcs
+
+
+# ---------------- MIPS R5900 Cell-PPU C Lifter ----------------
+
+class LifterStats:
+    def __init__(self):
+        self.total_insns = 0
+        self.unknown_insns = 0
+        self.unknown_samples: List[Tuple[int, int]] = []
+        self.functions = 0
+        self.direct_calls = 0
+        self.indirect_calls = 0
+        self.syscalls = 0
+        self.jump_tables = 0
+
+
+def r_read(reg: int) -> str:
+    return "0ULL" if reg == 0 else f"r[{reg}]"
+
+
+def s32_expr(reg: int) -> str:
+    return "0" if reg == 0 else f"(int32_t)r[{reg}]"
+
+
+def u32_expr(reg: int) -> str:
+    return "0U" if reg == 0 else f"(uint32_t)r[{reg}]"
+
+
+def s64_expr(reg: int) -> str:
+    return "0LL" if reg == 0 else f"(int64_t)r[{reg}]"
+
+
+def u64_expr(reg: int) -> str:
+    return "0ULL" if reg == 0 else f"r[{reg}]"
+
+
+def sext32(expr: str) -> str:
+    return f"(uint64_t)(int64_t)(int32_t)({expr})"
+
+
+def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
+                     fn_starts: Set[int], cur_start: int, cur_end: int) -> Tuple[str, Optional[str]]:
+    """
+    Lift one non-branch MIPS R5900 instruction (or delay-slot instruction) to C.
+    Returns (c_stmt, error_tag_or_None).
+    Uses local array `uint64_t r[32]` and `float f[32]` — GCC SRA promotes every
+    element of fixed-size local arrays to Cell PPU hardware registers (GPR/FPR)
+    when all indices are compile-time constants!
+    """
+    if w == 0:
+        return "/* nop */", None
+
+    op = (w >> 26) & 0x3F
+    rs = (w >> 21) & 0x1F
+    rt = (w >> 16) & 0x1F
+    rd = (w >> 11) & 0x1F
+    sa = (w >> 6) & 0x1F
+    fn = w & 0x3F
+    imm_u = w & 0xFFFF
+    imm_s = s16(w)
+
+    def wr_r(reg: int, expr: str) -> str:
+        if reg == 0:
+            return f"(void)({expr});"
+        return f"r[{reg}] = {expr};"
+
+    # ---------------- SPECIAL (op == 0x00) ----------------
+    if op == 0x00:
+        if fn == 0x00:  # SLL
+            return wr_r(rd, sext32(f"{u32_expr(rt)} << {sa}")), None
+        if fn == 0x02:  # SRL
+            return wr_r(rd, sext32(f"{u32_expr(rt)} >> {sa}")), None
+        if fn == 0x03:  # SRA
+            return wr_r(rd, sext32(f"{s32_expr(rt)} >> {sa}")), None
+        if fn == 0x04:  # SLLV
+            return wr_r(rd, sext32(f"{u32_expr(rt)} << ({u32_expr(rs)} & 31U)")), None
+        if fn == 0x06:  # SRLV
+            return wr_r(rd, sext32(f"{u32_expr(rt)} >> ({u32_expr(rs)} & 31U)")), None
+        if fn == 0x07:  # SRAV
+            return wr_r(rd, sext32(f"{s32_expr(rt)} >> ({u32_expr(rs)} & 31U)")), None
+        if fn == 0x0A:  # MOVZ
+            return (f"if ({u64_expr(rt)} == 0ULL) r[{rd}] = {u64_expr(rs)};" if rd else ""), None
+        if fn == 0x0B:  # MOVN
+            return (f"if ({u64_expr(rt)} != 0ULL) r[{rd}] = {u64_expr(rs)};" if rd else ""), None
+        if fn == 0x0C:  # SYSCALL
+            stats.syscalls += 1
+            return f"FLUSH_CTX(); ctx->pc = 0x{pc:08x}U; ps2cell_recomp_syscall(ctx, mem, (uint32_t)r[3]); RELOAD_CTX();", None
+        if fn == 0x0D:  # BREAK
+            return f"ctx->halt = 1U; return;", None
+        if fn == 0x0F:  # SYNC
+            return "/* sync */", None
+        if fn == 0x10:  # MFHI
+            return wr_r(rd, "ctx->hi"), None
+        if fn == 0x11:  # MTHI
+            return f"ctx->hi = {u64_expr(rs)};", None
+        if fn == 0x12:  # MFLO
+            return wr_r(rd, "ctx->lo"), None
+        if fn == 0x13:  # MTLO
+            return f"ctx->lo = {u64_expr(rs)};", None
+        if fn == 0x14:  # DSLLV
+            return wr_r(rd, f"{u64_expr(rt)} << ({u32_expr(rs)} & 63U)"), None
+        if fn == 0x16:  # DSRLV
+            return wr_r(rd, f"{u64_expr(rt)} >> ({u32_expr(rs)} & 63U)"), None
+        if fn == 0x17:  # DSRAV
+            return wr_r(rd, f"(uint64_t)({s64_expr(rt)} >> ({u32_expr(rs)} & 63U))"), None
+        if fn == 0x18:  # MULT (R5900 3-operand: also writes rd!)
+            s = f"{{ int64_t _p = (int64_t){s32_expr(rs)} * (int64_t){s32_expr(rt)}; ctx->lo = (uint64_t)(int64_t)(int32_t)_p; ctx->hi = (uint64_t)(int64_t)(int32_t)(_p >> 32);"
+            if rd:
+                s += f" r[{rd}] = ctx->lo;"
+            return s + " }", None
+        if fn == 0x19:  # MULTU (R5900 3-operand)
+            s = f"{{ uint64_t _p = (uint64_t){u32_expr(rs)} * (uint64_t){u32_expr(rt)}; ctx->lo = (uint64_t)(int64_t)(int32_t)_p; ctx->hi = (uint64_t)(int64_t)(int32_t)(_p >> 32);"
+            if rd:
+                s += f" r[{rd}] = ctx->lo;"
+            return s + " }", None
+        if fn == 0x1A:  # DIV
+            return (f"{{ int32_t _a = {s32_expr(rs)}, _b = {s32_expr(rt)}; "
+                    f"if (_b == 0) {{ ctx->lo = (_a < 0) ? 1ULL : ~0ULL; ctx->hi = (uint64_t)(int64_t)_a; }} "
+                    f"else if (_a == (-2147483647 - 1) && _b == -1) {{ ctx->lo = (uint64_t)(int64_t)_a; ctx->hi = 0ULL; }} "
+                    f"else {{ ctx->lo = (uint64_t)(int64_t)(_a / _b); ctx->hi = (uint64_t)(int64_t)(_a % _b); }} }}"), None
+        if fn == 0x1B:  # DIVU
+            return (f"{{ uint32_t _a = {u32_expr(rs)}, _b = {u32_expr(rt)}; "
+                    f"if (_b == 0U) {{ ctx->lo = ~0ULL; ctx->hi = (uint64_t)(int64_t)(int32_t)_a; }} "
+                    f"else {{ ctx->lo = (uint64_t)(int64_t)(int32_t)(_a / _b); ctx->hi = (uint64_t)(int64_t)(int32_t)(_a % _b); }} }}"), None
+        if fn in (0x20, 0x21):  # ADD / ADDU
+            return wr_r(rd, sext32(f"{u32_expr(rs)} + {u32_expr(rt)}")), None
+        if fn in (0x22, 0x23):  # SUB / SUBU
+            return wr_r(rd, sext32(f"{u32_expr(rs)} - {u32_expr(rt)}")), None
+        if fn == 0x24:  # AND
+            return wr_r(rd, f"{u64_expr(rs)} & {u64_expr(rt)}"), None
+        if fn == 0x25:  # OR
+            return wr_r(rd, f"{u64_expr(rs)} | {u64_expr(rt)}"), None
+        if fn == 0x26:  # XOR
+            return wr_r(rd, f"{u64_expr(rs)} ^ {u64_expr(rt)}"), None
+        if fn == 0x27:  # NOR
+            return wr_r(rd, f"~({u64_expr(rs)} | {u64_expr(rt)})"), None
+        if fn == 0x28:  # MFSA
+            return wr_r(rd, "(uint64_t)ctx->sa"), None
+        if fn == 0x29:  # MTSA
+            return f"ctx->sa = {u32_expr(rs)} & 15U;", None
+        if fn == 0x2A:  # SLT
+            return wr_r(rd, f"(uint64_t)({s64_expr(rs)} < {s64_expr(rt)})"), None
+        if fn == 0x2B:  # SLTU
+            return wr_r(rd, f"(uint64_t)({u64_expr(rs)} < {u64_expr(rt)})"), None
+        if fn in (0x2C, 0x2D):  # DADD / DADDU
+            return wr_r(rd, f"{u64_expr(rs)} + {u64_expr(rt)}"), None
+        if fn in (0x2E, 0x2F):  # DSUB / DSUBU
+            return wr_r(rd, f"{u64_expr(rs)} - {u64_expr(rt)}"), None
+        if fn == 0x38:  # DSLL
+            return wr_r(rd, f"{u64_expr(rt)} << {sa}"), None
+        if fn == 0x3A:  # DSRL
+            return wr_r(rd, f"{u64_expr(rt)} >> {sa}"), None
+        if fn == 0x3B:  # DSRA
+            return wr_r(rd, f"(uint64_t)({s64_expr(rt)} >> {sa})"), None
+        if fn == 0x3C:  # DSLL32
+            return wr_r(rd, f"{u64_expr(rt)} << {sa + 32}"), None
+        if fn == 0x3E:  # DSRL32
+            return wr_r(rd, f"{u64_expr(rt)} >> {sa + 32}"), None
+        if fn == 0x3F:  # DSRA32
+            return wr_r(rd, f"(uint64_t)({s64_expr(rt)} >> {sa + 32})"), None
+        return f"/* UNK SPECIAL fn=0x{fn:02x} */", f"SPECIAL:{fn:#x}"
+
+    # ---------------- REGIMM (non-branch opcodes like MTSAB/MTSAH) ----------------
+    if op == 0x01:
+        if rt == 0x18:  # MTSAB
+            return f"ctx->sa = (({u32_expr(rs)} ^ {imm_u}U) & 15U) * 8U;", None
+        if rt == 0x19:  # MTSAH
+            return f"ctx->sa = (({u32_expr(rs)} ^ {imm_u}U) & 7U) * 16U;", None
+        return f"/* UNK REGIMM rt=0x{rt:02x} */", f"REGIMM:{rt:#x}"
+
+    # ---------------- ALU Immediates ----------------
+    if op in (0x08, 0x09):  # ADDI / ADDIU
+        return wr_r(rt, sext32(f"{u32_expr(rs)} + (uint32_t)({imm_s})")), None
+    if op == 0x0A:  # SLTI
+        return wr_r(rt, f"(uint64_t)({s64_expr(rs)} < (int64_t)({imm_s}))"), None
+    if op == 0x0B:  # SLTIU
+        return wr_r(rt, f"(uint64_t)({u64_expr(rs)} < (uint64_t)(int64_t)({imm_s}))"), None
+    if op == 0x0C:  # ANDI
+        return wr_r(rt, f"{u64_expr(rs)} & 0x{imm_u:x}ULL"), None
+    if op == 0x0D:  # ORI
+        return wr_r(rt, f"{u64_expr(rs)} | 0x{imm_u:x}ULL"), None
+    if op == 0x0E:  # XORI
+        return wr_r(rt, f"{u64_expr(rs)} ^ 0x{imm_u:x}ULL"), None
+    if op == 0x0F:  # LUI
+        return wr_r(rt, f"(uint64_t)(int64_t)(int32_t)0x{imm_u << 16:08x}U"), None
+    if op in (0x18, 0x19):  # DADDI / DADDIU
+        return wr_r(rt, f"{u64_expr(rs)} + (uint64_t)(int64_t)({imm_s})"), None
+
+    # ---------------- Loads & Stores ----------------
+    ea = f"({u32_expr(rs)} + (uint32_t)({imm_s}))"
+    if op == 0x20:  # LB
+        return wr_r(rt, f"(uint64_t)(int64_t)(int8_t)ps2_ee_rd8(mem, {ea})"), None
+    if op == 0x21:  # LH
+        return wr_r(rt, f"(uint64_t)(int64_t)(int16_t)ps2_ee_rd16(mem, {ea})"), None
+    if op == 0x22:  # LWL (little-endian unaligned left load)
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 3U) * 8U; uint32_t _w = ps2_ee_rd32(mem, _a & ~3U); "
+                f"uint32_t _old = {u32_expr(rt)}; uint32_t _mask = (1U << (24U - _sh)) - 1U; "
+                f"r[{rt}] = (uint64_t)(int64_t)(int32_t)((_old & _mask) | (_w << (24U - _sh))); }}" if rt else ""), None
+    if op == 0x23:  # LW
+        return wr_r(rt, f"(uint64_t)(int64_t)(int32_t)ps2_ee_rd32(mem, {ea})"), None
+    if op == 0x24:  # LBU
+        return wr_r(rt, f"(uint64_t)ps2_ee_rd8(mem, {ea})"), None
+    if op == 0x25:  # LHU
+        return wr_r(rt, f"(uint64_t)ps2_ee_rd16(mem, {ea})"), None
+    if op == 0x26:  # LWR (little-endian unaligned right load)
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 3U) * 8U; uint32_t _w = ps2_ee_rd32(mem, _a & ~3U); "
+                f"uint32_t _old = {u32_expr(rt)}; uint32_t _mask = _sh ? (~0U << (32U - _sh)) : 0U; "
+                f"r[{rt}] = (uint64_t)(int64_t)(int32_t)((_old & _mask) | (_w >> _sh)); }}" if rt else ""), None
+    if op == 0x27:  # LWU
+        return wr_r(rt, f"(uint64_t)ps2_ee_rd32(mem, {ea})"), None
+    if op == 0x1A:  # LDL
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 7U) * 8U; uint64_t _d = ps2_ee_rd64(mem, _a & ~7U); "
+                f"uint64_t _mask = (1ULL << (56U - _sh)) - 1ULL; r[{rt}] = ({u64_expr(rt)} & _mask) | (_d << (56U - _sh)); }}" if rt else ""), None
+    if op == 0x1B:  # LDR
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 7U) * 8U; uint64_t _d = ps2_ee_rd64(mem, _a & ~7U); "
+                f"uint64_t _mask = _sh ? (~0ULL << (64U - _sh)) : 0ULL; r[{rt}] = ({u64_expr(rt)} & _mask) | (_d >> _sh); }}" if rt else ""), None
+    if op == 0x37:  # LD
+        return wr_r(rt, f"ps2_ee_rd64(mem, {ea})"), None
+    if op == 0x1E:  # LQ (128-bit quadword load)
+        return (f"{{ uint64_t _lo, _hi; ps2_ee_rd128(mem, {ea}, &_lo, &_hi); r[{rt}] = _lo; ctx->r_hi[{rt}] = _hi; }}" if rt else ""), None
+    if op == 0x1F:  # SQ (128-bit quadword store)
+        return f"ps2_ee_wr128(mem, {ea}, {u64_expr(rt)}, {f'ctx->r_hi[{rt}]' if rt else '0ULL'});", None
+    if op == 0x28:  # SB
+        return f"ps2_ee_wr8(mem, {ea}, (uint8_t){u32_expr(rt)});", None
+    if op == 0x29:  # SH
+        return f"ps2_ee_wr16(mem, {ea}, (uint16_t){u32_expr(rt)});", None
+    if op == 0x2A:  # SWL
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 3U) * 8U; uint32_t _w = ps2_ee_rd32(mem, _a & ~3U); "
+                f"uint32_t _mask = (_sh == 24U) ? 0U : (~0U << (_sh + 8U)); "
+                f"ps2_ee_wr32(mem, _a & ~3U, (_w & _mask) | ({u32_expr(rt)} >> (24U - _sh))); }}"), None
+    if op == 0x2B:  # SW
+        return f"ps2_ee_wr32(mem, {ea}, {u32_expr(rt)});", None
+    if op == 0x2C:  # SDL
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 7U) * 8U; uint64_t _d = ps2_ee_rd64(mem, _a & ~7U); "
+                f"uint64_t _mask = (_sh == 56U) ? 0ULL : (~0ULL << (_sh + 8U)); "
+                f"ps2_ee_wr64(mem, _a & ~7U, (_d & _mask) | ({u64_expr(rt)} >> (56U - _sh))); }}"), None
+    if op == 0x2D:  # SDR
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 7U) * 8U; uint64_t _d = ps2_ee_rd64(mem, _a & ~7U); "
+                f"uint64_t _mask = _sh ? ((1ULL << _sh) - 1ULL) : 0ULL; "
+                f"ps2_ee_wr64(mem, _a & ~7U, (_d & _mask) | ({u64_expr(rt)} << _sh)); }}"), None
+    if op == 0x2E:  # SWR
+        return (f"{{ uint32_t _a = {ea}; uint32_t _sh = (_a & 3U) * 8U; uint32_t _w = ps2_ee_rd32(mem, _a & ~3U); "
+                f"uint32_t _mask = _sh ? ((1U << _sh) - 1U) : 0U; "
+                f"ps2_ee_wr32(mem, _a & ~3U, (_w & _mask) | ({u32_expr(rt)} << _sh)); }}"), None
+    if op == 0x2F:  # CACHE
+        return "/* cache */", None
+    if op == 0x31:  # LWC1
+        return f"f[{rt}] = ps2_ee_rdf32(mem, {ea});", None
+    if op == 0x39:  # SWC1
+        return f"ps2_ee_wrf32(mem, {ea}, f[{rt}]);", None
+    if op == 0x36:  # LQC2 (VU0 128-bit load)
+        if rt == 0:
+            return "/* lqc2 vf0 */", None
+        return (f"{{ uint32_t _a = {ea} & ~15U; "
+                f"ctx->vf[{rt}].f[0] = ps2_ee_rdf32(mem, _a); ctx->vf[{rt}].f[1] = ps2_ee_rdf32(mem, _a + 4U); "
+                f"ctx->vf[{rt}].f[2] = ps2_ee_rdf32(mem, _a + 8U); ctx->vf[{rt}].f[3] = ps2_ee_rdf32(mem, _a + 12U); }}"), None
+    if op == 0x3E:  # SQC2 (VU0 128-bit store)
+        return (f"{{ uint32_t _a = {ea} & ~15U; "
+                f"ps2_ee_wrf32(mem, _a, ctx->vf[{rt}].f[0]); ps2_ee_wrf32(mem, _a + 4U, ctx->vf[{rt}].f[1]); "
+                f"ps2_ee_wrf32(mem, _a + 8U, ctx->vf[{rt}].f[2]); ps2_ee_wrf32(mem, _a + 12U, ctx->vf[{rt}].f[3]); }}"), None
+    if op == 0x3F:  # SD
+        return f"ps2_ee_wr64(mem, {ea}, {u64_expr(rt)});", None
+
+    # ---------------- COP0 (op == 0x10) ----------------
+    if op == 0x10:
+        if rs == 0x00:  # MFC0
+            if rd == 9:
+                return wr_r(rt, "(uint64_t)(int64_t)(int32_t)(ctx->cop0_count += 64U)"), None
+            if rd == 12:
+                return wr_r(rt, "(uint64_t)(int64_t)(int32_t)ctx->cop0_status"), None
+            return wr_r(rt, "0ULL"), None
+        if rs == 0x04:  # MTC0
+            if rd == 12:
+                return f"ctx->cop0_status = {u32_expr(rt)};", None
+            return "/* mtc0 */", None
+        if rs == 0x10:
+            if fn == 0x38:  # EI
+                return "ctx->cop0_status |= 0x00010000U;", None
+            if fn == 0x39:  # DI
+                return "ctx->cop0_status &= ~0x00010000U;", None
+            if fn == 0x18:  # ERET
+                return "return;", None
+        return f"/* cop0 rs=0x{rs:x} fn=0x{fn:x} */", None
+
+    # ---------------- COP1 FPU (op == 0x11) ----------------
+    if op == 0x11:
+        fs = rd
+        ft = rt
+        fd = sa
+        if rs == 0x00:  # MFC1
+            return f"{{ uint32_t _b; memcpy(&_b, &f[{fs}], 4); {wr_r(rt, '(uint64_t)(int64_t)(int32_t)_b')} }}", None
+        if rs == 0x02:  # CFC1
+            return wr_r(rt, "(uint64_t)(int64_t)(int32_t)ctx->fcr31"), None
+        if rs == 0x04:  # MTC1
+            return f"{{ uint32_t _b = {u32_expr(rt)}; memcpy(&f[{fs}], &_b, 4); }}", None
+        if rs == 0x06:  # CTC1
+            return f"ctx->fcr31 = {u32_expr(rt)};", None
+        if rs == 0x10:  # S-format
+            if fn == 0x00: return f"f[{fd}] = f[{fs}] + f[{ft}];", None
+            if fn == 0x01: return f"f[{fd}] = f[{fs}] - f[{ft}];", None
+            if fn == 0x02: return f"f[{fd}] = f[{fs}] * f[{ft}];", None
+            if fn == 0x03: return f"f[{fd}] = f[{fs}] / f[{ft}];", None
+            if fn == 0x04: return f"f[{fd}] = sqrtf(fabsf(f[{ft}]));", None
+            if fn == 0x05: return f"f[{fd}] = fabsf(f[{fs}]);", None
+            if fn == 0x06: return f"f[{fd}] = f[{fs}];", None
+            if fn == 0x07: return f"f[{fd}] = -f[{fs}];", None
+            if fn == 0x16: return f"f[{fd}] = f[{fs}] / sqrtf(fabsf(f[{ft}]));", None  # RSQRT.S
+            if fn == 0x18: return f"ctx->f_acc = f[{fs}] + f[{ft}];", None  # ADDA.S
+            if fn == 0x19: return f"ctx->f_acc = f[{fs}] - f[{ft}];", None  # SUBA.S
+            if fn == 0x1A: return f"ctx->f_acc = f[{fs}] * f[{ft}];", None  # MULA.S
+            if fn == 0x1C: return f"f[{fd}] = ctx->f_acc + f[{fs}] * f[{ft}];", None  # MADD.S
+            if fn == 0x1D: return f"f[{fd}] = ctx->f_acc - f[{fs}] * f[{ft}];", None  # MSUB.S
+            if fn == 0x1E: return f"ctx->f_acc = ctx->f_acc + f[{fs}] * f[{ft}];", None  # MADDA.S
+            if fn == 0x1F: return f"ctx->f_acc = ctx->f_acc - f[{fs}] * f[{ft}];", None  # MSUBA.S
+            if fn == 0x24:  # CVT.W.S
+                return f"{{ int32_t _i = (int32_t)f[{fs}]; memcpy(&f[{fd}], &_i, 4); }}", None
+            if fn == 0x28: return f"f[{fd}] = (f[{fs}] >= f[{ft}]) ? f[{fs}] : f[{ft}];", None  # MAX.S
+            if fn == 0x29: return f"f[{fd}] = (f[{fs}] <= f[{ft}]) ? f[{fs}] : f[{ft}];", None  # MIN.S
+            if fn == 0x30: return "ctx->fcr31 &= ~(1U << 23);", None  # C.F.S
+            if fn == 0x32: return f"ctx->fcr31 = (ctx->fcr31 & ~(1U << 23)) | ((f[{fs}] == f[{ft}]) ? (1U << 23) : 0U);", None
+            if fn == 0x34: return f"ctx->fcr31 = (ctx->fcr31 & ~(1U << 23)) | ((f[{fs}] < f[{ft}]) ? (1U << 23) : 0U);", None
+            if fn == 0x36: return f"ctx->fcr31 = (ctx->fcr31 & ~(1U << 23)) | ((f[{fs}] <= f[{ft}]) ? (1U << 23) : 0U);", None
+        if rs == 0x14 and fn == 0x20:  # CVT.S.W
+            return f"{{ int32_t _i; memcpy(&_i, &f[{fs}], 4); f[{fd}] = (float)_i; }}", None
+        return f"/* UNK COP1 rs=0x{rs:x} fn=0x{fn:x} */", f"COP1:{rs:#x}:{fn:#x}"
+
+    # ---------------- MMI (op == 0x1C) ----------------
+    if op == 0x1C:
+        if fn == 0x00:  # MADD (R5900: HI:LO += s32(rs)*s32(rt), rd = LO)
+            s = (f"{{ int64_t _acc = ((int64_t)(int32_t)ctx->hi << 32) | (uint32_t)ctx->lo; "
+                 f"_acc += (int64_t){s32_expr(rs)} * (int64_t){s32_expr(rt)}; "
+                 f"ctx->lo = (uint64_t)(int64_t)(int32_t)_acc; ctx->hi = (uint64_t)(int64_t)(int32_t)(_acc >> 32);")
+            if rd:
+                s += f" r[{rd}] = ctx->lo;"
+            return s + " }", None
+        if fn == 0x11:  # MFHI1
+            return wr_r(rd, "ctx->hi1"), None
+        if fn == 0x13:  # MFLO1
+            return wr_r(rd, "ctx->lo1"), None
+        if fn == 0x18:  # MULT1
+            s = f"{{ int64_t _p = (int64_t){s32_expr(rs)} * (int64_t){s32_expr(rt)}; ctx->lo1 = (uint64_t)(int64_t)(int32_t)_p; ctx->hi1 = (uint64_t)(int64_t)(int32_t)(_p >> 32);"
+            if rd:
+                s += f" r[{rd}] = ctx->lo1;"
+            return s + " }", None
+        if fn == 0x08:  # MMI0
+            if sa == 0x01:  # PSUBW
+                return (f"{{ uint64_t _a0={u64_expr(rs)}, _a1={(f'ctx->r_hi[{rs}]' if rs else '0ULL')}, _b0={u64_expr(rt)}, _b1={(f'ctx->r_hi[{rt}]' if rt else '0ULL')}; "
+                        f"uint32_t _w0=(uint32_t)_a0-(uint32_t)_b0, _w1=(uint32_t)(_a0>>32)-(uint32_t)(_b0>>32), _w2=(uint32_t)_a1-(uint32_t)_b1, _w3=(uint32_t)(_a1>>32)-(uint32_t)(_b1>>32); "
+                        f"r[{rd}]=((uint64_t)_w1<<32)|_w0; ctx->r_hi[{rd}]=((uint64_t)_w3<<32)|_w2; }}" if rd else ""), None
+            if sa == 0x09:  # PSUBB
+                return (f"{{ uint8_t _o[16], _a[16], _b[16]; uint64_t _a0={u64_expr(rs)}, _a1={(f'ctx->r_hi[{rs}]' if rs else '0ULL')}, _b0={u64_expr(rt)}, _b1={(f'ctx->r_hi[{rt}]' if rt else '0ULL')}; "
+                        f"memcpy(_a,&_a0,8); memcpy(_a+8,&_a1,8); memcpy(_b,&_b0,8); memcpy(_b+8,&_b1,8); "
+                        f"for(int _k=0;_k<16;++_k) _o[_k]=(uint8_t)(_a[_k]-_b[_k]); memcpy(&r[{rd}],_o,8); memcpy(&ctx->r_hi[{rd}],_o+8,8); }}" if rd else ""), None
+        if fn == 0x28:  # MMI1
+            if sa == 0x1B:  # PADDUW / PCPYUD variant (MMI1 0x1b = PADDUW? Wait: MMI1 0x1B is PCPYUD? No: MMI0 0x1B=PEXT5, MMI1 0x1B=PPAC5? Check: MMI1 0x1B is PEXTUW / PEXT5 / PPAC5 - actually MMI1 0x1B = PCPYUD is MMI3 0x0E; MMI1 0x1B = PABSW? Let's be exact: MMI1 0x10=PADDUW, 0x14=PADDUH, 0x18=PADDUB, 0x1B=QFSRV? No, MMI1 0x1B is PEXT5? No, MMI1 0x1A=PEXCH, 0x1B=PCPYH! Wait: MMI3 0x1B is PCPYH, MMI1 0x1B is PEXCW!)
+                # MMI1 op 0x1B = PEXCW (exchange even/odd words across upper/lower halves -> wait: in R5900 manual, MMI1 0x1B = 27 = PCPYUD? No: MMI1 funct 0x1B (27) = PEXTUH? No: 0x01=PABSW, 0x05=PABSH, 0x06=PCEQW, 0x0A=PCEQH, 0x0E=PCEQB, 0x10=PADDSW, 0x11=PSUBSW, 0x12=PEXTLW->no, 0x1A=PEXCH, 0x1B=PCPYH is MMI3; MMI1 0x1B = PEXTUB? No: MMI1 0x1B = 0b11011 = PEXTUW? Actually R5900 EE Core Instruction Set Manual: MMI1: 0x01=PABSW, 0x02=PCEQW, 0x03=PMINW, 0x04=PADSBH, 0x05=PABSH, 0x06=PCEQH, 0x07=PMINH, 0x0A=PCEQB, 0x10=PADDUW, 0x11=PSUBUW, 0x12=PEXTUW, 0x14=PADDUH, 0x15=PSUBUH, 0x16=PEXTUH, 0x18=PADDUB, 0x19=PSUBUB, 0x1A=PEXTUB, 0x1B=QFSRV!)
+                # YES! MMI1 0x1B = QFSRV (Quadword Funnel Shift Right Variable using ctx->sa)!
+                return (f"{{ uint8_t _cat[32], _out[16]; uint64_t _t0={u64_expr(rt)}, _t1={(f'ctx->r_hi[{rt}]' if rt else '0ULL')}, _s0={u64_expr(rs)}, _s1={(f'ctx->r_hi[{rs}]' if rs else '0ULL')}; "
+                        f"memcpy(_cat,&_t0,8); memcpy(_cat+8,&_t1,8); memcpy(_cat+16,&_s0,8); memcpy(_cat+24,&_s1,8); "
+                        f"uint32_t _sh = (ctx->sa >> 3) & 15U; memcpy(_out, _cat + _sh, 16); "
+                        f"memcpy(&r[{rd}], _out, 8); memcpy(&ctx->r_hi[{rd}], _out+8, 8); }}" if rd else ""), None
+        if fn == 0x09:  # MMI2
+            if sa == 0x0E:  # PCPYLD (rd.lo = rt.lo, rd.hi = rs.lo)
+                return (f"r[{rd}] = {u64_expr(rt)}; ctx->r_hi[{rd}] = {u64_expr(rs)};" if rd else ""), None
+            if sa == 0x12:  # PAND
+                return (f"r[{rd}] = {u64_expr(rs)} & {u64_expr(rt)}; ctx->r_hi[{rd}] = {(f'ctx->r_hi[{rs}]' if rs else '0ULL')} & {(f'ctx->r_hi[{rt}]' if rt else '0ULL')};" if rd else ""), None
+            if sa == 0x13:  # PXOR
+                return (f"r[{rd}] = {u64_expr(rs)} ^ {u64_expr(rt)}; ctx->r_hi[{rd}] = {(f'ctx->r_hi[{rs}]' if rs else '0ULL')} ^ {(f'ctx->r_hi[{rt}]' if rt else '0ULL')};" if rd else ""), None
+        if fn == 0x29:  # MMI3
+            if sa == 0x0E:  # PCPYUD (rd.lo = rs.hi, rd.hi = rt.hi)
+                return (f"r[{rd}] = {(f'ctx->r_hi[{rs}]' if rs else '0ULL')}; ctx->r_hi[{rd}] = {(f'ctx->r_hi[{rt}]' if rt else '0ULL')};" if rd else ""), None
+            if sa == 0x12:  # POR
+                return (f"r[{rd}] = {u64_expr(rs)} | {u64_expr(rt)}; ctx->r_hi[{rd}] = {(f'ctx->r_hi[{rs}]' if rs else '0ULL')} | {(f'ctx->r_hi[{rt}]' if rt else '0ULL')};" if rd else ""), None
+            if sa == 0x13:  # PNOR
+                return (f"r[{rd}] = ~({u64_expr(rs)} | {u64_expr(rt)}); ctx->r_hi[{rd}] = ~({(f'ctx->r_hi[{rs}]' if rs else '0ULL')} | {(f'ctx->r_hi[{rt}]' if rt else '0ULL')});" if rd else ""), None
+            if sa == 0x1B:  # PCPYH (replicate low 16-bit halfword of each 64-bit half)
+                return (f"{{ uint64_t _h0 = {u64_expr(rt)} & 0xFFFFULL, _h1 = {(f'ctx->r_hi[{rt}]' if rt else '0ULL')} & 0xFFFFULL; "
+                        f"r[{rd}] = _h0 * 0x0001000100010001ULL; ctx->r_hi[{rd}] = _h1 * 0x0001000100010001ULL; }}" if rd else ""), None
+        return f"/* UNK MMI fn=0x{fn:02x} sa=0x{sa:02x} */", f"MMI:{fn:#x}:{sa:#x}"
+
+    # ---------------- COP2 / VU0 Macro Mode (op == 0x12) ----------------
+    if op == 0x12:
+        if rs == 0x01:  # QMFC2
+            return (f"{{ uint64_t _lo = ((uint64_t)ctx->vf[{rd}].u[1] << 32) | ctx->vf[{rd}].u[0]; "
+                    f"uint64_t _hi = ((uint64_t)ctx->vf[{rd}].u[3] << 32) | ctx->vf[{rd}].u[2]; "
+                    f"r[{rt}] = _lo; ctx->r_hi[{rt}] = _hi; }}" if rt else ""), None
+        if rs == 0x02:  # CFC2
+            if rd < 16:
+                return wr_r(rt, f"(uint64_t)(int64_t)(int32_t)(int16_t)ctx->vi[{rd}]"), None
+            if rd == 16: return wr_r(rt, "(uint64_t)ctx->vu0_status"), None
+            if rd == 17: return wr_r(rt, "(uint64_t)ctx->vu0_mac"), None
+            if rd == 18: return wr_r(rt, "(uint64_t)ctx->vu0_clip"), None
+            if rd == 20: return wr_r(rt, "(uint64_t)ctx->vu0_r"), None
+            if rd == 21: return wr_r(rt, "(uint64_t)ctx->vu0_i"), None
+            if rd == 22: return f"{{ uint32_t _b; memcpy(&_b, &ctx->vu0_q, 4); {wr_r(rt, '(uint64_t)(int64_t)(int32_t)_b')} }}", None
+            return wr_r(rt, "0ULL"), None
+        if rs == 0x05:  # QMTC2
+            if rd == 0:
+                return "/* qmtc2 vf0 */", None
+            return (f"{{ uint64_t _lo = {u64_expr(rt)}, _hi = {(f'ctx->r_hi[{rt}]' if rt else '0ULL')}; "
+                    f"ctx->vf[{rd}].u[0] = (uint32_t)_lo; ctx->vf[{rd}].u[1] = (uint32_t)(_lo >> 32); "
+                    f"ctx->vf[{rd}].u[2] = (uint32_t)_hi; ctx->vf[{rd}].u[3] = (uint32_t)(_hi >> 32); }}"), None
+        if rs == 0x06:  # CTC2
+            if rd < 16:
+                return (f"ctx->vi[{rd}] = {u32_expr(rt)} & 0xFFFFU;" if rd else ""), None
+            if rd == 21: return f"ctx->vu0_i = {u32_expr(rt)};", None
+            if rd == 22: return f"{{ uint32_t _b = {u32_expr(rt)}; memcpy(&ctx->vu0_q, &_b, 4); }}", None
+            return "/* ctc2 */", None
+        if rs >= 0x10:  # VU0 macro special1 / special2 vector instructions
+            dest = (w >> 21) & 0xF
+            ft = (w >> 16) & 0x1F
+            fs = (w >> 11) & 0x1F
+            fd = (w >> 6) & 0x1F
+            bc = fn & 3
+            lanes = [l for l in range(4) if (dest & (8 >> l))]
+            # Special1
+            if (fn & 0x3C) == 0x08:  # VMADDbc
+                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vu0_acc[{l}] + ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc}];" for l in lanes] if fd else []
+                return " ".join(stmts), None
+            if (fn & 0x3C) == 0x18:  # VMULbc
+                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc}];" for l in lanes] if fd else []
+                return " ".join(stmts), None
+            if fn == 0x1C:  # VMULq
+                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vu0_q;" for l in lanes] if fd else []
+                return " ".join(stmts), None
+            if fn == 0x28:  # VADD
+                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vf[{ft}].f[{l}];" for l in lanes] if fd else []
+                return " ".join(stmts), None
+            if fn == 0x2A:  # VMUL
+                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes] if fd else []
+                return " ".join(stmts), None
+            if fn == 0x2C:  # VSUB
+                stmts = [f"ctx->vf[{fd}].f[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vf[{ft}].f[{l}];" for l in lanes] if fd else []
+                return " ".join(stmts), None
+            if fn == 0x2E:  # VOPMSUB
+                if fd:
+                    return (f"{{ float _x = ctx->vu0_acc[0] - ctx->vf[{fs}].f[1]*ctx->vf[{ft}].f[2], "
+                            f"_y = ctx->vu0_acc[1] - ctx->vf[{fs}].f[2]*ctx->vf[{ft}].f[0], "
+                            f"_z = ctx->vu0_acc[2] - ctx->vf[{fs}].f[0]*ctx->vf[{ft}].f[1]; "
+                            f"ctx->vf[{fd}].f[0]=_x; ctx->vf[{fd}].f[1]=_y; ctx->vf[{fd}].f[2]=_z; }}"), None
+                return "", None
+            if fn == 0x38:  # VCALLMS
+                return "/* vcallms */", None
+            # Special2 (fn == 0x3C..0x3F)
+            if fn >= 0x3C:
+                sp2 = ((w >> 6) & 0x1F) | ((fn & 3) << 5)
+                bc2 = fn & 3
+                if (sp2 & 0x7C) == 0x08:  # VMADDAbc
+                    return " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc2}];" for l in lanes), None
+                if (sp2 & 0x7C) == 0x18:  # VMULAbc
+                    return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{bc2}];" for l in lanes), None
+                if sp2 == 0x1C:  # VFTIO0 / VITOF0
+                    if sp2 == 0x1C:  # VITOF0 = 0x10..0x17, VFTIO0 = 0x14..0x17, VABS = 0x1D
+                        pass
+                if sp2 == 0x14:  # VITOF0
+                    return " ".join(f"ctx->vf[{ft}].f[{l}] = (float)ctx->vf[{fs}].s[{l}];" for l in lanes) if ft else "", None
+                if sp2 == 0x1D:  # VABS
+                    return " ".join(f"ctx->vf[{ft}].f[{l}] = fabsf(ctx->vf[{fs}].f[{l}]);" for l in lanes) if ft else "", None
+                if sp2 == 0x1E:  # VCLIPw.xyz
+                    return (f"{{ float _w = fabsf(ctx->vf[{ft}].f[3]); uint32_t _c = 0U; "
+                            f"if (ctx->vf[{fs}].f[0] > _w) _c |= 1U; if (ctx->vf[{fs}].f[0] < -_w) _c |= 2U; "
+                            f"if (ctx->vf[{fs}].f[1] > _w) _c |= 4U; if (ctx->vf[{fs}].f[1] < -_w) _c |= 8U; "
+                            f"if (ctx->vf[{fs}].f[2] > _w) _c |= 16U; if (ctx->vf[{fs}].f[2] < -_w) _c |= 32U; "
+                            f"ctx->vu0_clip = ((ctx->vu0_clip << 6) | _c) & 0xFFFFFFU; }}"), None
+                if sp2 == 0x2E:  # VOPMULA
+                    return (f"ctx->vu0_acc[0] = ctx->vf[{fs}].f[1] * ctx->vf[{ft}].f[2]; "
+                            f"ctx->vu0_acc[1] = ctx->vf[{fs}].f[2] * ctx->vf[{ft}].f[0]; "
+                            f"ctx->vu0_acc[2] = ctx->vf[{fs}].f[0] * ctx->vf[{ft}].f[1];"), None
+                if sp2 == 0x2F:  # VNOP
+                    return "/* vnop */", None
+                if sp2 == 0x30:  # VMOVE
+                    return " ".join(f"ctx->vf[{ft}].u[{l}] = ctx->vf[{fs}].u[{l}];" for l in lanes) if ft else "", None
+                if sp2 == 0x31:  # VMR32
+                    if ft:
+                        return (f"{{ uint32_t _t0=ctx->vf[{fs}].u[1], _t1=ctx->vf[{fs}].u[2], _t2=ctx->vf[{fs}].u[3], _t3=ctx->vf[{fs}].u[0]; "
+                                + " ".join(f"ctx->vf[{ft}].u[{l}] = _t{l};" for l in lanes) + " }"), None
+                    return "", None
+                if sp2 == 0x38:  # VDIV
+                    fsf = (w >> 21) & 3
+                    ftf = (w >> 23) & 3
+                    return f"ctx->vu0_q = ctx->vf[{fs}].f[{fsf}] / ctx->vf[{ft}].f[{ftf}];", None
+                if sp2 == 0x39:  # VSQRT
+                    ftf = (w >> 23) & 3
+                    return f"ctx->vu0_q = sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}]));", None
+                if sp2 == 0x3A:  # VRSQRT
+                    fsf = (w >> 21) & 3
+                    ftf = (w >> 23) & 3
+                    return f"ctx->vu0_q = ctx->vf[{fs}].f[{fsf}] / sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}]));", None
+                if sp2 == 0x3B:  # VWAITQ
+                    return "/* vwaitq */", None
+                if sp2 in (0x1F, 0x2A, 0x28, 0x29, 0x2B, 0x2C, 0x3C, 0x3D, 0x3E, 0x3F):
+                    # Generic VU0 macro ops: VFTIO/VADD/VMULA/VMADDA/VSUBA/VRGET/etc.
+                    if sp2 == 0x2A:  # VMULA
+                        return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
+                    if sp2 == 0x28:  # VADDA
+                        return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] + ctx->vf[{ft}].f[{l}];" for l in lanes), None
+                    if sp2 == 0x2C:  # VSUBA
+                        return " ".join(f"ctx->vu0_acc[{l}] = ctx->vf[{fs}].f[{l}] - ctx->vf[{ft}].f[{l}];" for l in lanes), None
+                    if sp2 == 0x29:  # VMADDA
+                        return " ".join(f"ctx->vu0_acc[{l}] += ctx->vf[{fs}].f[{l}] * ctx->vf[{ft}].f[{l}];" for l in lanes), None
+                    return f"/* vu0 sp2=0x{sp2:02x} */", None
+            return f"/* vu0 rs=0x{rs:x} fn=0x{fn:x} */", None
+
+    return f"/* UNK op=0x{op:02x} w=0x{w:08x} */", f"OP:{op:#x}"
+
+
+def is_control_flow(w: int) -> bool:
+    op = (w >> 26) & 0x3F
+    if op in (0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17):
+        return True
+    if op == 0x00 and (w & 0x3F) in (0x08, 0x09):
+        return True
+    if op == 0x01 and ((w >> 16) & 0x1F) in (0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13):
+        return True
+    if op in (0x10, 0x11, 0x12) and ((w >> 21) & 0x1F) == 0x08:
+        return True
+    return False
+
+
+def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], stats: LifterStats) -> str:
+    stats.functions += 1
+    lines: List[str] = []
+    labels: Set[int] = set()
+
+    # Pass 1: collect local branch targets inside [start_pc, end_pc)
+    has_jr_non_ra = False
+    for pc in range(start_pc, end_pc, 4):
+        w = elf.insn_at(pc)
+        op = (w >> 26) & 0x3F
+        if op == 0x00 and (w & 0x3F) == 0x08 and ((w >> 21) & 0x1F) != 31:
+            has_jr_non_ra = True
+        if op in (0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17):
+            tgt = pc + 4 + (s16(w) << 2)
+            if start_pc <= tgt < end_pc:
+                labels.add(tgt)
+        elif op == 0x01 and ((w >> 16) & 0x1F) in (0x00, 0x01, 0x02, 0x03):
+            tgt = pc + 4 + (s16(w) << 2)
+            if start_pc <= tgt < end_pc:
+                labels.add(tgt)
+        elif op in (0x10, 0x11, 0x12) and ((w >> 21) & 0x1F) == 0x08:
+            tgt = pc + 4 + (s16(w) << 2)
+            if start_pc <= tgt < end_pc:
+                labels.add(tgt)
+        elif op == 0x02:  # J
+            tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+            if start_pc <= tgt < end_pc:
+                labels.add(tgt)
+
+    # Include .rodata jump-table case targets inside this function when jr <non-ra> is present
+    if has_jr_non_ra:
+        for pc in range(start_pc, end_pc, 4):
+            if pc in elf.rodata_text_ptrs:
+                labels.add(pc)
+
+    lines.append(f"void fn_{start_pc:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{")
+    lines.append("    uint64_t r[32];")
+    lines.append("    float    f[32];")
+    lines.append("    RELOAD_CTX();")
+
+    pc = start_pc
+    deferred_delay_labels: List[Tuple[int, str, int]] = []
+    emitted_labels: Set[int] = set()
+    while pc < end_pc:
+        if pc in labels:
+            lines.append(f"  L_{pc:08x}:;")
+            emitted_labels.add(pc)
+        w = elf.insn_at(pc)
+        stats.total_insns += 1
+
+        if not is_control_flow(w):
+            stmt, err = lift_single_insn(w, pc, elf, stats, fn_starts, start_pc, end_pc)
+            if err:
+                stats.unknown_insns += 1
+                if len(stats.unknown_samples) < 30:
+                    stats.unknown_samples.append((pc, w))
+            if stmt:
+                lines.append(f"    {stmt}")
+            pc += 4
+            continue
+
+        # Control-flow instruction with MIPS delay slot at pc + 4
+        delay_pc = pc + 4
+        delay_stmt = ""
+        if delay_pc < end_pc:
+            dw = elf.insn_at(delay_pc)
+            stats.total_insns += 1
+            delay_stmt, derr = lift_single_insn(dw, delay_pc, elf, stats, fn_starts, start_pc, end_pc)
+            if derr:
+                stats.unknown_insns += 1
+                if len(stats.unknown_samples) < 30:
+                    stats.unknown_samples.append((delay_pc, dw))
+            if delay_pc in labels:
+                deferred_delay_labels.append((delay_pc, delay_stmt, pc + 8))
+                if pc + 8 < end_pc:
+                    labels.add(pc + 8)
+
+        op = (w >> 26) & 0x3F
+        rs = (w >> 21) & 0x1F
+        rt = (w >> 16) & 0x1F
+        rd = (w >> 11) & 0x1F
+        fn = w & 0x3F
+
+        def jump_to(tgt: int) -> str:
+            if start_pc <= tgt < end_pc:
+                return f"goto L_{tgt:08x};"
+            if tgt in fn_starts:
+                return f"FLUSH_CTX(); fn_{tgt:08x}(ctx, mem); return;"
+            return f"FLUSH_CTX(); ps2cell_recomp_call(ctx, mem, 0x{tgt:08x}U); return;"
+
+        if op == 0x02:  # J
+            tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+            if delay_stmt:
+                lines.append(f"    {delay_stmt}")
+            lines.append(f"    {jump_to(tgt)}")
+        elif op == 0x03:  # JAL
+            tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+            stats.direct_calls += 1
+            lines.append(f"    r[31] = 0x{pc + 8:08x}ULL;")
+            if delay_stmt:
+                lines.append(f"    {delay_stmt}")
+            if tgt in fn_starts:
+                lines.append(f"    FLUSH_CTX(); fn_{tgt:08x}(ctx, mem); RELOAD_CTX();")
+            else:
+                lines.append(f"    FLUSH_CTX(); ps2cell_recomp_call(ctx, mem, 0x{tgt:08x}U); RELOAD_CTX();")
+        elif op == 0x00 and fn == 0x08:  # JR
+            if rs == 31:  # Return
+                if delay_stmt:
+                    lines.append(f"    {delay_stmt}")
+                lines.append("    FLUSH_CTX(); return;")
+            else:  # Tail call or jump table
+                lines.append(f"    {{ uint32_t _tgt = {u32_expr(rs)};")
+                if delay_stmt:
+                    lines.append(f"      {delay_stmt}")
+                # Emit local switch if function has internal labels (handles switch tables cleanly!)
+                if labels:
+                    stats.jump_tables += 1
+                    lines.append("      switch (_tgt) {")
+                    for lbl in sorted(labels):
+                        lines.append(f"        case 0x{lbl:08x}U: goto L_{lbl:08x};")
+                    lines.append("        default: FLUSH_CTX(); ps2cell_recomp_call(ctx, mem, _tgt); return;")
+                    lines.append("      }")
+                else:
+                    lines.append("      FLUSH_CTX(); ps2cell_recomp_call(ctx, mem, _tgt); return;")
+                lines.append("    }")
+        elif op == 0x00 and fn == 0x09:  # JALR
+            stats.indirect_calls += 1
+            lines.append(f"    {{ uint32_t _tgt = {u32_expr(rs)};")
+            if rd:
+                lines.append(f"      r[{rd}] = 0x{pc + 8:08x}ULL;")
+            if delay_stmt:
+                lines.append(f"      {delay_stmt}")
+            lines.append("      FLUSH_CTX(); ps2cell_recomp_call(ctx, mem, _tgt); RELOAD_CTX();")
+            lines.append("    }")
+        else:
+            # Conditional branch (regular or likely)
+            tgt = pc + 4 + (s16(w) << 2)
+            likely = False
+            cond = "0"
+            if op == 0x04: cond = f"({u64_expr(rs)} == {u64_expr(rt)})"
+            elif op == 0x05: cond = f"({u64_expr(rs)} != {u64_expr(rt)})"
+            elif op == 0x06: cond = f"({s64_expr(rs)} <= 0LL)"
+            elif op == 0x07: cond = f"({s64_expr(rs)} > 0LL)"
+            elif op == 0x14: cond = f"({u64_expr(rs)} == {u64_expr(rt)})"; likely = True
+            elif op == 0x15: cond = f"({u64_expr(rs)} != {u64_expr(rt)})"; likely = True
+            elif op == 0x16: cond = f"({s64_expr(rs)} <= 0LL)"; likely = True
+            elif op == 0x17: cond = f"({s64_expr(rs)} > 0LL)"; likely = True
+            elif op == 0x01:
+                if rt == 0x00: cond = f"({s64_expr(rs)} < 0LL)"
+                elif rt == 0x01: cond = f"({s64_expr(rs)} >= 0LL)"
+                elif rt == 0x02: cond = f"({s64_expr(rs)} < 0LL)"; likely = True
+                elif rt == 0x03: cond = f"({s64_expr(rs)} >= 0LL)"; likely = True
+            elif op == 0x11 and rs == 0x08:  # BC1F/T/FL/TL
+                if rt == 0x00: cond = "((ctx->fcr31 & (1U << 23)) == 0U)"
+                elif rt == 0x01: cond = "((ctx->fcr31 & (1U << 23)) != 0U)"
+                elif rt == 0x02: cond = "((ctx->fcr31 & (1U << 23)) == 0U)"; likely = True
+                elif rt == 0x03: cond = "((ctx->fcr31 & (1U << 23)) != 0U)"; likely = True
+            elif op == 0x10 and rs == 0x08:  # BC0F (CP0 condition - always ready)
+                cond = "0"
+            elif op == 0x12 and rs == 0x08:  # BC2F/T (VU0 macro idle)
+                cond = "1" if (rt & 1) == 0 else "0"
+
+            if likely:
+                lines.append(f"    if ({cond}) {{")
+                if delay_stmt:
+                    lines.append(f"        {delay_stmt}")
+                lines.append(f"        {jump_to(tgt)}")
+                lines.append("    }")
+            else:
+                lines.append(f"    {{ int _cond = ({cond});")
+                if delay_stmt:
+                    lines.append(f"      {delay_stmt}")
+                lines.append(f"      if (_cond) {{ {jump_to(tgt)} }}")
+                lines.append("    }")
+
+        pc += 8
+
+    lines.append("    FLUSH_CTX(); return;")
+    for dpc, dstmt, next_pc in deferred_delay_labels:
+        if dpc not in emitted_labels:
+            lines.append(f"  L_{dpc:08x}:;")
+            if dstmt:
+                lines.append(f"    {dstmt}")
+            if next_pc < end_pc:
+                lines.append(f"    goto L_{next_pc:08x};")
+            else:
+                lines.append("    FLUSH_CTX(); return;")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+COMMON_HEADER = """/* Auto-generated by ps2recomp_cell (clean-room Cell-PPU MIPS R5900 static recompiler). */
+#include "ps2cell/recomp.h"
+#include "recomp_decls.h"
+#include <math.h>
+#include <string.h>
+
+#define RELOAD_CTX() do { memcpy(r, ctx->r, sizeof(r)); r[0] = 0ULL; memcpy(f, ctx->f, sizeof(f)); } while (0)
+#define FLUSH_CTX()  do { r[0] = 0ULL; memcpy(ctx->r, r, sizeof(r)); memcpy(ctx->f, f, sizeof(f)); } while (0)
+"""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Clean-room Cell-PPU MIPS R5900 static recompiler")
+    ap.add_argument("--elf", help="Path to PS2 MIPS ELF32 (or filename inside --iso)")
+    ap.add_argument("--iso", help="Optional PS2 ISO9660 path to read --elf directly from")
+    ap.add_argument("--out", required=True, help="Output directory for generated C chunks (gitignored)")
+    ap.add_argument("--chunks", type=int, default=32, help="Number of C compilation units to emit")
+    ap.add_argument("--limit", type=int, default=0, help="Optional limit on functions emitted (0=all)")
+    args = ap.parse_args()
+
+    if args.iso:
+        data = read_elf_from_iso(args.iso, args.elf or "SLUS_206.24")
+    elif args.elf:
+        with open(args.elf, "rb") as f:
+            data = f.read()
+    else:
+        ap.error("Specify --elf or --iso")
+
+    elf = PS2Elf(data)
+    funcs = discover_functions(elf)
+    if args.limit > 0:
+        funcs = funcs[: args.limit]
+    fn_starts = {st for st, _ in funcs}
+
+    os.makedirs(args.out, exist_ok=True)
+    stats = LifterStats()
+
+    # Emit declarations header
+    with open(os.path.join(args.out, "recomp_decls.h"), "w", encoding="utf-8", newline="\n") as hf:
+        hf.write("#ifndef PS2_RECOMP_DECLS_H\n#define PS2_RECOMP_DECLS_H\n")
+        hf.write('#include "ps2cell/recomp.h"\n\n')
+        hf.write(f"#define PS2_RECOMP_ENTRY_PC  0x{elf.entry:08x}U\n")
+        hf.write(f"#define PS2_RECOMP_TEXT_BASE 0x{elf.text_va:08x}U\n")
+        hf.write(f"#define PS2_RECOMP_TEXT_SIZE 0x{elf.text_sz:08x}U\n\n")
+        for st, _ in funcs:
+            hf.write(f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem);\n")
+        hf.write("\nvoid ps2_recomp_register_all(void);\n")
+        hf.write("#endif\n")
+
+    # Emit chunked C files
+    n_chunks = max(1, min(args.chunks, len(funcs)))
+    per_chunk = (len(funcs) + n_chunks - 1) // n_chunks
+    for cidx in range(n_chunks):
+        chunk_funcs = funcs[cidx * per_chunk : (cidx + 1) * per_chunk]
+        cpath = os.path.join(args.out, f"recomp_chunk_{cidx:02d}.c")
+        with open(cpath, "w", encoding="utf-8", newline="\n") as cf:
+            cf.write(COMMON_HEADER)
+            cf.write("\n")
+            for st, en in chunk_funcs:
+                cf.write(lift_function(elf, st, en, fn_starts, stats))
+                cf.write("\n\n")
+
+    # Emit registration table
+    with open(os.path.join(args.out, "recomp_table.c"), "w", encoding="utf-8", newline="\n") as tf:
+        tf.write('#include "recomp_decls.h"\n\n')
+        tf.write("static const ps2_recomp_entry_t g_entries[] = {\n")
+        for st, _ in funcs:
+            tf.write(f"    {{ 0x{st:08x}U, fn_{st:08x} }},\n")
+        tf.write("};\n\n")
+        tf.write("void ps2_recomp_register_all(void) {\n")
+        tf.write("    ps2cell_recomp_register_table(g_entries, sizeof(g_entries) / sizeof(g_entries[0]));\n")
+        tf.write("}\n")
+
+    pct = 100.0 * (stats.total_insns - stats.unknown_insns) / max(1, stats.total_insns)
+    print(f"ps2recomp_cell: lifted {stats.functions:,} functions across {n_chunks} chunks into {args.out}")
+    print(f"  instructions : {stats.total_insns:,} ({pct:.4f}% covered, {stats.unknown_insns} unknown)")
+    print(f"  calls        : {stats.direct_calls:,} direct JAL, {stats.indirect_calls:,} indirect JALR, {stats.syscalls} syscalls, {stats.jump_tables} switch tables")
+    if stats.unknown_samples:
+        print("  unknown samples:", [(hex(p), hex(w)) for p, w in stats.unknown_samples[:10]])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

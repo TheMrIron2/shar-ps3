@@ -7,6 +7,7 @@
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
+#include "ps2cell/recomp.h"
 #include "ps2cell/rsxcmd.h"
 #include "ps2cell/spu2.h"
 #include "sce/libdma.h"
@@ -128,6 +129,18 @@ int main(int argc, char **argv) {
     int disp_ok = ps2cell_rsx_init(0u, 0u);
     ps2cell_rsx_attach_gs(ps2cell_get_gs());
     sceDmaReset(0);
+
+    /* Measure Cell PPU register/memory models (STATIC_RECOMP_FEASIBILITY.md Section 9) */
+    ps2_recomp_bench_result_t bench;
+    ps2cell_recomp_run_microbench(500000u, &bench);
+    double tb_ms = 1000.0 / (double)ps2cell_timebase_hz();
+    ps2cell_log("recomp_bench (500k): ctx_le=%.2f ms, local_le=%.2f ms (%.2fx), local_rev=%.2f ms (%.2fx) [chk=%08x/%08x/%08x]\n",
+                (double)bench.ticks_ctx_le * tb_ms,
+                (double)bench.ticks_local_le * tb_ms,
+                bench.ticks_local_le ? (double)bench.ticks_ctx_le / (double)bench.ticks_local_le : 0.0,
+                (double)bench.ticks_local_rev * tb_ms,
+                bench.ticks_local_rev ? (double)bench.ticks_ctx_le / (double)bench.ticks_local_rev : 0.0,
+                bench.checksum_ctx_le, bench.checksum_local_le, bench.checksum_local_rev);
 
     ps2cell_log("ps2cell P2 showcase: ee=%p spu2=%d vif_spu=%p rsxcmd=%d gfx=%d rsx=%d\n",
                 (void *)ps2cell_ee_ram_base(), spu2_ok, (const void *)vif_vu1_spu_elf,

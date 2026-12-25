@@ -1,0 +1,18 @@
+From: shar-ps3 / libps2cell <upstream>
+Subject: [PATCH] audio.h: document audioPortConfig.readIndex as EA of 64-bit BE block counter
+
+audioPortConfig.readIndex is a 32-bit effective address pointing to a 64-bit
+big-endian block index in main memory, not the index value itself. Reading only
+32 bits from an SPU via MFC DMA reads the upper half (0) on big-endian Cell.
+
+--- a/ppu/include/audio/audio.h
++++ b/ppu/include/audio/audio.h
+@@ -110,7 +110,7 @@
+ /*! \brief Audio port config data structure. */
+ typedef struct _audio_port_config
+ {
+-	u32 readIndex;			/*!< \brief index of currently read block in audio port buffer */
++	u32 readIndex;			/*!< \brief 32-bit EA of 64-bit big-endian currently read block index in main memory */
+ 	/*! \brief audio port status
+ 
+ 	Possible values are:

@@ -1,0 +1,124 @@
+/* Clean-Room PS2 Static Recompilation Launcher over libps2cell Tier 1B.
+ * Mounts the user-supplied PS2 ISO9660 disc image, loads the retail ELF into
+ * the 32-bit EE RAM arena, registers all statically lifted functions + any
+ * optional native hooks, and begins execution at PS2_RECOMP_ENTRY_PC.
+ *
+ * Works identically on Big-Endian PPC64 Host (QEMU bring-up & trace) and
+ * real PlayStation 3 hardware (PSL1GHT + Cell + RSX + SPE 0 SPU2). */
+
+#include "ps2cell/cdvd.h"
+#include "ps2cell/gfx_pipeline.h"
+#include "ps2cell/mem.h"
+#include "ps2cell/ps2cell.h"
+#include "ps2cell/recomp.h"
+#include "ps2cell/spu2.h"
+#include "sce/libcdvd.h"
+
+#include "recomp_decls.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(PS2CELL_PS3)
+#include <sys/process.h>
+SYS_PROCESS_PARAM(1001, 0x100000);
+#endif
+
+#ifndef PS2_RECOMP_DEFAULT_ISO
+#if defined(PS2CELL_PS3)
+#define PS2_RECOMP_DEFAULT_ISO "/dev_hdd0/game/SHAR00001/USRDIR/disc.iso"
+#else
+#define PS2_RECOMP_DEFAULT_ISO "reference/Simpsons, The - Hit & Run (USA).iso"
+#endif
+#endif
+
+#ifndef PS2_RECOMP_DEFAULT_ELF
+#define PS2_RECOMP_DEFAULT_ELF "\\SLUS_206.24;1"
+#endif
+
+int main(int argc, char **argv) {
+    const char *iso_path = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : PS2_RECOMP_DEFAULT_ISO;
+
+    ps2cell_config_t cfg = {
+        .mode           = PS2CELL_MODE_TIER1_UNIVERSAL,
+        .ee_arena_bytes = PS2_EE_RAM_SIZE_DEFAULT,
+        .iso_path       = iso_path,
+        .hdd_root       = "/dev_hdd0/game/SHAR00001/USRDIR",
+#ifdef PS2CELL_LOG_IP
+        .udp_log_host   = PS2CELL_LOG_IP,
+        .udp_log_port   = 18194u
+#else
+        .udp_log_host   = NULL,
+        .udp_log_port   = 0
+#endif
+    };
+
+    if (ps2cell_init(&cfg) != 0) {
+        return 1;
+    }
+
+    ps2cell_spu2_init();
+    ps2cell_gfx_init();
+    ps2cell_rsx_init(0u, 0u);
+    ps2cell_rsx_attach_gs(ps2cell_get_gs());
+
+    if (ps2cell_recomp_init(PS2_RECOMP_TEXT_BASE, PS2_RECOMP_TEXT_SIZE) != 0) {
+        ps2cell_log("recomp_main: failed to init Tier 1B dispatch table\n");
+        return 2;
+    }
+    ps2_recomp_register_all();
+
+    /* Load retail ELF segments directly into EE RAM */
+    ps2cell_cd_file_t elf_file;
+    if (ps2cell_cdvd_search_file(&elf_file, PS2_RECOMP_DEFAULT_ELF) != 1) {
+        ps2cell_log("recomp_main: ELF '%s' not found in ISO '%s'\n",
+                    PS2_RECOMP_DEFAULT_ELF, iso_path);
+        return 3;
+    }
+
+    uint8_t *elf_buf = (uint8_t *)malloc(elf_file.size);
+    if (!elf_buf) {
+        ps2cell_log("recomp_main: OOM reading ELF (%u bytes)\n", (unsigned)elf_file.size);
+        return 4;
+    }
+    if (ps2cell_cdvd_read_file_range(&elf_file, 0, elf_buf, elf_file.size) != (int64_t)elf_file.size) {
+        free(elf_buf);
+        ps2cell_log("recomp_main: failed reading ELF from ISO\n");
+        return 5;
+    }
+
+    uint32_t entry_pc = 0, end_addr = 0;
+    if (ps2cell_recomp_load_elf(elf_buf, elf_file.size, &entry_pc, &end_addr) != 0) {
+        free(elf_buf);
+        ps2cell_log("recomp_main: ELF32 load failed\n");
+        return 6;
+    }
+    free(elf_buf);
+
+    ps2_cpu_t cpu;
+    ps2cell_recomp_cpu_reset(&cpu, entry_pc, 0x01FFF000u, 0x004AD500u);
+
+    uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
+
+    ps2cell_log("recomp_main: booting guest ELF entry=0x%08x end=0x%08x (text=0x%08x..0x%08x)\n",
+                entry_pc, end_addr, PS2_RECOMP_TEXT_BASE,
+                PS2_RECOMP_TEXT_BASE + PS2_RECOMP_TEXT_SIZE);
+
+    ps2cell_recomp_call(&cpu, mem, entry_pc);
+
+    ps2cell_log("recomp_main: guest exited (halt=%u, pc=0x%08x, syscalls=%llu, indirect=%llu)\n",
+                cpu.halt, cpu.pc,
+                (unsigned long long)cpu.syscalls_executed,
+                (unsigned long long)cpu.indirect_calls);
+
+    ps2cell_recomp_shutdown();
+    ps2cell_rsx_shutdown();
+    ps2cell_gfx_shutdown();
+    ps2cell_spu2_shutdown();
+    ps2cell_shutdown();
+    return 0;
+}

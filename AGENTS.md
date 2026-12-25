@@ -4,14 +4,15 @@ Welcome to **`shar-ps3`**. Read this file and [docs/README.md](docs/README.md) b
 
 ---
 
-## 1. Dual Mission (Read First)
+## 1. Triple Mission (Read First)
 
-This repository has **two co-equal engineering goals**:
+This repository has **three co-equal engineering goals**:
 
-1. **`shar-ps3` (The Flagship Showcase)**: Deliver a **1920×1080 / locked 60 FPS** native PlayStation 3 port of *The Simpsons: Hit & Run* (PS2 `SLUS_206.24`) with optional **4-SPE MLAA** or **2x MSAA**, 16x anisotropic filtering, 16:9 widescreen, sharp 2x HUD, native DualShock 3 pressure buttons & rumble, and instant HDD streaming.
-2. **`libps2cell` (The Reusable Gold-Standard PS2-to-PS3 Platform Layer)**: Build a clean, open-source, game-agnostic PS2-to-PS3 library on **PSL1GHT + Cell + RSX** that future PS2 source ports, decompilations, and static recompilations (`PS2Recomp`) can adopt as a reference foundation.
+1. **`shar-ps3` (The Flagship Showcase)**: Deliver a **1920×1080 / high-framerate** native PlayStation 3 port of *The Simpsons: Hit & Run* (PS2 `SLUS_206.24`) via **clean-room static recompilation** over `libps2cell` (zero copyrighted source ever published or required to build; users supply their own retail PS2 ISO), with optional **4-SPE MLAA** or **2x MSAA**, 16x anisotropic filtering, 16:9 widescreen, native DualShock 3 pressure buttons & rumble, and instant HDD streaming.
+2. **`libps2cell` (The Reusable Gold-Standard PS2-to-PS3 Platform Layer)**: Build a clean, open-source, game-agnostic PS2-to-PS3 library on **PSL1GHT + Cell + RSX** serving **both** PS2 source/decompilation ports (Tier 1A SDK C-API + Tier 2 native hooks) **and** static recompilations (Tier 1B Hardware MMIO/Syscall/Hook layer + companion Cell-PPU recompiler `tools/ps2recomp_cell/`).
+3. **Hardening `PSL1GHT` & `ps3toolchain`**: Actively discover, verify on real PS3 hardware, and fix bugs, documentation traps, and GCC/newlib/librsx shortcomings in the open-source PS3 toolchain. Record every finding in [docs/PSL1GHT.md](docs/PSL1GHT.md) and place clean, upstream-ready patches in `upstream/<repo>/` for submission back to `ps3dev`.
 
-**Development of SHAR PS3 must continuously drive and harden `libps2cell`.**
+**Development of SHAR PS3 must continuously drive and harden both `libps2cell` and `PSL1GHT`/`ps3toolchain`.**
 
 ---
 
@@ -47,13 +48,14 @@ When ready, `libps2cell/` is self-contained enough to publish directly via `git 
 
 ## 3. Repository Map & Current Track
 
-- **Execution Track**: **Track A (Full Native C++ Source Port)** — compiling `reference/SHAR/game/code/` + `reference/SHAR/game/libs/` (13 Radical FTech libraries) natively with PSL1GHT `ppu-g++`.
-- **Current Prerequisite**: `reference/SHAR/game/libs/` is added locally by the user (gitignored under `/reference`). Run `python tools/shar_prep_check.py` to verify all 13 FTech libraries are present.
+- **Execution Track**: **Clean-Room Static Recompilation (`SLUS_206.24` → `tools/ps2recomp_cell/` → `libps2cell` Tier 1B)** — using local `reference/SHAR/` strictly as a private correctness & verification oracle, while keeping `libps2cell` Tier 1A (`include/sce/`) and Tier 2 native hooks green for source/decompilation ports as well.
 - **Key Documentation**:
   - [docs/README.md](docs/README.md) — Master overview & system diagram.
-  - [docs/PS2_TO_PS3_PLATFORM_LAYER.md](docs/PS2_TO_PS3_PLATFORM_LAYER.md) — Full `libps2cell` Cell/6-SPE/RSX spec.
-  - [docs/SHAR_PORT_PLAN.md](docs/SHAR_PORT_PLAN.md) — SHAR audit, exact GCC 13/BE fixes, budgets.
-  - [docs/TOOLCHAIN_AND_VERIFICATION.md](docs/TOOLCHAIN_AND_VERIFICATION.md) — Docker toolchain, PSL1GHT bugs, test suites, P0–P8 roadmap.
+  - [docs/PS2_TO_PS3_PLATFORM_LAYER.md](docs/PS2_TO_PS3_PLATFORM_LAYER.md) — Full `libps2cell` Cell/6-SPE/RSX spec (Tier 1A SDK C-API, Tier 1B Hardware MMIO/Syscall entry, Tier 2 native hooks).
+  - [docs/SHAR_PORT_PLAN.md](docs/SHAR_PORT_PLAN.md) — SHAR audit, budgets, and game-level specs.
+  - [docs/STATIC_RECOMP_FEASIBILITY.md](docs/STATIC_RECOMP_FEASIBILITY.md) — Feasibility study & measured real-PS3 Cell PPU benchmark for static recompilation on `libps2cell`.
+  - [docs/PSL1GHT.md](docs/PSL1GHT.md) — Tracker of `PSL1GHT` and `ps3toolchain` bugs, GCC codegen findings, hardware proofs, and `upstream/` patches.
+  - [docs/TOOLCHAIN_AND_VERIFICATION.md](docs/TOOLCHAIN_AND_VERIFICATION.md) — Docker toolchain, test suites, P0–P8 roadmap.
 
 ---
 
@@ -76,6 +78,8 @@ When ready, `libps2cell/` is self-contained enough to publish directly via `git 
    - Every PPU↔SPE shared struct (`*_shared.h`) MUST use fixed-width types (`uint32_t`/`uint64_t`, never raw pointers or `long`) and be verified with `_Static_assert` / `abicheck`.
 3. **RSX Real-Hardware Pitfalls (Invisible in RPCS3!)**:
    - **64-Line Height Padding**: Every RSX render target height MUST be a multiple of 64 lines (`1080 → 1088` or `1152`; `720 → 768`) — real PS3 RSX clears whole 64-line blocks and otherwise corrupts adjacent VRAM shader memory!
+   - **MRT Pitch & Linear Texture Pitch Floors**: Always set `gcmSurface.colorPitch[1..3] = 64` (and `colorLocation[1..3] = GCM_LOCATION_RSX`) even when only `TARGET_0` is active, call `rsxSetViewportClip(0..7)`, and keep linear `gcmTexture.pitch >= 64` — `0` or `< 64` faults real RSX hardware (causing a black screen & reboot) while passing silently in RPCS3!
+   - **No `memcpy` Float Loads on Cell PPU**: With `-fno-strict-aliasing`, `memcpy(&f, ptr, 4)` causes GCC 13.2 to load via `lwzx` and spill through the stack (`stw`/`lfs`), causing ~40-cycle Load-Hit-Store stalls (**6.81× slower** measured on real PS3 in `recomp_bench`: `41.81 ms` vs `6.36 ms`). Use direct typed `*(const float *)` loads on aligned reversed-RAM addresses so GCC emits `lfsx`/`stfsx`.
    - **Tiled Memory + ZCull**: Always place color/depth targets in tiled GDDR3 VRAM with Z32 compression + ZCull; keep textures in the 64 MB RSX-mapped Main Memory pool (`GCM_LOCATION_CELL`, 0.0 ms real-PS3 penalty).
    - **Pre-Reserve MSAA Slab**: Reserve the 40 MB contiguous MSAA 2x VRAM slab at boot so runtime toggling never fails due to fragmentation.
    - **Post-Flip Rebind**: Invalidate cached RSX surface/viewport/vertex-attribute bindings after every `gcmSetFlip`.
@@ -108,11 +112,12 @@ When ready, `libps2cell/` is self-contained enough to publish directly via `git 
 # Run deterministic big-endian PPC64 host tests under QEMU (fast CI loop)
 make host-test
 
-# Cross-compile libps2cell (PPU + SPU ELFs) and PS3 P0 smoke-test ELF via Docker
+# Cross-compile libps2cell (PPU + SPU ELFs) and PS3 smoke SELF/PKG via Docker
 make ps3
 
-# Check whether reference/SHAR/game/libs/ is present & inspect include hygiene
-python tools/shar_prep_check.py
+# Lift retail PS2 ELF -> Cell-PPU C chunks (gitignored build/recomp/) & build host/PS3 recomp binaries
+make recomp-gen && make recomp-host
+make recomp-ps3
 ```
 
-When fixing bugs in PSL1GHT, `newlib`, or `ps3toolchain`, place clean patches in `upstream/` so they can be contributed back to `ps3dev`.
+When fixing bugs or adding feature improvements to PSL1GHT, `newlib`, or `ps3toolchain`, document the finding (including disassembly/hardware proof) in [docs/PSL1GHT.md](docs/PSL1GHT.md) and place clean patches in `upstream/<repo>/` so they can be contributed back to `ps3dev`. Commit when a suitable opportunity appears but do not push.

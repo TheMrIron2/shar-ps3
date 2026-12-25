@@ -1,0 +1,16 @@
+From: shar-ps3 / libps2cell <upstream>
+Subject: [PATCH] sys/cond.h: include <ppu-lv2.h> for LV2_SYSCALL inline wrappers
+
+sys/cond.h defines static inline syscall wrappers using LV2_SYSCALL without
+including <ppu-lv2.h>, causing compilation failure when included standalone.
+
+--- a/ppu/include/sys/cond.h
++++ b/ppu/include/sys/cond.h
+@@ -5,6 +5,7 @@
+ #ifndef __SYS_COND_H__
+ #define __SYS_COND_H__
+ 
++#include <ppu-lv2.h>
+ #include <lv2/cond.h>
+ 
+ /*! \brief Pshared attribute for condition variables. */

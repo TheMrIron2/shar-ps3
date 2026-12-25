@@ -1,0 +1,481 @@
+/* libps2cell Tier 1B — Static Recompilation Dispatch, ELF Loader, EE BIOS
+ * Syscall Dispatcher, Generic Address Hooks, and Real-PS3 Register/Memory
+ * Microbenchmark (comparing ctx-> vs C-locals vs byte-reversed EE RAM). */
+
+#include "ps2cell/gfx_pipeline.h"
+#include "ps2cell/mem.h"
+#include "ps2cell/ps2cell.h"
+#include "ps2cell/recomp.h"
+#include "sce/eekernel.h"
+#include "sce/sif.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+ps2_recomp_fn_t *g_ps2_recomp_table = NULL;
+uint32_t         g_ps2_recomp_base  = 0;
+uint32_t         g_ps2_recomp_slots = 0;
+
+/* Track which slots have an installed native hook so bulk registration won't clobber them. */
+static uint8_t  *g_hook_flags = NULL;
+static uint32_t  g_sif_regs[32];
+static uint32_t  g_heap_end   = 0x01F00000u;
+
+int ps2cell_recomp_init(uint32_t text_base, uint32_t text_size) {
+    ps2cell_recomp_shutdown();
+    if (text_size == 0u || (text_base & 3u) != 0u) return -1;
+
+    uint32_t slots = (text_size + 3u) >> 2;
+    g_ps2_recomp_table = (ps2_recomp_fn_t *)calloc(slots, sizeof(ps2_recomp_fn_t));
+    g_hook_flags       = (uint8_t *)calloc(slots, sizeof(uint8_t));
+    if (!g_ps2_recomp_table || !g_hook_flags) {
+        ps2cell_recomp_shutdown();
+        return -1;
+    }
+    g_ps2_recomp_base  = text_base;
+    g_ps2_recomp_slots = slots;
+    memset(g_sif_regs, 0, sizeof(g_sif_regs));
+    g_sif_regs[4] = 0x00060000u; /* SIF_REG_SMFLAG: IOP ready */
+    ps2cell_mmio_reset();
+    return 0;
+}
+
+void ps2cell_recomp_shutdown(void) {
+    free(g_ps2_recomp_table);
+    free(g_hook_flags);
+    g_ps2_recomp_table = NULL;
+    g_hook_flags       = NULL;
+    g_ps2_recomp_base  = 0;
+    g_ps2_recomp_slots = 0;
+}
+
+void ps2cell_recomp_cpu_reset(ps2_cpu_t *ctx, uint32_t entry_pc, uint32_t sp, uint32_t gp) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->pc          = entry_pc;
+    ctx->r[28]       = (uint64_t)gp;
+    ctx->r[29]       = (uint64_t)sp;
+    ctx->r[31]       = 0u; /* RA=0 halts on top-level return */
+    ctx->cop0_status = 0x00010001u; /* EIE + IE enabled */
+    ctx->vf[0].f[3]  = 1.0f; /* VF00 = {0,0,0,1} */
+    ctx->vu0_r       = 0x3F800000u;
+    ctx->vu0_q       = 1.0f;
+}
+
+void ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *src, size_t len) {
+    const uint8_t *s = (const uint8_t *)src;
+#if PS2CELL_RECOMP_REV_MEM
+    for (size_t i = 0; i < len; ++i) {
+        ps2_ee_wr8(mem, ee_addr + (uint32_t)i, s[i]);
+    }
+#else
+    if (ps2_addr_is_ram(ee_addr)) {
+        uint32_t off = ee_addr & PS2_EE_RAM_MASK;
+        uint32_t avail = ps2cell_ee_ram_size() - off;
+        if (len > avail) len = avail;
+        memcpy(mem + off, s, len);
+    } else {
+        for (size_t i = 0; i < len; ++i) {
+            ps2_ee_wr8(mem, ee_addr + (uint32_t)i, s[i]);
+        }
+    }
+#endif
+}
+
+void ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, size_t len) {
+    uint8_t *d = (uint8_t *)dst;
+#if PS2CELL_RECOMP_REV_MEM
+    for (size_t i = 0; i < len; ++i) {
+        d[i] = ps2_ee_rd8(mem, ee_addr + (uint32_t)i);
+    }
+#else
+    if (ps2_addr_is_ram(ee_addr)) {
+        uint32_t off = ee_addr & PS2_EE_RAM_MASK;
+        uint32_t avail = ps2cell_ee_ram_size() - off;
+        if (len > avail) len = avail;
+        memcpy(d, mem + off, len);
+    } else {
+        for (size_t i = 0; i < len; ++i) {
+            d[i] = ps2_ee_rd8(mem, ee_addr + (uint32_t)i);
+        }
+    }
+#endif
+}
+
+int ps2cell_recomp_load_elf(const void *elf_bytes, size_t elf_size,
+                            uint32_t *out_entry, uint32_t *out_end_addr) {
+    if (!elf_bytes || elf_size < 52u) return -1;
+    const uint8_t *b = (const uint8_t *)elf_bytes;
+    if (b[0] != 0x7Fu || b[1] != 'E' || b[2] != 'L' || b[3] != 'F') return -1;
+    if (b[4] != 1u || b[5] != 1u) return -1; /* ELF32 little-endian */
+
+    uint32_t e_entry = ps2_rd_le32(b + 24);
+    uint32_t e_phoff = ps2_rd_le32(b + 28);
+    uint16_t e_phent = ps2_rd_le16(b + 42);
+    uint16_t e_phnum = ps2_rd_le16(b + 44);
+
+    uint8_t *mem = ps2cell_ee_ram_base();
+    if (!mem) return -1;
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
+
+    uint32_t highest = 0;
+    for (uint16_t i = 0; i < e_phnum; ++i) {
+        size_t ph = (size_t)e_phoff + (size_t)i * e_phent;
+        if (ph + 32u > elf_size) return -1;
+        uint32_t p_type   = ps2_rd_le32(b + ph + 0);
+        uint32_t p_offset = ps2_rd_le32(b + ph + 4);
+        uint32_t p_vaddr  = ps2_rd_le32(b + ph + 8);
+        uint32_t p_filesz = ps2_rd_le32(b + ph + 16);
+        uint32_t p_memsz  = ps2_rd_le32(b + ph + 20);
+        if (p_type != 1u) continue; /* PT_LOAD */
+        if ((size_t)p_offset + (size_t)p_filesz > elf_size) return -1;
+
+        ps2cell_recomp_mem_write(mem, p_vaddr, b + p_offset, p_filesz);
+        if (p_memsz > p_filesz) {
+            uint32_t bss_len = p_memsz - p_filesz;
+#if PS2CELL_RECOMP_REV_MEM
+            for (uint32_t z = 0; z < bss_len; ++z) {
+                ps2_ee_wr8(mem, p_vaddr + p_filesz + z, 0);
+            }
+#else
+            uint32_t off = (p_vaddr + p_filesz) & PS2_EE_RAM_MASK;
+            if (off + bss_len <= ps2cell_ee_ram_size()) {
+                memset(mem + off, 0, bss_len);
+            }
+#endif
+        }
+        if (p_vaddr + p_memsz > highest) highest = p_vaddr + p_memsz;
+    }
+
+    if (out_entry)    *out_entry = e_entry;
+    if (out_end_addr) *out_end_addr = highest;
+    g_heap_end = (highest + 0xFFFFu) & ~0xFFFFu;
+    return 0;
+}
+
+int ps2cell_recomp_register_fn(uint32_t guest_pc, ps2_recomp_fn_t fn) {
+    if (!g_ps2_recomp_table || (guest_pc & 3u) != 0u) return -1;
+    uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
+    if (idx >= g_ps2_recomp_slots) return -1;
+    if (!g_hook_flags[idx]) {
+        g_ps2_recomp_table[idx] = fn;
+    }
+    return 0;
+}
+
+int ps2cell_recomp_register_hook(uint32_t guest_pc, ps2_recomp_fn_t hook) {
+    if (!g_ps2_recomp_table || (guest_pc & 3u) != 0u) return -1;
+    uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
+    if (idx >= g_ps2_recomp_slots) return -1;
+    g_ps2_recomp_table[idx] = hook;
+    g_hook_flags[idx]       = (hook != NULL) ? 1u : 0u;
+    return 0;
+}
+
+void ps2cell_recomp_register_table(const ps2_recomp_entry_t *entries, size_t count) {
+    if (!entries) return;
+    for (size_t i = 0; i < count; ++i) {
+        ps2cell_recomp_register_fn(entries[i].pc, entries[i].fn);
+    }
+}
+
+void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
+    (void)mem;
+    if (guest_pc == 0u) {
+        ctx->halt = 1u;
+        return;
+    }
+    ps2cell_log("ps2cell_recomp: unregistered indirect call target 0x%08x (ra=0x%08x)\n",
+                guest_pc, (uint32_t)ctx->r[31]);
+    ctx->halt = 1u;
+}
+
+/* ---------------- Clean-Room PS2 EE BIOS Syscall Dispatcher ----------------
+ * Standard PS2 EE BIOS syscall numbers (v1 = num; negative numbers are ISR i* variants).
+ * Arguments: a0=r[4], a1=r[5], a2=r[6], a3=r[7]; Return value: v0=r[2]. */
+
+static uint32_t g_gs_imr_shadow = 0x0000FF00u;
+
+void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
+    ctx->syscalls_executed++;
+    int32_t snum = (int32_t)(int16_t)(raw_num & 0xFFFFu);
+    uint32_t num = (snum < 0) ? (uint32_t)(-snum) : (uint32_t)snum;
+
+    uint32_t a0 = (uint32_t)ctx->r[4];
+    uint32_t a1 = (uint32_t)ctx->r[5];
+    uint32_t a2 = (uint32_t)ctx->r[6];
+    uint32_t a3 = (uint32_t)ctx->r[7];
+    int64_t  ret = 0;
+
+    if (ctx->syscalls_executed <= 80u) {
+        ps2cell_log("  [SYS #%llu] pc=0x%08x num=0x%02x (raw=0x%x) a0=0x%x a1=0x%x a2=0x%x a3=0x%x\n",
+                    (unsigned long long)ctx->syscalls_executed, ctx->pc, num, raw_num, a0, a1, a2, a3);
+    }
+
+    switch (num) {
+        case 0x02u: /* SetGsCrt(interlace, mode, ffmd) */
+            ret = 0;
+            break;
+        case 0x04u: /* Exit(code) */
+            ctx->halt = 1u;
+            ret = (int32_t)a0;
+            break;
+        case 0x06u: /* LoadExecPS2 */
+            ctx->halt = 1u;
+            ret = 0;
+            break;
+        case 0x10u: /* AddIntcHandler(cause, handler, next) */
+        case 0x11u: /* RemoveIntcHandler */
+        case 0x12u: /* AddDmacHandler */
+        case 0x13u: /* RemoveDmacHandler */
+            ret = 1; /* Handler ID stub (guest IRQ trampoline plugs here) */
+            break;
+        case 0x14u: /* EnableIntc */
+            ret = EnableIntc((int)a0);
+            break;
+        case 0x15u: /* DisableIntc */
+            ret = DisableIntc((int)a0);
+            break;
+        case 0x16u: /* EnableDmac */
+            ret = EnableDmac((int)a0);
+            break;
+        case 0x17u: /* DisableDmac */
+            ret = DisableDmac((int)a0);
+            break;
+        case 0x20u: /* CreateThread(ThreadParam *guest_tp) */
+            ret = 1;
+            break;
+        case 0x21u: /* DeleteThread */
+        case 0x22u: /* StartThread */
+        case 0x25u: /* TerminateThread */
+        case 0x29u: /* ChangeThreadPriority */
+        case 0x2Bu: /* RotateThreadReadyQueue */
+        case 0x32u: /* SleepThread */
+        case 0x33u: /* WakeupThread */
+        case 0x37u: /* SuspendThread */
+        case 0x39u: /* ResumeThread */
+            ret = 0;
+            break;
+        case 0x2Fu: /* GetThreadId */
+            ret = GetThreadId();
+            break;
+        case 0x30u: /* ReferThreadStatus(tid, ThreadParam *out) */
+            ret = 0;
+            break;
+        case 0x3Cu: /* InitMainThread(gp, stack, stack_size, args, root) -> stack_top */
+            ret = (a1 != 0u) ? (int64_t)(a1 + a2) : (int64_t)0x01FFF000u;
+            break;
+        case 0x3Du: /* InitHeap(heap, heap_size) -> heap_end */
+            g_heap_end = (a1 == 0xFFFFFFFFu) ? 0x01F00000u : (a0 + a1);
+            ret = (int64_t)g_heap_end;
+            break;
+        case 0x3Eu: /* EndOfHeap() */
+            ret = (int64_t)g_heap_end;
+            break;
+        case 0x40u: { /* CreateSema(SemaParam *guest_sp) */
+            struct SemaParam sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.initCount = (int)ps2_ee_rd32(mem, a0 + 4u);
+            sp.maxCount  = (int)ps2_ee_rd32(mem, a0 + 8u);
+            ret = CreateSema(&sp);
+            break;
+        }
+        case 0x41u: /* DeleteSema */
+            ret = DeleteSema((int)a0);
+            break;
+        case 0x42u: /* SignalSema */
+            ret = SignalSema((int)a0);
+            break;
+        case 0x44u: /* WaitSema */
+            ret = WaitSema((int)a0);
+            break;
+        case 0x45u: /* PollSema */
+            ret = PollSema((int)a0);
+            break;
+        case 0x64u: /* FlushCache(op) */
+            FlushCache((int)a0);
+            ret = 0;
+            break;
+        case 0x70u: /* GsGetIMR() */
+            ret = (int64_t)g_gs_imr_shadow;
+            break;
+        case 0x71u: /* GsPutIMR(imr) */
+            ret = (int64_t)g_gs_imr_shadow;
+            g_gs_imr_shadow = a0;
+            break;
+        case 0x73u: /* SetVSyncFlag(ptr1, ptr2) */
+            ret = 0;
+            break;
+        case 0x74u: /* SetSyscall(num, handler_addr) — Sony EE SDK kernel patcher */
+            ret = 0;
+            break;
+        case 0x83u: { /* Sony EE SDK kpatch kernel-RAM signature probe (SetSyscall 0x83) */
+            /* Return synthetic kseg0 addresses separated by 0xA4 (524 - 360) so EE SDK's
+             * kernel-patch scan terminates immediately on HLE BIOSes without kernel RAM. */
+            static uint32_t kpatch_probe_idx = 0;
+            ret = (int64_t)((kpatch_probe_idx++ & 1u) ? (0x80001000u + 360u) : (0x80001000u + 524u));
+            break;
+        }
+        case 0x77u: { /* sceSifSetDma(SifDmaTransfer *sdd, int len) */
+            ret = 1; /* Completed transfer ID */
+            break;
+        }
+        case 0x76u: /* sceSifDmaStat(id) -> -1 means transfer complete */
+            ret = -1;
+            break;
+        case 0x79u: /* sceSifSetReg(reg, val) */
+            if (a0 < 32u) g_sif_regs[a0] = a1;
+            ret = 1;
+            break;
+        case 0x7Au: /* sceSifGetReg(reg) */
+            ret = (a0 < 32u) ? (int64_t)g_sif_regs[a0] : 0;
+            break;
+        case 0x7Fu: /* GetMemorySize() -> 32 MB */
+            ret = (int64_t)ps2cell_ee_ram_size();
+            break;
+        default:
+            (void)a2;
+            (void)a3;
+            ret = 0;
+            break;
+    }
+
+    ctx->r[2] = (uint64_t)ret;
+}
+
+/* ---------------- Real-PS3 & QEMU PPU Recompilation Microbenchmark ----------------
+ * Directly measures the Section 9 open question from STATIC_RECOMP_FEASIBILITY.md:
+ *   Variant A: Memory-backed ctx->r[] struct + forward LE byte-swapped RAM (PS2Recomp style)
+ *   Variant B: C-local registers + forward LE byte-swapped RAM (lwbrx/stwbrx)
+ *   Variant C: C-local registers + fully byte-reversed EE RAM (native BE float loads, zero LHS)
+ * Workload: Mixed integer + single-precision float vector transform & memory read/write loop
+ * (representative of hot PS2 EE game logic / physics / matrix traversal). */
+
+static __attribute__((noinline)) uint32_t bench_ctx_le(ps2_cpu_t *ctx, uint8_t *mem, uint32_t n) {
+    ctx->r[4] = 0x00010000u; /* src array */
+    ctx->r[5] = 0x00014000u; /* dst array */
+    ctx->r[6] = n;
+    ctx->r[7] = 0;
+    ctx->f[20] = 1.0001f;
+    ctx->f[21] = 0.25f;
+    for (uint32_t it = 0; it < ctx->r[6]; ++it) {
+        uint32_t base_s = (uint32_t)ctx->r[4] + ((it & 255u) << 4);
+        uint32_t base_d = (uint32_t)ctx->r[5] + ((it & 255u) << 4);
+        uint32_t bits0 = ps2_raw_rd32_le(mem + base_s + 0u);
+        uint32_t bits1 = ps2_raw_rd32_le(mem + base_s + 4u);
+        uint32_t bits2 = ps2_raw_rd32_le(mem + base_s + 8u);
+        uint32_t tag   = ps2_raw_rd32_le(mem + base_s + 12u);
+        memcpy(&ctx->f[0], &bits0, 4);
+        memcpy(&ctx->f[1], &bits1, 4);
+        memcpy(&ctx->f[2], &bits2, 4);
+        ctx->f[3] = ctx->f[0] * ctx->f[20] + ctx->f[1] * ctx->f[21] + ctx->f[2];
+        ctx->r[8] = (tag ^ 0x9E3779B9u) + (uint32_t)ctx->r[7];
+        ctx->r[7] = (ctx->r[8] << 5) ^ (ctx->r[8] >> 3);
+        uint32_t out_bits;
+        memcpy(&out_bits, &ctx->f[3], 4);
+        ps2_raw_wr32_le(mem + base_d + 0u, out_bits);
+        ps2_raw_wr32_le(mem + base_d + 4u, (uint32_t)ctx->r[7]);
+    }
+    return (uint32_t)ctx->r[7] ^ ps2_raw_rd32_le(mem + 0x00014000u);
+}
+
+static __attribute__((noinline)) uint32_t bench_local_le(ps2_cpu_t *ctx, uint8_t *mem, uint32_t n) {
+    uint32_t r4 = 0x00010000u;
+    uint32_t r5 = 0x00014000u;
+    uint32_t r7 = 0;
+    float    f20 = 1.0001f;
+    float    f21 = 0.25f;
+    for (uint32_t it = 0; it < n; ++it) {
+        uint32_t base_s = r4 + ((it & 255u) << 4);
+        uint32_t base_d = r5 + ((it & 255u) << 4);
+        uint32_t bits0 = ps2_raw_rd32_le(mem + base_s + 0u);
+        uint32_t bits1 = ps2_raw_rd32_le(mem + base_s + 4u);
+        uint32_t bits2 = ps2_raw_rd32_le(mem + base_s + 8u);
+        uint32_t tag   = ps2_raw_rd32_le(mem + base_s + 12u);
+        float f0, f1, f2;
+        memcpy(&f0, &bits0, 4);
+        memcpy(&f1, &bits1, 4);
+        memcpy(&f2, &bits2, 4);
+        float f3 = f0 * f20 + f1 * f21 + f2;
+        uint32_t r8 = (tag ^ 0x9E3779B9u) + r7;
+        r7 = (r8 << 5) ^ (r8 >> 3);
+        uint32_t out_bits;
+        memcpy(&out_bits, &f3, 4);
+        ps2_raw_wr32_le(mem + base_d + 0u, out_bits);
+        ps2_raw_wr32_le(mem + base_d + 4u, r7);
+    }
+    ctx->r[7] = r7;
+    return r7 ^ ps2_raw_rd32_le(mem + 0x00014000u);
+}
+
+static __attribute__((noinline)) uint32_t bench_local_rev(ps2_cpu_t *ctx, uint8_t *top, uint32_t n) {
+    uint32_t r4 = 0x00010000u;
+    uint32_t r5 = 0x00014000u;
+    uint32_t r7 = 0;
+    float    f20 = 1.0001f;
+    float    f21 = 0.25f;
+    for (uint32_t it = 0; it < n; ++it) {
+        uint32_t base_s = r4 + ((it & 255u) << 4);
+        uint32_t base_d = r5 + ((it & 255u) << 4);
+        float    f0  = ps2_rev_rdf32(top, base_s + 0u);
+        float    f1  = ps2_rev_rdf32(top, base_s + 4u);
+        float    f2  = ps2_rev_rdf32(top, base_s + 8u);
+        uint32_t tag = ps2_rev_rd32(top,  base_s + 12u);
+        float f3 = f0 * f20 + f1 * f21 + f2;
+        uint32_t r8 = (tag ^ 0x9E3779B9u) + r7;
+        r7 = (r8 << 5) ^ (r8 >> 3);
+        ps2_rev_wrf32(top, base_d + 0u, f3);
+        ps2_rev_wr32(top,  base_d + 4u, r7);
+    }
+    ctx->r[7] = r7;
+    return r7 ^ ps2_rev_rd32(top, 0x00014000u);
+}
+
+void ps2cell_recomp_run_microbench(uint32_t iterations, ps2_recomp_bench_result_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    uint8_t *mem = ps2cell_ee_ram_base();
+    if (!mem || ps2cell_ee_ram_size() < 0x00040000u) return;
+
+    ps2_cpu_t cpu;
+    memset(&cpu, 0, sizeof(cpu));
+
+    /* Seed 256 16-byte elements identically in forward LE memory */
+    for (uint32_t i = 0; i < 256u; ++i) {
+        float x = (float)(i + 1) * 0.5f;
+        float y = (float)(i + 2) * 0.25f;
+        float z = (float)(i + 3) * 0.125f;
+        uint32_t bx, by, bz;
+        memcpy(&bx, &x, 4); memcpy(&by, &y, 4); memcpy(&bz, &z, 4);
+        ps2_raw_wr32_le(mem + 0x00010000u + i * 16u + 0u,  bx);
+        ps2_raw_wr32_le(mem + 0x00010000u + i * 16u + 4u,  by);
+        ps2_raw_wr32_le(mem + 0x00010000u + i * 16u + 8u,  bz);
+        ps2_raw_wr32_le(mem + 0x00010000u + i * 16u + 12u, i * 2654435761u);
+    }
+
+    uint64_t t0 = ps2cell_ticks();
+    out->checksum_ctx_le = bench_ctx_le(&cpu, mem, iterations);
+    uint64_t t1 = ps2cell_ticks();
+    out->ticks_ctx_le = t1 - t0;
+
+    t0 = ps2cell_ticks();
+    out->checksum_local_le = bench_local_le(&cpu, mem, iterations);
+    t1 = ps2cell_ticks();
+    out->ticks_local_le = t1 - t0;
+
+    /* Populate identical data in byte-reversed region (top = mem + 0x00040000) */
+    uint8_t *rev_top = mem + 0x00040000u;
+    for (uint32_t i = 0; i < 256u; ++i) {
+        ps2_rev_wrf32(rev_top, 0x00010000u + i * 16u + 0u,  (float)(i + 1) * 0.5f);
+        ps2_rev_wrf32(rev_top, 0x00010000u + i * 16u + 4u,  (float)(i + 2) * 0.25f);
+        ps2_rev_wrf32(rev_top, 0x00010000u + i * 16u + 8u,  (float)(i + 3) * 0.125f);
+        ps2_rev_wr32(rev_top,  0x00010000u + i * 16u + 12u, i * 2654435761u);
+    }
+
+    t0 = ps2cell_ticks();
+    out->checksum_local_rev = bench_local_rev(&cpu, rev_top, iterations);
+    t1 = ps2cell_ticks();
+    out->ticks_local_rev = t1 - t0;
+}

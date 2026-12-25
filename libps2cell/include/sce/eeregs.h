@@ -33,6 +33,20 @@ void     ps2cell_timer_put_comp(int timer_id, uint32_t val);
 #define DGET_T1_COMP()     ps2cell_timer_get_comp(1)
 #define DPUT_T1_COMP(v)    ps2cell_timer_put_comp(1, (uint32_t)(v))
 
+#define DGET_T2_COUNT()    ps2cell_timer_get_count(2)
+#define DPUT_T2_COUNT(v)   ps2cell_timer_put_count(2, (uint32_t)(v))
+#define DGET_T2_MODE()     ps2cell_timer_get_mode(2)
+#define DPUT_T2_MODE(v)    ps2cell_timer_put_mode(2, (uint32_t)(v))
+#define DGET_T2_COMP()     ps2cell_timer_get_comp(2)
+#define DPUT_T2_COMP(v)    ps2cell_timer_put_comp(2, (uint32_t)(v))
+
+#define DGET_T3_COUNT()    ps2cell_timer_get_count(3)
+#define DPUT_T3_COUNT(v)   ps2cell_timer_put_count(3, (uint32_t)(v))
+#define DGET_T3_MODE()     ps2cell_timer_get_mode(3)
+#define DPUT_T3_MODE(v)    ps2cell_timer_put_mode(3, (uint32_t)(v))
+#define DGET_T3_COMP()     ps2cell_timer_get_comp(3)
+#define DPUT_T3_COMP(v)    ps2cell_timer_put_comp(3, (uint32_t)(v))
+
 /* T_MODE bit masks */
 #define T_MODE_CLKS_M      0x0003u
 #define T_MODE_GATE_M      0x0004u

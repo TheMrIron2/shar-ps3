@@ -7,6 +7,7 @@
 #include "ps2cell/iop_rpc.h"
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
+#include "ps2cell/recomp.h"
 #include "ps2cell/rsxcmd.h"
 #include "ps2cell/spu2.h"
 #include "ps2cell/spu2_shared.h"
@@ -552,6 +553,115 @@ static void test_ps2_gfx_pipeline(void) {
     ps2cell_gfx_shutdown();
 }
 
+static uint32_t g_recomp_hook_hits = 0;
+
+static void recomp_sample_fn(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    ctx->r[2] = ctx->r[4] + 10u;
+}
+
+static void recomp_sample_hook(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)mem;
+    g_recomp_hook_hits++;
+    ctx->r[2] = ctx->r[4] + 99u;
+}
+
+static void test_tier1b_recomp_layer(void) {
+    CHECK(ps2cell_recomp_init(0x00100000u, 0x00400000u) == 0,
+          "Tier 1B recomp_init allocates direct-indexed dispatch table");
+
+    uint8_t *mem = ps2cell_ee_ram_base();
+    ps2_cpu_t cpu;
+    ps2cell_recomp_cpu_reset(&cpu, 0x00100008u, 0x01FFF000u, 0x004AD500u);
+
+    /* 1. Direct/indirect dispatch + native address hook precedence */
+    CHECK(ps2cell_recomp_register_fn(0x00100100u, recomp_sample_fn) == 0,
+          "Tier 1B register recompiled function at 0x00100100");
+    cpu.r[4] = 5u;
+    ps2cell_recomp_call(&cpu, mem, 0x00100100u);
+    CHECK(cpu.r[2] == 15u, "Tier 1B indirect call dispatches recompiled function");
+
+    CHECK(ps2cell_recomp_register_hook(0x00100100u, recomp_sample_hook) == 0,
+          "Tier 1B register native hook overrides guest address");
+    /* Re-registering regular fn must NOT clobber installed native hook */
+    ps2cell_recomp_register_fn(0x00100100u, recomp_sample_fn);
+    cpu.r[4] = 5u;
+    ps2cell_recomp_call(&cpu, mem, 0x00100100u);
+    CHECK(cpu.r[2] == 104u && g_recomp_hook_hits == 1u,
+          "Tier 1B native hook takes precedence over recompiled function");
+
+    /* 2. EE BIOS Syscall Dispatcher */
+    ps2cell_recomp_syscall(&cpu, mem, 0x7Fu); /* GetMemorySize */
+    CHECK(cpu.r[2] == PS2_EE_RAM_SIZE_DEFAULT, "Tier 1B syscall 0x7F GetMemorySize == 32 MB");
+
+    ps2cell_recomp_syscall(&cpu, mem, 0x7Au); /* sceSifGetReg(0) */
+    cpu.r[4] = 4u;
+    ps2cell_recomp_syscall(&cpu, mem, 0x7Au); /* sceSifGetReg(4=SMFLAG) */
+    CHECK(cpu.r[2] == 0x00060000u, "Tier 1B syscall 0x7A SifGetReg(SMFLAG) reports IOP ready");
+
+    /* CreateSema / SignalSema / PollSema via guest EE RAM struct */
+    ps2_ee_wr32(mem, 0x00050000u + 4u, 0u); /* initCount = 0 */
+    ps2_ee_wr32(mem, 0x00050000u + 8u, 4u); /* maxCount  = 4 */
+    cpu.r[4] = 0x00050000u;
+    ps2cell_recomp_syscall(&cpu, mem, 0x40u); /* CreateSema */
+    int32_t sid = (int32_t)cpu.r[2];
+    CHECK(sid > 0, "Tier 1B syscall 0x40 CreateSema creates EE semaphore from guest RAM");
+    cpu.r[4] = (uint32_t)sid;
+    ps2cell_recomp_syscall(&cpu, mem, 0x42u); /* SignalSema */
+    cpu.r[4] = (uint32_t)sid;
+    ps2cell_recomp_syscall(&cpu, mem, 0x45u); /* PollSema */
+    CHECK((int32_t)cpu.r[2] == sid, "Tier 1B syscall 0x42/0x45 SignalSema+PollSema round-trip");
+    cpu.r[4] = (uint32_t)sid;
+    ps2cell_recomp_syscall(&cpu, mem, 0x41u); /* DeleteSema */
+
+    /* 3. Hardware MMIO: Scratchpad DMA (toSPR/fromSPR) & GS_CSR VSync toggle */
+    ps2_ee_wr32(mem, 0x00060000u, 0xCAFEBABEu);
+    ps2_ee_wr32(mem, 0x00060004u, 0x12345678u);
+    ps2_ee_wr32(mem, 0x1000D410u, 0x00060000u); /* D9_MADR (toSPR) */
+    ps2_ee_wr32(mem, 0x1000D420u, 1u);          /* D9_QWC = 1 qw */
+    ps2_ee_wr32(mem, 0x1000D480u, 0x00000100u); /* D9_SADR = 0x100 */
+    ps2_ee_wr32(mem, 0x1000D400u, 0x00000100u); /* D9_CHCR STR=1 */
+    CHECK(ps2_ee_rd32(mem, 0x70000100u) == 0xCAFEBABEu &&
+          ps2_ee_rd32(mem, 0x70000104u) == 0x12345678u,
+          "Tier 1B MMIO DMAC Ch9 (toSPR) transfers EE RAM into 0x70000000 Scratchpad");
+
+    uint64_t csr0 = ps2_ee_rd64(mem, 0x12001000u);
+    uint64_t csr1 = ps2_ee_rd64(mem, 0x12001000u);
+    CHECK(((csr0 ^ csr1) & (1ULL << 13)) != 0ULL,
+          "Tier 1B MMIO GS_CSR (0x12001000) toggles FIELD bit for VSync loops");
+
+    /* 4. PPU Register & Memory Model Microbenchmark checksum equivalence */
+    ps2_recomp_bench_result_t br;
+    ps2cell_recomp_run_microbench(50000u, &br);
+    CHECK(br.checksum_ctx_le == br.checksum_local_le &&
+          br.checksum_local_le == br.checksum_local_rev &&
+          br.checksum_ctx_le != 0u,
+          "Tier 1B PPU microbench (ctx-LE / local-LE / local-REV) produces bit-exact checksums");
+
+    /* 5. Load retail SLUS_206.24 ELF directly from ISO into EE RAM (if present) */
+    const char *iso = "reference/Simpsons, The - Hit & Run (USA).iso";
+    if (ps2cell_cdvd_mount_iso(iso) == 0) {
+        ps2cell_cd_file_t f;
+        if (ps2cell_cdvd_search_file(&f, "\\SLUS_206.24;1") == 1) {
+            uint8_t *elf_buf = (uint8_t *)malloc(f.size);
+            if (elf_buf && ps2cell_cdvd_read_file_range(&f, 0, elf_buf, f.size) == (int64_t)f.size) {
+                uint32_t entry = 0, end_va = 0;
+                int lr = ps2cell_recomp_load_elf(elf_buf, f.size, &entry, &end_va);
+                CHECK(lr == 0 && entry == 0x00100008u && end_va == 0x005253ECu,
+                      "Tier 1B ELF loader loads retail SLUS_206.24 (entry=0x00100008, end=0x005253EC)");
+                /* Verify entry instruction at 0x00100008 is a valid non-zero MIPS opcode */
+                uint32_t insn0 = ps2_ee_rd32(mem, 0x00100008u);
+                CHECK(insn0 != 0u && insn0 != 0xFFFFFFFFu,
+                      "Tier 1B EE RAM at 0x00100008 holds live SLUS_206.24 MIPS entry instruction");
+            }
+            free(elf_buf);
+        }
+        ps2cell_cdvd_unmount();
+    }
+
+    ps2cell_recomp_shutdown();
+}
+
 int main(void) {
     ps2cell_config_t cfg = {
         .mode           = PS2CELL_MODE_TIER1_UNIVERSAL,
@@ -571,6 +681,7 @@ int main(void) {
     test_iop_rpc();
     test_eekernel_and_mc();
     test_ps2_gfx_pipeline();
+    test_tier1b_recomp_layer();
     test_spu2_vag_synthetic();
     test_shar_iso_and_real_vag();
 

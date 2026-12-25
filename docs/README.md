@@ -11,6 +11,8 @@
 | **[README.md](./README.md)** *(this document)* | Vision, executive summary, critical repository prerequisite (`game/libs/`), Track A vs. Track B strategy, and architectural comparison (`fzgx-ps3` vs. `ps2_netemu` vs. `libps2cell`). |
 | **[PS2_TO_PS3_PLATFORM_LAYER.md](./PS2_TO_PS3_PLATFORM_LAYER.md)** | Full systems specification of the reusable **`libps2cell`** library: Cell PPU + 6-SPE + RSX architecture, EE kernel/memory/endianness, VU0/VMX, DMAC/VIF1/VU1/GIF/GS→RSX pipeline, NV40 GS shader synthesis, 48-voice SPE SPU2 audio, SPE IPU MPEG-2, IOP SIF RPC bridge, storage, DualShock 3 input, and saves. |
 | **[SHAR_PORT_PLAN.md](./SHAR_PORT_PLAN.md)** | Concrete engineering plan for *The Simpsons: Hit & Run* (`SLUS_206.24`): forensic findings from all 1,256 source files and the retail PS2 ISO, C++98/LP64/big-endian modernization checklist, Two-Stage rendering (Tier 1 universal proof → Tier 2 native PDDI-RSX fast-path), 60 FPS & 1080p showcase enhancements, memory map, and 16.67 ms frame budget. |
+| **[STATIC_RECOMP_FEASIBILITY.md](./STATIC_RECOMP_FEASIBILITY.md)** | Independent desk study + measured real-PS3 Cell PPU hardware benchmarks (`6.81×` byte-reversed EE RAM speedup) assessing `libps2cell` as a backend for PS2 static recompilation on PS3. |
+| **[PSL1GHT.md](./PSL1GHT.md)** | Hardening log and upstream patch tracker (`upstream/psl1ght/`, `upstream/ps3toolchain/`) documenting real-PS3 RSX/Cell/GCC/PSL1GHT bugs, header traps, and hardware proofs. |
 | **[TOOLCHAIN_AND_VERIFICATION.md](./TOOLCHAIN_AND_VERIFICATION.md)** | Dockerized open-source PSL1GHT/GCC 13.2.0 toolchain, critical upstream PSL1GHT/ps3dev bug fixes inherited from `fzgx-ps3`, host-first deterministic QEMU/software-RSX/VU1/SPU2 verification suite, PGO workflow, real-PS3 telemetry/profiling, risk register, and phased P0–P9 roadmap. |
 
 ---
@@ -49,9 +51,9 @@ Rather than blocking architecture on `game/libs/`, **`libps2cell` is deliberatel
 - **Track A (Primary — Full Native Source Port, once `reference/SHAR/game/libs/` is supplied)**:
   1. Compile the full PS2 C++ codebase (`game/code/` + `game/libs/`, including PS2 PDDI, `radcore`, `radsound`, `radmovie`, `radmath`) natively with PSL1GHT `ppu-g++` against **`libps2cell` (Tier 1)**. This validates `libps2cell` end-to-end on real PS2 game + middleware code (VU1 microcode, VIF1 chains, GS registers, SPU2 VAG, IPU MPEG-2, IOP SIF RPC).
   2. Layer **Tier 2 Native Fast-Path Hooks** (PDDI-RSX native renderer, RSX hardware occlusion queries for lens flares, SPE `P3DZ` decompression, optional offline native asset packs) to maximize 1080p60 + MLAA/MSAA headroom.
-- **Track B (Alternative / Ecosystem Proof — Static Binary Recompilation via `PS2Recomp`, if `game/libs/` cannot be obtained)**:
-  - Statically recompile `SLUS_206.24` (MIPS R5900 ELF, 3.88 MB) to C/C++ via `PS2Recomp`, compile with `ppu-g++`/`ppu-gcc`, and link directly against **`libps2cell` (Tier 1)** using its flat 32 MB EE RAM arena, VU1-to-SPU lifter, GIF/GS→RSX translator, SPU2 SPE synth, and `RADSOUND.IRX` HLE RPC bridge.
-  - Because `libps2cell` owns the exact EE/VIF/VU1/GIF/GS/SPU2/IPU/IOP boundary, **Track B reuses ~90% of the exact same `libps2cell` codebase** — proving the library works both for source/decomp ports *and* binary recompilation ports across the entire PS2 catalog.
+- **Track B (Ecosystem Goal — Static Binary Recompilation on `libps2cell`)**:
+  - A statically recompiled PS2 ELF has Sony's EE SDK statically linked inside it, so it does **not** enter through `include/sce/` C headers. Instead, it requires a **second, lower entry layer** (EE `syscall` dispatcher, `0x10000000`–`0x12001000` MMIO decoder, guest interrupt/alarm trampoline, SIF DMA/signature hooks, and a Cell-friendly PPU recompiler emitting C-local registers rather than a `ctx->` struct) feeding into the exact same **`libps2cell` core engines** (DMAC/VIF1, AOT-lifted VU1, GIF/GS→RSX, SPU2, IPU, CDVD, MC, fibers) plus generic address-based function hooks.
+  - See **[STATIC_RECOMP_FEASIBILITY.md](./STATIC_RECOMP_FEASIBILITY.md)** for the full boundary analysis, Cell PPU performance estimates, and what must be built to support static recompilations cleanly alongside source/decomp ports.
 
 *(See [SHAR_PORT_PLAN.md §2](./SHAR_PORT_PLAN.md#2-resolving-missing-gameslibs-track-a-vs-track-b) for the full library dependency breakdown.)*
 

@@ -1,0 +1,29 @@
+From: shar-ps3 / libps2cell <upstream>
+Subject: [PATCH] gcm_sys.h: fix inverted gcmGetFlipStatus / gcmResetFlipStatus documentation
+
+gcmGetFlipStatus() returns 0 once a flip has completed and nonzero (1) while a
+flip is still pending. gcmResetFlipStatus() arms the flag to nonzero (1) before
+enqueueing gcmSetFlip(). The previous Doxygen comment stated the opposite.
+
+--- a/ppu/include/rsx/gcm_sys.h
++++ b/ppu/include/rsx/gcm_sys.h
+@@ -1172,9 +1172,9 @@
+ /*! \brief Gets the flip status.
+ 
+ Once a flip occurred, querying for a subsequent flip requires the flip status
+-to be reset using \ref gcmResetFlipStatus.
+-\return zero if no flip occured, nonzero otherwise.
++to be armed (set nonzero) using \ref gcmResetFlipStatus before \ref gcmSetFlip.
++\return zero if the pending flip has completed, nonzero while a flip is pending.
+ */
+ u32 gcmGetFlipStatus();
+ 
+@@ -1210,7 +1210,7 @@
+ */
+ u32* gcmGetLabelAddress(const u8 index);
+ 
+-/*! \brief Reset the flip status. */
++/*! \brief Arm the flip status (sets status nonzero before calling \ref gcmSetFlip). */
+ void gcmResetFlipStatus();
+ 
+ /*! \brief Set flip mode.

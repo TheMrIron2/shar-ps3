@@ -72,7 +72,9 @@ LIB_CORE_SRCS := \
 	libps2cell/src/gfx/dmac_vif.c \
 	libps2cell/src/gfx/vu1_exec.c \
 	libps2cell/src/gfx/gif_gs.c \
-	libps2cell/src/gfx/rsx_backend.c
+	libps2cell/src/gfx/rsx_backend.c \
+	libps2cell/src/recomp/recomp_mmio.c \
+	libps2cell/src/recomp/recomp_runtime.c
 
 LIB_HOST_SRCS := $(LIB_CORE_SRCS) libps2cell/src/platform/ps2cell_host.c
 LIB_PS3_SRCS  := $(LIB_CORE_SRCS) libps2cell/src/platform/ps2cell_ps3.c
@@ -104,9 +106,44 @@ SMOKE_ELF     := $(PS3_DIR)/ps2cell_smoke.elf
 SMOKE_SELF    := $(PS3_DIR)/ps2cell_smoke.self
 SMOKE_PKG     := $(PS3_DIR)/ps2cell_smoke.pkg
 
-.PHONY: all host-test ps3 spu clean check-shar stage-shar ftech-radmath ftech-radcore
+.PHONY: all host-test ps3 spu clean check-shar stage-shar ftech-radmath ftech-radcore recomp-gen recomp-host recomp-ps3
 
 all: host-test ps3
+
+# ---------------------------------------------------------------------------
+# Tier 1B Static Recompilation Targets (clean-room recompiler -> gitignored build/recomp/)
+# ---------------------------------------------------------------------------
+RECOMP_ISO    ?= reference/Simpsons, The - Hit & Run (USA).iso
+RECOMP_ELF    ?= SLUS_206.24
+RECOMP_DIR    := $(BUILD_DIR)/recomp/shar
+RECOMP_CHUNKS := 32
+
+recomp-gen:
+	python3 tools/ps2recomp_cell/ps2recomp.py --iso "$(RECOMP_ISO)" --elf "$(RECOMP_ELF)" --out "$(RECOMP_DIR)" --chunks $(RECOMP_CHUNKS)
+
+RECOMP_SRCS       := $(wildcard $(RECOMP_DIR)/recomp_chunk_*.c) $(RECOMP_DIR)/recomp_table.c
+RECOMP_HOST_OBJS  := $(patsubst %.c,$(HOST_DIR)/%.o,$(RECOMP_SRCS))
+RECOMP_PS3_OBJS   := $(patsubst %.c,$(PS3_DIR)/%.o,$(RECOMP_SRCS))
+RECOMP_CFLAGS     := -O1 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR)
+
+$(HOST_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(RECOMP_CFLAGS) -DPS2CELL_HOST=1 -c $< -o $@
+
+$(PS3_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(PPU_CC) -mcpu=cell -mhard-float -ffunction-sections -fdata-sections $(RECOMP_CFLAGS) -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -c $< -o $@
+
+recomp-host: $(HOST_OBJS) $(RECOMP_HOST_OBJS) src/recomp_main.c
+	$(HOST_CC) $(HOST_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c $(HOST_OBJS) $(RECOMP_HOST_OBJS) -lpthread -lm -o $(HOST_DIR)/shar_recomp_host
+	@echo "=== Built PPC64 QEMU Recomp Host Binary: $(HOST_DIR)/shar_recomp_host ==="
+
+recomp-ps3: $(LIBPS2CELL_A) $(RECOMP_PS3_OBJS) src/recomp_main.c
+	$(PPU_CC) $(PPU_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c $(RECOMP_PS3_OBJS) $(LIBPS2CELL_A) $(PPU_LDFLAGS) $(PPU_LIBS) -o $(PS3_DIR)/shar_recomp.elf
+	$(SPRXLINKER) $(PS3_DIR)/shar_recomp.elf
+	$(PPU_STRIP) -o $(PS3_DIR)/shar_recomp.strip.elf $(PS3_DIR)/shar_recomp.elf
+	$(MAKE_SELF) $(PS3_DIR)/shar_recomp.strip.elf $(PS3_DIR)/shar_recomp.self
+	@echo "=== Built PS3 Recomp CEX SELF: $(PS3_DIR)/shar_recomp.self ==="
 
 # ---------------------------------------------------------------------------
 # Track A SHAR staging & Radical FTech library cross-builds (ppu-g++ LP64)
