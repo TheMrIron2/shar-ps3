@@ -215,6 +215,7 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
         return 0;
     }
     if (!g_pad_press_set[port]) {
+        ioPadSetPortSetting(port, PAD_SETTINGS_PRESS_ON);
         ioPadSetPressMode(port, 1);
         g_pad_press_set[port] = true;
     }
@@ -245,19 +246,19 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     rdata[5] = (uint8_t)pd.ANA_R_V;
     rdata[6] = (uint8_t)pd.ANA_L_H;
     rdata[7] = (uint8_t)pd.ANA_L_V;
-    /* DualShock 2 analog pressure bytes (8..19) mapped natively from DualShock 3 */
-    rdata[8]  = (uint8_t)pd.PRE_RIGHT;
-    rdata[9]  = (uint8_t)pd.PRE_LEFT;
-    rdata[10] = (uint8_t)pd.PRE_UP;
-    rdata[11] = (uint8_t)pd.PRE_DOWN;
-    rdata[12] = (uint8_t)pd.PRE_TRIANGLE;
-    rdata[13] = (uint8_t)pd.PRE_CIRCLE;
-    rdata[14] = (uint8_t)pd.PRE_CROSS;
-    rdata[15] = (uint8_t)pd.PRE_SQUARE;
-    rdata[16] = (uint8_t)pd.PRE_L1;
-    rdata[17] = (uint8_t)pd.PRE_R1;
-    rdata[18] = (uint8_t)pd.PRE_L2;
-    rdata[19] = (uint8_t)pd.PRE_R2;
+    /* DualShock 2 analog pressure bytes (8..19), with digital fallback for non-pressure pads */
+    rdata[8]  = pd.PRE_RIGHT    ? (uint8_t)pd.PRE_RIGHT    : (pd.BTN_RIGHT    ? 0xFFu : 0x00u);
+    rdata[9]  = pd.PRE_LEFT     ? (uint8_t)pd.PRE_LEFT     : (pd.BTN_LEFT     ? 0xFFu : 0x00u);
+    rdata[10] = pd.PRE_UP       ? (uint8_t)pd.PRE_UP       : (pd.BTN_UP       ? 0xFFu : 0x00u);
+    rdata[11] = pd.PRE_DOWN     ? (uint8_t)pd.PRE_DOWN     : (pd.BTN_DOWN     ? 0xFFu : 0x00u);
+    rdata[12] = pd.PRE_TRIANGLE ? (uint8_t)pd.PRE_TRIANGLE : (pd.BTN_TRIANGLE ? 0xFFu : 0x00u);
+    rdata[13] = pd.PRE_CIRCLE   ? (uint8_t)pd.PRE_CIRCLE   : (pd.BTN_CIRCLE   ? 0xFFu : 0x00u);
+    rdata[14] = pd.PRE_CROSS    ? (uint8_t)pd.PRE_CROSS    : (pd.BTN_CROSS    ? 0xFFu : 0x00u);
+    rdata[15] = pd.PRE_SQUARE   ? (uint8_t)pd.PRE_SQUARE   : (pd.BTN_SQUARE   ? 0xFFu : 0x00u);
+    rdata[16] = pd.PRE_L1       ? (uint8_t)pd.PRE_L1       : (pd.BTN_L1       ? 0xFFu : 0x00u);
+    rdata[17] = pd.PRE_R1       ? (uint8_t)pd.PRE_R1       : (pd.BTN_R1       ? 0xFFu : 0x00u);
+    rdata[18] = pd.PRE_L2       ? (uint8_t)pd.PRE_L2       : (pd.BTN_L2       ? 0xFFu : 0x00u);
+    rdata[19] = pd.PRE_R2       ? (uint8_t)pd.PRE_R2       : (pd.BTN_R2       ? 0xFFu : 0x00u);
     return 32;
 }
 

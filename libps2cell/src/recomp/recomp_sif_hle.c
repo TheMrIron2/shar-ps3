@@ -308,16 +308,28 @@ static void pad_write_dma_state(uint32_t port, uint32_t slot, uint32_t dma_ea) {
         pad_frame[6] = 0x7Fu; /* LX center */
         pad_frame[7] = 0x7Fu; /* LY center */
     }
+    if (connected) {
+        /* Exact Sony PADMAN v4.0 (libpad v2.5) 128-byte padDmaBuffer layout */
+        pad_frame[0x30u] = 1u; pad_frame[0x31u] = 1u; pad_frame[0x32u] = 1u; pad_frame[0x33u] = 1u; /* actData[0] */
+        pad_frame[0x34u] = 1u; pad_frame[0x35u] = 1u; pad_frame[0x36u] = 1u; pad_frame[0x37u] = 1u; /* actData[1] */
+        pad_frame[0x50u] = 4u; pad_frame[0x51u] = 0u; /* modeTable[0] = Digital */
+        pad_frame[0x52u] = 7u; pad_frame[0x53u] = 0u; /* modeTable[1] = DualShock 2 */
+        pad_frame[0x79u] = 0xFFu;           /* buttonInfo[0..3] = 0x0003FFFF (pressure supported) */
+        pad_frame[0x7Au] = 0xFFu;
+        pad_frame[0x7Bu] = 0x03u;
+        pad_frame[0x7Cu] = 0x00u;
+    }
     ps2_wr_le32(pad_frame + 0x58u, g_pad_frame_seq);   /* frame */
     ps2_wr_le32(pad_frame + 0x60u, 32u);               /* length = 32 bytes */
-    pad_frame[0x64u] = connected ? 0x79u : 0x00u;      /* modeCurId */
-    pad_frame[0x66u] = connected ? 1u : 0u;            /* modeConfig */
-    pad_frame[0x6Cu] = connected ? 1u : 0u;            /* modeCurOffs */
-    pad_frame[0x6Eu] = connected ? 2u : 0u;            /* nrOfModes */
-    pad_frame[0x6Fu] = connected ? 2u : 0u;            /* nrOfActuators */
-    pad_frame[0x70u] = connected ? 6u : 0u;            /* state: 6=Stable, 0=Discon */
+    pad_frame[0x64u] = connected ? 2u    : 0u;         /* modeConfig (>=2: DS2 configured) */
+    pad_frame[0x65u] = connected ? 0x79u : 0x00u;      /* modeCurId (>>4 == 7: DualShock 2) */
+    pad_frame[0x66u] = connected ? 2u    : 0u;         /* model (>=2: DualShock 2) */
+    pad_frame[0x68u] = connected ? 2u    : 0u;         /* nrOfModes */
+    pad_frame[0x69u] = connected ? 1u    : 0u;         /* modeCurOffs (index 1 -> 7) */
+    pad_frame[0x6Au] = connected ? 2u    : 0u;         /* nrOfActuators */
+    pad_frame[0x70u] = connected ? 6u    : 0u;         /* state: 6=Stable, 0=Discon */
     pad_frame[0x71u] = 0u;                             /* reqState: 0=Complete */
-    pad_frame[0x72u] = connected ? 1u : 0u;            /* ok */
+    pad_frame[0x72u] = connected ? 1u    : 0u;         /* ok */
 
     uint8_t *mem = ps2cell_ee_ram_base();
 #if PS2CELL_RECOMP_REV_MEM
@@ -341,14 +353,20 @@ void ps2cell_hle_pad_poll_frame(void) {
 static int hle_rpc_padman(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
                           void *recv_buf, int recv_size, void *user) {
     (void)fno; (void)user;
-    if ((sid == SIF_SID_PADMAN_0 || sid == SIF_SID_PADMAN_1) && send_buf && send_size >= 24) {
-        uint32_t cmd    = ps2_rd_le32((const uint8_t *)send_buf + 0);
-        uint32_t port   = ps2_rd_le32((const uint8_t *)send_buf + 4);
-        uint32_t slot   = ps2_rd_le32((const uint8_t *)send_buf + 8);
-        uint32_t dma_ea = ps2_rd_le32((const uint8_t *)send_buf + 16);
-        if (cmd == 0x00000001u) {
+    uint32_t cmd = 0u, port = 0u, slot = 0u, dma_ea = 0u;
+    if ((sid == SIF_SID_PADMAN_0 || sid == SIF_SID_PADMAN_1) && send_buf && send_size >= 4) {
+        cmd = ps2_rd_le32((const uint8_t *)send_buf + 0);
+        if (send_size >= 12) {
+            port = ps2_rd_le32((const uint8_t *)send_buf + 4);
+            slot = ps2_rd_le32((const uint8_t *)send_buf + 8);
+        }
+        if (cmd == 0x00000001u && send_size >= 20) {
+            dma_ea = ps2_rd_le32((const uint8_t *)send_buf + 16);
             if (port < 2u && slot < 4u) {
                 g_pad_dma_ea[port][slot] = dma_ea;
+                if (port == 0u && slot == 0u) {
+                    ps2cell_log("ps2cell_sif_hle: PADMAN open(port=0, slot=0, dma=0x%08x)\n", dma_ea);
+                }
             }
             pad_write_dma_state(port, slot, dma_ea);
         } else if (cmd == 0x00000005u && port < 2u && slot == 0u && send_size >= 22) {
@@ -358,8 +376,23 @@ static int hle_rpc_padman(uint32_t sid, uint32_t fno, void *send_buf, int send_s
     }
     if (recv_buf && recv_size >= 4) {
         memset(recv_buf, 0, (size_t)recv_size);
-        ps2_wr_le32(recv_buf, 1u);
-        if (recv_size >= 16) ps2_wr_le32((uint8_t *)recv_buf + 12, 1u);
+        if (cmd == 18u) {
+            /* PAD_RPCCMD_GET_MODVER: libpad v2.5 requires (ver >> 8) == 4 */
+            ps2_wr_le32(recv_buf, 0x0400u);
+            if (recv_size >= 16) ps2_wr_le32((uint8_t *)recv_buf + 12, 0x0400u);
+        } else if (cmd == 1u) {
+            /* PAD_RPCCMD_OPEN: [12]=1 (ok), [20]=IOP actuator/state buffer address */
+            uint32_t iop_buf = 0x00020000u + ((port & 1u) * 4u + (slot & 3u)) * 256u;
+            ps2_wr_le32(recv_buf, 1u);
+            if (recv_size >= 16) ps2_wr_le32((uint8_t *)recv_buf + 12, 1u);
+            if (recv_size >= 24) ps2_wr_le32((uint8_t *)recv_buf + 20, iop_buf);
+        } else {
+            /* Standard PADMAN commands read status at +12, +16 (cmd 10), or +20 (cmd 6/8) */
+            ps2_wr_le32(recv_buf, 1u);
+            if (recv_size >= 16) ps2_wr_le32((uint8_t *)recv_buf + 12, 1u);
+            if (recv_size >= 20) ps2_wr_le32((uint8_t *)recv_buf + 16, 1u);
+            if (recv_size >= 24) ps2_wr_le32((uint8_t *)recv_buf + 20, 1u);
+        }
     }
     return 0;
 }
