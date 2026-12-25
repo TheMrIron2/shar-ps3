@@ -58,7 +58,11 @@ static void sif_unlock(void) { pthread_mutex_unlock(&g_sif_lock); }
 static uint32_t g_next_mod_id = 16u;
 static uint32_t g_iop_heap_ptr = 0x00100000u;
 static uint32_t g_rpc_log_count = 0u;
-static uint32_t g_pad_dma_ea[2] = { 0u, 0u };
+static uint32_t g_pad_dma_ea[2][4];
+#if defined(PS2CELL_PS3)
+static uint8_t  g_pad_last_raw[2][32];
+static int      g_pad_last_valid[2] = { 0, 0 };
+#endif
 static uint32_t g_pad_frame_seq = 1u;
 
 static void read_guest_cstr(const uint8_t *mem, uint32_t ea, char *out, size_t max_len) {
@@ -268,20 +272,29 @@ static int hle_rpc_cdvd_ncmd(uint32_t sid, uint32_t fno, void *send_buf, int sen
     return 0;
 }
 
-static void pad_write_dma_state(uint32_t port, uint32_t dma_ea) {
+static void pad_write_dma_state(uint32_t port, uint32_t slot, uint32_t dma_ea) {
     if (dma_ea < 0x00100000u || dma_ea >= ps2cell_ee_ram_size() - 256u) return;
     uint8_t pad_frame[128];
     memset(pad_frame, 0, sizeof(pad_frame));
 
-    int connected = (port == 0u);
+    int connected = (port == 0u && slot == 0u);
     int live = 0;
 #if defined(PS2CELL_PS3)
-    if (port < 2u) {
+    if (slot == 0u && port < 2u) {
         if (scePadGetState((int)port, 0) == scePadStateStable) {
             connected = 1;
-            live = (scePadRead((int)port, 0, pad_frame) > 0);
+            uint8_t raw[32];
+            if (scePadRead((int)port, 0, raw) > 0) {
+                memcpy(g_pad_last_raw[port], raw, 32u);
+                g_pad_last_valid[port] = 1;
+            }
+            if (g_pad_last_valid[port]) {
+                memcpy(pad_frame, g_pad_last_raw[port], 32u);
+                live = 1;
+            }
         } else {
             connected = (port == 0u);
+            g_pad_last_valid[port] = 0;
         }
     }
 #endif
@@ -317,8 +330,10 @@ static void pad_write_dma_state(uint32_t port, uint32_t dma_ea) {
 void ps2cell_hle_pad_poll_frame(void) {
     g_pad_frame_seq++;
     for (uint32_t p = 0; p < 2u; ++p) {
-        if (g_pad_dma_ea[p] != 0u) {
-            pad_write_dma_state(p, g_pad_dma_ea[p]);
+        for (uint32_t s = 0; s < 4u; ++s) {
+            if (g_pad_dma_ea[p][s] != 0u) {
+                pad_write_dma_state(p, s, g_pad_dma_ea[p][s]);
+            }
         }
     }
 }
@@ -331,10 +346,12 @@ static int hle_rpc_padman(uint32_t sid, uint32_t fno, void *send_buf, int send_s
         uint32_t port   = ps2_rd_le32((const uint8_t *)send_buf + 4);
         uint32_t slot   = ps2_rd_le32((const uint8_t *)send_buf + 8);
         uint32_t dma_ea = ps2_rd_le32((const uint8_t *)send_buf + 16);
-        if (cmd == 0x00000001u && slot == 0u && port < 2u) {
-            g_pad_dma_ea[port] = dma_ea;
-            pad_write_dma_state(port, dma_ea);
-        } else if (cmd == 0x00000005u && port < 2u && send_size >= 22) {
+        if (cmd == 0x00000001u) {
+            if (port < 2u && slot < 4u) {
+                g_pad_dma_ea[port][slot] = dma_ea;
+            }
+            pad_write_dma_state(port, slot, dma_ea);
+        } else if (cmd == 0x00000005u && port < 2u && slot == 0u && send_size >= 22) {
             /* PAD_RPCCMD_SET_ACTDIRECT -> DualShock 3 rumble */
             scePadSetActDirect((int)port, (int)slot, (const unsigned char *)send_buf + 16);
         }
@@ -384,7 +401,10 @@ void ps2cell_hle_sif_init(void) {
     g_next_mod_id = 16u;
     g_iop_heap_ptr = 0x00100000u;
     g_rpc_log_count = 0u;
-    g_pad_dma_ea[0] = g_pad_dma_ea[1] = 0u;
+    memset(g_pad_dma_ea, 0, sizeof(g_pad_dma_ea));
+#if defined(PS2CELL_PS3)
+    g_pad_last_valid[0] = g_pad_last_valid[1] = 0;
+#endif
     g_pad_frame_seq = 1u;
     ps2cell_iop_register_rpc(SIF_SID_FILEIO,          "FILEIO",          hle_rpc_fileio,          NULL);
     ps2cell_iop_register_rpc(SIF_SID_IOPHEAP,         "IOPHEAP",         hle_rpc_iopheap,         NULL);
