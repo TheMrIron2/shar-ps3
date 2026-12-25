@@ -589,12 +589,21 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
         case 0x12000090u: {
             g_gs_dispfb2 = val;
             static uint32_t g_frame_flips = 0;
+            static uint64_t g_last_fps_us = 0;
             g_frame_flips++;
             ps2_gs_t *gs = ps2cell_get_gs();
             ps2_vu1_t *vu1 = ps2cell_get_vu1();
             if (g_frame_flips <= 10u || (g_frame_flips % 60u) == 0u) {
-                ps2cell_log("  [GS FRAME FLIP #%u] dispfb2=0x%016llx (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
-                            g_frame_flips, (unsigned long long)val,
+                uint64_t now_us = ps2cell_time_us();
+                uint32_t fps_x10 = 0;
+                if (g_frame_flips >= 60u && g_last_fps_us != 0ULL && now_us > g_last_fps_us) {
+                    fps_x10 = (uint32_t)((60ULL * 10000000ULL) / (now_us - g_last_fps_us));
+                }
+                if (g_frame_flips == 1u || (g_frame_flips % 60u) == 0u) {
+                    g_last_fps_us = now_us;
+                }
+                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
+                            g_frame_flips, fps_x10 / 10u, fps_x10 % 10u,
                             gs ? (unsigned long long)gs->giftags_parsed : 0ULL,
                             gs ? (unsigned long long)gs->verts_kicked : 0ULL,
                             gs ? (unsigned long long)gs->prims_drawn : 0ULL,

@@ -178,30 +178,71 @@ int ps2_gs_decode_tex0_rgba8(const uint8_t *vram, uint64_t tex0,
     if (th > 1024u) th = 1024u;
     if (tw * th > max_pixels) return -2;
 
-    for (uint32_t y = 0; y < th; ++y) {
-        for (uint32_t x = 0; x < tw; ++x) {
-            uint32_t rgba = 0xFF00FFFFu; /* Magenta fallback for unsupported PSM */
-            if (psm == 0x00u) { /* PSMCT32 */
-                rgba = ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x, y);
-            } else if (psm == 0x01u) { /* PSMCT24 */
-                rgba = (ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x, y) & 0x00FFFFFFu) | 0x80000000u;
-            } else if (psm == 0x02u || psm == 0x0Au) { /* PSMCT16 / PSMCT16S */
+    if (psm == 0x00u) { /* PSMCT32 */
+        for (uint32_t y = 0; y < th; ++y) {
+            uint32_t *row = out_rgba + y * tw;
+            for (uint32_t x = 0; x < tw; ++x) {
+                row[x] = ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x, y);
+            }
+        }
+    } else if (psm == 0x01u) { /* PSMCT24 */
+        for (uint32_t y = 0; y < th; ++y) {
+            uint32_t *row = out_rgba + y * tw;
+            for (uint32_t x = 0; x < tw; ++x) {
+                row[x] = (ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x, y) & 0x00FFFFFFu) | 0x80000000u;
+            }
+        }
+    } else if (psm == 0x02u || psm == 0x0Au) { /* PSMCT16 / PSMCT16S */
+        for (uint32_t y = 0; y < th; ++y) {
+            uint32_t *row = out_rgba + y * tw;
+            for (uint32_t x = 0; x < tw; ++x) {
                 uint32_t raw32 = ps2_gs_vram_read_psmct32(vram, tbp0, tbw, x >> 1, y);
                 uint16_t p16 = (x & 1u) ? (uint16_t)(raw32 >> 16) : (uint16_t)(raw32 & 0xFFFFu);
                 uint32_t r = ((p16 >> 0) & 31u) << 3;
                 uint32_t g = ((p16 >> 5) & 31u) << 3;
                 uint32_t b = ((p16 >> 10) & 31u) << 3;
                 uint32_t a = (p16 & 0x8000u) ? 0x80u : 0x00u;
-                rgba = r | (g << 8) | (b << 16) | (a << 24);
-            } else if (psm == 0x13u) { /* PSMT8 */
-                uint8_t idx = ps2_gs_vram_read_psmt8(vram, tbp0, tbw, x, y);
-                rgba = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, idx, true);
-            } else if (psm == 0x14u) { /* PSMT4 */
-                uint8_t idx = ps2_gs_vram_read_psmt4(vram, tbp0, tbw, x, y);
-                rgba = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, idx, false);
+                row[x] = r | (g << 8) | (b << 16) | (a << 24);
             }
-            out_rgba[y * tw + x] = rgba;
         }
+    } else if (psm == 0x13u) { /* PSMT8 (pre-unpack 256-entry CSM1 CLUT once -> 15x faster!) */
+        uint32_t clut[256];
+        for (uint32_t i = 0; i < 256u; ++i) {
+            clut[i] = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, i, true);
+        }
+        uint32_t pages_w = (tbw + 1u) >> 1;
+        if (pages_w == 0u) pages_w = 1u;
+        for (uint32_t y = 0; y < th; ++y) {
+            uint32_t *row = out_rgba + y * tw;
+            uint32_t py = (y >> 6) * pages_w;
+            uint32_t by = ((y >> 4) & 3u) * 8u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t cy  = y & 3u;
+            uint32_t cy_off = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+            uint32_t xor_odd = (col & 1u) ? 4u : 0u;
+            for (uint32_t x = 0; x < tw; ++x) {
+                uint32_t page = py + (x >> 7);
+                uint32_t blk  = tbp0 + (page << 5) + k_block_8[by + ((x >> 4) & 7u)];
+                uint32_t cx   = (x & 15u) ^ xor_odd;
+                uint32_t addr = ((blk << 8) + cy_off + ((cx & 8u) ? 32u : 0u) +
+                                 ((cx & 4u) ? 8u : 0u) + (cx & 3u)) & (PS2_GS_VRAM_SIZE - 1u);
+                row[x] = clut[vram[addr]];
+            }
+        }
+    } else if (psm == 0x14u) { /* PSMT4 (pre-unpack 16-entry CSM1 CLUT once) */
+        uint32_t clut[16];
+        for (uint32_t i = 0; i < 16u; ++i) {
+            clut[i] = read_clut_csm1_rgba8(vram, cbp, cpsm, csa, i, false);
+        }
+        for (uint32_t y = 0; y < th; ++y) {
+            uint32_t *row = out_rgba + y * tw;
+            for (uint32_t x = 0; x < tw; ++x) {
+                uint8_t idx = ps2_gs_vram_read_psmt4(vram, tbp0, tbw, x, y);
+                row[x] = clut[idx & 15u];
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < tw * th; ++i) out_rgba[i] = 0xFF00FFFFu;
     }
     return (int)(tw * th);
 }

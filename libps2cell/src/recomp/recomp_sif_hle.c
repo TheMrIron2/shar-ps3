@@ -259,14 +259,12 @@ static int hle_rpc_cdvd_ncmd(uint32_t sid, uint32_t fno, void *send_buf, int sen
             }
             free(tmp);
         }
-#ifdef PS2CELL_RECOMP_TRACE
         static uint32_t cd_read_count = 0;
         cd_read_count++;
-        if (cd_read_count <= 40u || (cd_read_count % 50u) == 0u) {
+        if (cd_read_count <= 20u || (cd_read_count % 25u) == 0u) {
             ps2cell_log("ps2cell_sif_hle: CDVD_READ #%u lsn=%u sectors=%u (%u KB) -> ee=0x%08x\n",
                         cd_read_count, lsn, sectors, (sectors * 2u), dst_ea);
         }
-#endif
     }
     if (recv_buf && recv_size >= 4) ps2_wr_le32(recv_buf, 1u);
     return 0;
@@ -307,6 +305,16 @@ static void pad_write_dma_state(uint32_t port, uint32_t slot, uint32_t dma_ea) {
         pad_frame[5] = 0x7Fu; /* RY center */
         pad_frame[6] = 0x7Fu; /* LX center */
         pad_frame[7] = 0x7Fu; /* LY center */
+#if !defined(PS2CELL_PS3)
+        const char *auto_x = getenv("SHAR_AUTO_PRESS_X");
+        if (auto_x && port == 0u && slot == 0u) {
+            uint32_t f0 = (uint32_t)atoi(auto_x);
+            if (f0 > 0u && g_pad_frame_seq >= f0 && g_pad_frame_seq < f0 + 10u) {
+                pad_frame[3] &= (uint8_t)~0x40u; /* Cross pressed */
+                pad_frame[14] = 0xFFu;
+            }
+        }
+#endif
     }
     if (connected) {
         /* Exact Sony PADMAN v4.0 (libpad v2.5) 128-byte padDmaBuffer layout */

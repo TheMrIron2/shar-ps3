@@ -490,7 +490,6 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
         case 0x2Bu: /* RotateThreadReadyQueue */
         case 0x2Cu: /* iRotateThreadReadyQueue */
             ret = RotateThreadReadyQueue((int)a0);
-            if (num == 0x2Bu) usleep(100);
             break;
         case 0x2Fu: /* GetThreadId */
             ret = GetThreadId();

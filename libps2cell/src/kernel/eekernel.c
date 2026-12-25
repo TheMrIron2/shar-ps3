@@ -109,6 +109,8 @@ typedef struct {
     int        count;
     int        max_count;
     int        waiters;
+    uint32_t   next_ticket;
+    uint32_t   grant_ticket;
     os_mutex_t lock;
     os_cond_t  cv;
 } ee_sema_t;
@@ -264,6 +266,9 @@ static void ensure_kernel_init(void) {
     g_threads[1].tid = 1;
     g_threads[1].status = THS_RUN;
     g_threads[1].priority = 64;
+#if defined(PS2CELL_PS3)
+    sysThreadGetId(&g_threads[1].native_thr);
+#endif
     os_mutex_init(&g_threads[1].lock);
     os_cond_init(&g_threads[1].wake_cv, &g_threads[1].lock);
 
@@ -466,6 +471,11 @@ int ChangeThreadPriority(int tid, int prio) {
     if (tid <= 0 || tid >= MAX_EE_THREADS || !g_threads[tid].used) return -1;
     int old = g_threads[tid].priority;
     g_threads[tid].priority = prio;
+#if defined(PS2CELL_PS3)
+    if (tid == 1 || g_threads[tid].started) {
+        sysThreadSetPriority(g_threads[tid].native_thr, 1000 + (prio & 127));
+    }
+#endif
     return old;
 }
 
@@ -572,6 +582,8 @@ int CreateSema(struct SemaParam *param) {
             s->count = param->initCount;
             s->max_count = param->maxCount > 0 ? param->maxCount : 0x7FFFFFFF;
             s->waiters = 0;
+            s->next_ticket = 0u;
+            s->grant_ticket = 0u;
             os_mutex_init(&s->lock);
             os_cond_init(&s->cv, &s->lock);
             os_mutex_unlock(&g_kern_lock);
@@ -600,10 +612,15 @@ int SignalSema(int sid) {
     if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
     ee_sema_t *s = &g_semas[sid];
     os_mutex_lock(&s->lock);
-    if (s->count < s->max_count) {
+    if (s->waiters > 0) {
+        /* True PS2 EE FIFO direct handoff: grant directly to the head waiter so a
+         * yielding thread cannot barge in and re-acquire its own unlocked mutex! */
+        s->waiters--;
+        s->grant_ticket++;
+        os_cond_broadcast(&s->cv);
+    } else if (s->count < s->max_count) {
         s->count++;
     }
-    os_cond_signal(&s->cv);
     os_mutex_unlock(&s->lock);
     return 0;
 }
@@ -617,16 +634,20 @@ int WaitSema(int sid) {
     if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
     ee_sema_t *s = &g_semas[sid];
     os_mutex_lock(&s->lock);
+    if (s->count > 0 && s->waiters == 0) {
+        s->count--;
+        os_mutex_unlock(&s->lock);
+        return sid;
+    }
+    uint32_t my_ticket = s->next_ticket++;
     s->waiters++;
-    while (s->count <= 0 && s->used) {
+    while (s->used && (int32_t)(s->grant_ticket - my_ticket) <= 0) {
         os_cond_wait(&s->cv, &s->lock);
     }
-    s->waiters--;
     if (!s->used) {
         os_mutex_unlock(&s->lock);
         return -1;
     }
-    s->count--;
     os_mutex_unlock(&s->lock);
     return sid;
 }
@@ -637,7 +658,7 @@ int PollSema(int sid) {
     ee_sema_t *s = &g_semas[sid];
     os_mutex_lock(&s->lock);
     int res = -1;
-    if (s->count > 0) {
+    if (s->count > 0 && s->waiters == 0) {
         s->count--;
         res = sid;
     }
