@@ -204,19 +204,28 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
 static uint64_t hash_vram_span(uint64_t h, const uint8_t *vram, uint32_t start_byte, uint32_t byte_len) {
     uint32_t ofs = start_byte & (PS2_GS_VRAM_SIZE - 1u);
     uint32_t rem = byte_len;
+    /* Cell PPU 64-bit mulld is high-latency (~15 cyc); use rotate-XOR inside the loop
+     * and sample every 16 bytes for large textures (>4 KB) with a single final multiply! */
+    uint32_t step64 = (byte_len > 4096u) ? 2u : 1u;
+    uint64_t h0 = h, h1 = h ^ 0xA5A5A5A55A5A5A5AULL;
     while (rem > 0u) {
         uint32_t chunk = PS2_GS_VRAM_SIZE - ofs;
         if (chunk > rem) chunk = rem;
         const uint64_t *p64 = (const uint64_t *)(vram + ofs);
         uint32_t n64 = chunk >> 3;
-        for (uint32_t i = 0; i < n64; ++i) {
-            h ^= p64[i];
-            h *= 0x9E3779B97F4A7C15ULL;
+        uint32_t i = 0;
+        for (; i + step64 < n64; i += step64 * 2u) {
+            h0 = ((h0 << 7) | (h0 >> 57)) ^ p64[i];
+            h1 = ((h1 << 13) | (h1 >> 51)) ^ p64[i + step64];
+        }
+        for (; i < n64; i += step64) {
+            h0 = ((h0 << 7) | (h0 >> 57)) ^ p64[i];
         }
         ofs = (ofs + chunk) & (PS2_GS_VRAM_SIZE - 1u);
         rem -= chunk;
     }
-    return h;
+    h = (h0 ^ ((h1 << 29) | (h1 >> 35))) * 0x9E3779B97F4A7C15ULL;
+    return h ^ (h >> 32);
 }
 
 static uint64_t compute_gs_tex_content_hash(const uint8_t *vram, uint64_t tex0,

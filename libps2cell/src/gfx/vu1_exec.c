@@ -12,11 +12,6 @@
 
 /* ---------------- VU1 Numeric & Flag Helpers ---------------- */
 
-static inline float vu_fclamp(float v) {
-    /* Pure FP check avoids memcpy float->int stack LHS stalls (~40 cycles on Cell PPU!) */
-    return v;
-}
-
 static inline int32_t vu_ftoi(float v, float scale) {
     float s = v * scale;
     if (s >= 2147483647.0f) return 0x7FFFFFFF;
@@ -61,27 +56,39 @@ static void vu_r_next(ps2_vu1_t *vu) {
 
 static inline void vu_write_vf(ps2_vu1_t *vu, uint32_t reg, uint32_t dest_mask, const float v[4]) {
     if (reg == 0u) return; /* VF00 is hardwired {0, 0, 0, 1} */
-    for (int lane = 0; lane < 4; ++lane) {
-        if (dest_mask & (1u << (3 - lane))) {
-            vu->vf[reg].f[lane] = vu_fclamp(v[lane]);
-        }
+    float *dst = vu->vf[reg].f;
+    if (dest_mask == 0xFu) {
+        dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3];
+    } else {
+        if (dest_mask & 8u) dst[0] = v[0];
+        if (dest_mask & 4u) dst[1] = v[1];
+        if (dest_mask & 2u) dst[2] = v[2];
+        if (dest_mask & 1u) dst[3] = v[3];
     }
 }
 
 static inline void vu_write_vf_u32(ps2_vu1_t *vu, uint32_t reg, uint32_t dest_mask, const uint32_t v[4]) {
     if (reg == 0u) return;
-    for (int lane = 0; lane < 4; ++lane) {
-        if (dest_mask & (1u << (3 - lane))) {
-            vu->vf[reg].u[lane] = v[lane];
-        }
+    uint32_t *dst = vu->vf[reg].u;
+    if (dest_mask == 0xFu) {
+        dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3];
+    } else {
+        if (dest_mask & 8u) dst[0] = v[0];
+        if (dest_mask & 4u) dst[1] = v[1];
+        if (dest_mask & 2u) dst[2] = v[2];
+        if (dest_mask & 1u) dst[3] = v[3];
     }
 }
 
 static inline void vu_write_acc(ps2_vu1_t *vu, uint32_t dest_mask, const float v[4]) {
-    for (int lane = 0; lane < 4; ++lane) {
-        if (dest_mask & (1u << (3 - lane))) {
-            vu->acc[lane] = vu_fclamp(v[lane]);
-        }
+    float *dst = vu->acc;
+    if (dest_mask == 0xFu) {
+        dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3];
+    } else {
+        if (dest_mask & 8u) dst[0] = v[0];
+        if (dest_mask & 4u) dst[1] = v[1];
+        if (dest_mask & 2u) dst[2] = v[2];
+        if (dest_mask & 1u) dst[3] = v[3];
     }
 }
 
@@ -134,7 +141,10 @@ typedef struct {
 } vu_upper_res_t;
 
 static void exec_upper(ps2_vu1_t *vu, uint32_t up, vu_upper_res_t *out) {
-    memset(out, 0, sizeof(*out));
+    out->has_vf_write  = false;
+    out->is_int_write  = false;
+    out->has_acc_write = false;
+    out->update_mac    = false;
 
     uint32_t dest = (up >> 21) & 0xFu; /* bit3=x, bit2=y, bit1=z, bit0=w */
     uint32_t ft   = (up >> 16) & 0x1Fu;
@@ -144,8 +154,8 @@ static void exec_upper(ps2_vu1_t *vu, uint32_t up, vu_upper_res_t *out) {
 
     const float *vfs = vu->vf[fs].f;
     const float *vft = vu->vf[ft].f;
-    float i_f;
-    memcpy(&i_f, &vu->i_reg, sizeof(i_f));
+    /* Direct typed load avoids 40-cycle Cell PPU stack LHS stall from memcpy! */
+    float i_f = *(const float *)(const void *)&vu->i_reg;
 
     /* Special2 table (op >= 0x3C): subop = ((up >> 6) & 0x1F) | ((op & 3) << 5) */
     if (op >= 0x3Cu) {
