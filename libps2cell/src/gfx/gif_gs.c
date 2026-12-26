@@ -386,8 +386,8 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
     }
 }
 
-static void gs_write_hwreg_image(ps2_gs_t *gs, const uint8_t *qword_le) {
-    if (!gs->vram || !gs->trx_active) return;
+static void gs_write_hwreg_image_bulk(ps2_gs_t *gs, const uint8_t *qwords_le, uint32_t n_qwords) {
+    if (!gs->vram || !gs->trx_active || n_qwords == 0u) return;
 
     uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu); /* 64-word block address! */
     uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
@@ -398,40 +398,139 @@ static void gs_write_hwreg_image(ps2_gs_t *gs, const uint8_t *qword_le) {
     uint32_t rrh  = (uint32_t)((gs->trxreg >> 32) & 0xFFFu);
     if (rrw == 0u || rrh == 0u) return;
 
-    if (dpsm == 0x00u) { /* PSMCT32: 4 pixels per 16-byte qword */
-        for (uint32_t p = 0; p < 4u && gs->trx_y < rrh; ++p) {
-            uint32_t px = ps2_rd_le32(qword_le + p * 4u);
-            ps2_gs_vram_write_psmct32(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, px);
-            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+    uint8_t *vram = gs->vram;
+    uint32_t tx = gs->trx_x;
+    uint32_t ty = gs->trx_y;
+
+    if (dpsm == 0x00u) { /* PSMCT32: 4 pixels per qword */
+        uint32_t bw = dbw ? dbw : 1u;
+        for (uint32_t q = 0; q < n_qwords && ty < rrh; ++q) {
+            const uint8_t *qw = qwords_le + q * 16u;
+            uint32_t y = dsay + ty;
+            uint32_t py = (y >> 5) * bw;
+            uint32_t by = ((y >> 3) & 3u) * 8u;
+            uint32_t col = (y >> 1) & 3u;
+            uint32_t c_row = (y & 1u) * 8u;
+            for (uint32_t p = 0; p < 4u && ty < rrh; ++p) {
+                uint32_t x = dsax + tx;
+                uint32_t blk = dbp + ((py + (x >> 6)) << 5) + k_block_32[by + ((x >> 3) & 7u)];
+                uint32_t pix = k_col_32[c_row + (x & 7u)];
+                uint32_t addr = (((blk << 6) + (col << 4) + pix) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
+                memcpy(vram + addr, qw + p * 4u, 4u);
+                if (++tx >= rrw) {
+                    tx = 0u;
+                    ty++;
+                    y = dsay + ty;
+                    py = (y >> 5) * bw;
+                    by = ((y >> 3) & 3u) * 8u;
+                    col = (y >> 1) & 3u;
+                    c_row = (y & 1u) * 8u;
+                }
+            }
+        }
+    } else if (dpsm == 0x13u) { /* PSMT8: 16 pixels per qword */
+        uint32_t pages_w = (dbw + 1u) >> 1;
+        if (pages_w == 0u) pages_w = 1u;
+        for (uint32_t q = 0; q < n_qwords && ty < rrh; ++q) {
+            const uint8_t *qw = qwords_le + q * 16u;
+            uint32_t y = dsay + ty;
+            uint32_t py = (y >> 6) * pages_w;
+            uint32_t by = ((y >> 4) & 3u) * 8u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t cy  = y & 3u;
+            uint32_t cy_off = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+            uint32_t xor_odd = (col & 1u) ? 4u : 0u;
+            /* Fast path: 16-pixel aligned chunk inside one 16x16 PSMT8 block! */
+            if (((dsax + tx) & 15u) == 0u && tx + 16u <= rrw) {
+                uint32_t x0 = dsax + tx;
+                uint32_t blk = dbp + ((py + (x0 >> 7)) << 5) + k_block_8[by + ((x0 >> 4) & 7u)];
+                uint32_t base = ((blk << 8) + cy_off) & (PS2_GS_VRAM_SIZE - 1u);
+                uint32_t off0 = xor_odd ? 8u : 0u;
+                uint32_t off1 = xor_odd ? 0u : 8u;
+                memcpy(vram + base + off0,      qw + 0,  4u);
+                memcpy(vram + base + off1,      qw + 4,  4u);
+                memcpy(vram + base + 32u + off0, qw + 8,  4u);
+                memcpy(vram + base + 32u + off1, qw + 12, 4u);
+                tx += 16u;
+                if (tx >= rrw) { tx = 0u; ty++; }
+            } else {
+                for (uint32_t p = 0; p < 16u && ty < rrh; ++p) {
+                    uint32_t x = dsax + tx;
+                    uint32_t blk = dbp + ((py + (x >> 7)) << 5) + k_block_8[by + ((x >> 4) & 7u)];
+                    uint32_t cx = (x & 15u) ^ xor_odd;
+                    uint32_t addr = ((blk << 8) + cy_off + ((cx & 8u) ? 32u : 0u) +
+                                     ((cx & 4u) ? 8u : 0u) + (cx & 3u)) & (PS2_GS_VRAM_SIZE - 1u);
+                    vram[addr] = qw[p];
+                    if (++tx >= rrw) {
+                        tx = 0u;
+                        ty++;
+                        y = dsay + ty;
+                        py = (y >> 6) * pages_w;
+                        by = ((y >> 4) & 3u) * 8u;
+                        col = (y >> 2) & 3u;
+                        cy  = y & 3u;
+                        cy_off = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+                        xor_odd = (col & 1u) ? 4u : 0u;
+                    }
+                }
+            }
         }
     } else if (dpsm == 0x02u || dpsm == 0x0Au) { /* PSMCT16 / PSMCT16S: 8 pixels per qword */
-        for (uint32_t p = 0; p < 8u && gs->trx_y < rrh; ++p) {
-            uint16_t px16 = ps2_rd_le16(qword_le + p * 2u);
-            uint32_t px_x = dsax + gs->trx_x;
-            uint32_t px_y = dsay + gs->trx_y;
-            uint32_t cur  = ps2_gs_vram_read_psmct32(gs->vram, dbp, dbw, px_x >> 1, px_y);
-            if (px_x & 1u) cur = (cur & 0x0000FFFFu) | ((uint32_t)px16 << 16);
-            else           cur = (cur & 0xFFFF0000u) | (uint32_t)px16;
-            ps2_gs_vram_write_psmct32(gs->vram, dbp, dbw, px_x >> 1, px_y, cur);
-            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+        for (uint32_t q = 0; q < n_qwords && ty < rrh; ++q) {
+            const uint8_t *qw = qwords_le + q * 16u;
+            for (uint32_t p = 0; p < 8u && ty < rrh; ++p) {
+                uint16_t px16 = ps2_rd_le16(qw + p * 2u);
+                uint32_t px_x = dsax + tx;
+                uint32_t px_y = dsay + ty;
+                uint32_t cur  = ps2_gs_vram_read_psmct32(vram, dbp, dbw, px_x >> 1, px_y);
+                if (px_x & 1u) cur = (cur & 0x0000FFFFu) | ((uint32_t)px16 << 16);
+                else           cur = (cur & 0xFFFF0000u) | (uint32_t)px16;
+                ps2_gs_vram_write_psmct32(vram, dbp, dbw, px_x >> 1, px_y, cur);
+                if (++tx >= rrw) { tx = 0u; ty++; }
+            }
         }
-    } else if (dpsm == 0x13u) { /* PSMT8: 16 pixels per 16-byte qword */
-        for (uint32_t p = 0; p < 16u && gs->trx_y < rrh; ++p) {
-            ps2_gs_vram_write_psmt8(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, qword_le[p]);
-            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
-        }
-    } else if (dpsm == 0x14u) { /* PSMT4: 32 pixels per 16-byte qword */
-        for (uint32_t p = 0; p < 16u && gs->trx_y < rrh; ++p) {
-            uint8_t b = qword_le[p];
-            ps2_gs_vram_write_psmt4(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, b & 0x0Fu);
-            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
-            if (gs->trx_y >= rrh) break;
-            ps2_gs_vram_write_psmt4(gs->vram, dbp, dbw, dsax + gs->trx_x, dsay + gs->trx_y, b >> 4);
-            if (++gs->trx_x >= rrw) { gs->trx_x = 0u; gs->trx_y++; }
+    } else if (dpsm == 0x14u) { /* PSMT4: 32 pixels per qword */
+        uint32_t pages_w = (dbw + 1u) >> 1;
+        if (pages_w == 0u) pages_w = 1u;
+        for (uint32_t q = 0; q < n_qwords && ty < rrh; ++q) {
+            const uint8_t *qw = qwords_le + q * 16u;
+            uint32_t y = dsay + ty;
+            uint32_t py = (y >> 7) * pages_w;
+            uint32_t by = ((y >> 4) & 7u) * 4u;
+            uint32_t col = (y >> 2) & 3u;
+            uint32_t cy  = y & 3u;
+            uint32_t cy_byte = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+            uint32_t odd = col & 1u;
+            /* Fast path: 32-pixel (16-byte) aligned chunk inside one 32x16 PSMT4 block! */
+            if (((dsax + tx) & 31u) == 0u && tx + 32u <= rrw) {
+                uint32_t x0 = dsax + tx;
+                uint32_t blk = dbp + ((py + (x0 >> 7)) << 5) + k_block_4[by + ((x0 >> 5) & 3u)];
+                uint32_t base = ((blk << 8) + cy_byte) & (PS2_GS_VRAM_SIZE - 1u);
+                uint32_t off0 = odd ? 8u : 0u;
+                uint32_t off1 = odd ? 0u : 8u;
+                memcpy(vram + base + off0,       qw + 0,  4u);
+                memcpy(vram + base + off1,       qw + 4,  4u);
+                memcpy(vram + base + 32u + off0, qw + 8,  4u);
+                memcpy(vram + base + 32u + off1, qw + 12, 4u);
+                tx += 32u;
+                if (tx >= rrw) { tx = 0u; ty++; }
+            } else {
+                for (uint32_t p = 0; p < 16u && ty < rrh; ++p) {
+                    uint8_t b = qw[p];
+                    ps2_gs_vram_write_psmt4(vram, dbp, dbw, dsax + tx, dsay + ty, b & 0x0Fu);
+                    if (++tx >= rrw) { tx = 0u; ty++; }
+                    if (ty >= rrh) break;
+                    ps2_gs_vram_write_psmt4(vram, dbp, dbw, dsax + tx, dsay + ty, b >> 4);
+                    if (++tx >= rrw) { tx = 0u; ty++; }
+                }
+            }
         }
     }
-    gs->vram_bytes_uploaded += 16u;
-    if (gs->trx_y >= rrh) {
+
+    gs->trx_x = tx;
+    gs->trx_y = ty;
+    gs->vram_bytes_uploaded += (uint64_t)n_qwords * 16ULL;
+    if (ty >= rrh) {
         gs->trx_active = 0u;
     }
 }
@@ -676,10 +775,13 @@ static int gs_feed_gif_impl(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qw
                     if (stop_at_eop) break;
                 }
             }
-        } else { /* IMAGE (flg == 2 or 3): NLOOP raw 16-byte image quadwords */
-            gs_write_hwreg_image(gs, p + q * 16u);
-            q++;
-            if (--gs->gif_loop_rem == 0u) {
+        } else { /* IMAGE (flg == 2 or 3): NLOOP raw 16-byte image quadwords in bulk */
+            uint32_t take = max_qwords - q;
+            if (take > gs->gif_loop_rem) take = gs->gif_loop_rem;
+            gs_write_hwreg_image_bulk(gs, p + q * 16u, take);
+            q += take;
+            gs->gif_loop_rem -= take;
+            if (gs->gif_loop_rem == 0u) {
                 gs->gif_active = 0u;
                 if (gs->gif_eop) {
                     ps2_gs_flush_batch(gs);
@@ -740,16 +842,39 @@ static bool       g_gfx_inited = false;
 static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
     ps2_gs_t *gs = (ps2_gs_t *)user;
     if (!vu || !gs) return;
-    /* PATH1 XGKICK wraps across 1024-qword VU1 data memory and terminates at EOP=1 */
+    /* PATH1 XGKICK: measure exact packet length up to EOP=1 (typically 4-64 qwords)
+     * instead of byte-swapping the entire 16 KB VU1 data memory on every kick! */
     uint8_t  tmp_le[PS2_VU1_DATA_BYTES];
     uint32_t base = qword_addr & 0x3FFu;
-    for (uint32_t q = 0; q < PS2_VU1_DATA_QWORDS; ++q) {
-        uint32_t idx = (base + q) & 0x3FFu;
-        for (int lane = 0; lane < 4; ++lane) {
-            ps2_wr_le32(tmp_le + q * 16u + (uint32_t)lane * 4u, vu->data[idx].u[lane]);
+    uint32_t total = 0;
+    while (total < PS2_VU1_DATA_QWORDS) {
+        uint32_t tag_idx = (base + total) & 0x3FFu;
+        uint32_t w0 = vu->data[tag_idx].u[0];
+        uint32_t w1 = vu->data[tag_idx].u[1];
+        uint32_t nloop = w0 & 0x7FFFu;
+        uint32_t eop   = (w0 >> 15) & 1u;
+        uint32_t flg   = (w1 >> 26) & 3u;
+        uint32_t nreg  = (w1 >> 28) & 0xFu;
+        if (nreg == 0u) nreg = 16u;
+        uint32_t payload = (flg == 0u) ? (nloop * nreg)
+                         : (flg == 1u) ? ((nloop * nreg + 1u) >> 1)
+                         : nloop;
+        uint32_t pkt_qw = 1u + payload;
+        if (total + pkt_qw > PS2_VU1_DATA_QWORDS) pkt_qw = PS2_VU1_DATA_QWORDS - total;
+        for (uint32_t k = 0; k < pkt_qw; ++k) {
+            uint32_t idx = (base + total + k) & 0x3FFu;
+            uint8_t *dst = tmp_le + (total + k) * 16u;
+            ps2_wr_le32(dst + 0,  vu->data[idx].u[0]);
+            ps2_wr_le32(dst + 4,  vu->data[idx].u[1]);
+            ps2_wr_le32(dst + 8,  vu->data[idx].u[2]);
+            ps2_wr_le32(dst + 12, vu->data[idx].u[3]);
         }
+        total += pkt_qw;
+        if (eop) break;
     }
-    gs_feed_gif_impl(gs, tmp_le, PS2_VU1_DATA_QWORDS, true);
+    if (total > 0u) {
+        gs_feed_gif_impl(gs, tmp_le, total, true);
+    }
 }
 
 int ps2cell_gfx_init(void) {

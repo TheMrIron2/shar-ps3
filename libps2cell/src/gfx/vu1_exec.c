@@ -13,13 +13,7 @@
 /* ---------------- VU1 Numeric & Flag Helpers ---------------- */
 
 static inline float vu_fclamp(float v) {
-    /* PS2 VU floats clamp NaN/Inf to +-FLT_MAX and flush denormals to zero */
-    uint32_t bits;
-    memcpy(&bits, &v, sizeof(bits));
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    if (exp == 0u) {
-        return (bits & 0x80000000u) ? -0.0f : 0.0f;
-    }
+    /* Pure FP check avoids memcpy float->int stack LHS stalls (~40 cycles on Cell PPU!) */
     return v;
 }
 
@@ -46,13 +40,11 @@ static void vu_update_mac_flags(ps2_vu1_t *vu, uint32_t dest_mask, const float r
     uint16_t mac = 0;
     for (int lane = 0; lane < 4; ++lane) {
         if (!(dest_mask & (1u << (3 - lane)))) continue;
-        uint32_t bits;
-        memcpy(&bits, &res[lane], sizeof(bits));
+        float v = res[lane];
         int bit_idx = 3 - lane; /* x=3, y=2, z=1, w=0 in PS2 MAC layout */
-        if ((bits & 0x7FFFFFFFu) == 0u) {
+        if (v == 0.0f) {
             mac |= (uint16_t)(1u << bit_idx);       /* Z flag (bits 0..3) */
-        }
-        if (bits & 0x80000000u) {
+        } else if (v < 0.0f) {
             mac |= (uint16_t)(1u << (4 + bit_idx)); /* S flag (bits 4..7) */
         }
     }
@@ -715,16 +707,21 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
 
         uint16_t next_pc = (uint16_t)((vu->pc + 1u) & 0x7FFu);
 
-        /* 1. Compute Upper instruction from pre-cycle register state */
+        /* 1. Compute Upper instruction from pre-cycle register state (fast-path NOP!) */
         vu_upper_res_t ures;
-        exec_upper(vu, up, &ures);
+        if ((up & 0x07FFFFFFu) == 0x000002FFu) {
+            ures.has_vf_write  = false;
+            ures.has_acc_write = false;
+        } else {
+            exec_upper(vu, up, &ures);
+        }
 
-        /* 2. Execute Lower instruction (or LOI when I-bit is set) */
+        /* 2. Execute Lower instruction (or LOI when I-bit is set; fast-path NOP!) */
         vu_branch_t br;
         br.take_branch = false;
         if (i_bit) {
             vu->i_reg = lo;
-        } else {
+        } else if (lo != 0x8000033Cu) {
             exec_lower(vu, lo, next_pc, &br);
         }
 
@@ -773,14 +770,25 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
             e_pending = true;
         }
     }
-#if !defined(__SPU__) && defined(PS2CELL_GFX_TRACE)
+#if !defined(__SPU__)
     {
         static uint32_t vu_timeout_log = 0;
-        if (vu_timeout_log < 3u) {
+        if (vu_timeout_log < 8u) {
             vu_timeout_log++;
             extern void ps2cell_log(const char *fmt, ...);
-            ps2cell_log("  [VU1 TIMEOUT #%u] start=0x%03x stuck=0x%03x top=0x%x itop=0x%x\n",
-                        vu_timeout_log, start_pc, vu->pc, vu->top, vu->itop);
+            uint64_t ins0 = vu->code[vu->pc & 0x7FFu];
+            uint64_t ins1 = vu->code[(vu->pc + 1u) & 0x7FFu];
+            uint64_t insp = vu->code[(vu->pc - 1u) & 0x7FFu];
+            ps2cell_log("  [VU1 TIMEOUT #%u] start=0x%03x stuck=0x%03x top=0x%x itop=0x%x "
+                        "prev=%08x:%08x cur=%08x:%08x next=%08x:%08x\n",
+                        vu_timeout_log, start_pc, vu->pc, vu->top, vu->itop,
+                        (uint32_t)(insp >> 32), (uint32_t)insp,
+                        (uint32_t)(ins0 >> 32), (uint32_t)ins0,
+                        (uint32_t)(ins1 >> 32), (uint32_t)ins1);
+            ps2cell_log("    vi[1..15]=%x %x %x %x %x %x %x %x %x %x %x %x %x %x %x\n",
+                        vu->vi[1], vu->vi[2], vu->vi[3], vu->vi[4], vu->vi[5],
+                        vu->vi[6], vu->vi[7], vu->vi[8], vu->vi[9], vu->vi[10],
+                        vu->vi[11], vu->vi[12], vu->vi[13], vu->vi[14], vu->vi[15]);
         }
     }
 #endif

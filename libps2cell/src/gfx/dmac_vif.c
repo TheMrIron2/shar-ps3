@@ -225,14 +225,29 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
             uint32_t avail = word_count - i;
             uint32_t take  = (avail < vif->stream_rem_words) ? avail : vif->stream_rem_words;
 
-            if (vif->stream_mode == 1u) { /* DIRECT / DIRECTHL */
-                for (uint32_t k = 0; k < take; ++k) {
-                    vif->stream_buf[vif->stream_pos++] = words_le[i++];
+            if (vif->stream_mode == 1u) { /* DIRECT / DIRECTHL: bulk-pass aligned qwords straight to GIF! */
+                uint32_t rem = take;
+                if (vif->stream_pos != 0u) {
+                    while (rem > 0u && vif->stream_pos < 4u) {
+                        vif->stream_buf[vif->stream_pos++] = words_le[i++];
+                        rem--;
+                    }
                     if (vif->stream_pos == 4u) {
                         if (vif->gs) ps2_gs_feed_gif(vif->gs, vif->stream_buf, 1u);
                         vif->direct_qwords++;
                         vif->stream_pos = 0u;
                     }
+                }
+                uint32_t bulk_qws = rem >> 2;
+                if (bulk_qws > 0u) {
+                    if (vif->gs) ps2_gs_feed_gif(vif->gs, &words_le[i], bulk_qws);
+                    vif->direct_qwords += bulk_qws;
+                    i   += bulk_qws << 2;
+                    rem -= bulk_qws << 2;
+                }
+                while (rem > 0u) {
+                    vif->stream_buf[vif->stream_pos++] = words_le[i++];
+                    rem--;
                 }
             } else if (vif->stream_mode == 2u) { /* MPG */
                 for (uint32_t k = 0; k < take; ++k) {

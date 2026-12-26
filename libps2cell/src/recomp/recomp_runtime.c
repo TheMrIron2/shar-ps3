@@ -64,6 +64,7 @@ typedef struct {
 
 static guest_thread_t g_guest_threads[MAX_GUEST_THREADS];
 static guest_intc_t   g_guest_intcs[MAX_GUEST_INTCS];
+static guest_intc_t   g_guest_dmacs[MAX_GUEST_INTCS];
 static guest_alarm_t  g_guest_alarms[MAX_GUEST_ALARMS];
 static uint32_t       g_main_gp = 0x004AD500u;
 
@@ -102,6 +103,24 @@ static int guest_intc_trampoline(int cause, void *arg, void *addr) {
     ps2cell_recomp_call(&ictx, mem, slot->func);
     int r = (int)(int32_t)ictx.r[2];
     isr_unlock();
+    return r;
+}
+
+static int guest_dmac_trampoline(int ch, void *arg, void *addr) {
+    (void)addr;
+    static __thread uint32_t tls_dmac_depth = 0u;
+    guest_intc_t *slot = (guest_intc_t *)arg;
+    if (!slot || !slot->used || !slot->func || tls_dmac_depth >= 4u) return 0;
+    uint32_t sp = 0x01FFA000u - tls_dmac_depth * 0x1000u;
+    tls_dmac_depth++;
+    uint8_t *mem = recomp_mem_ptr();
+    ps2_cpu_t dctx;
+    ps2cell_recomp_cpu_reset(&dctx, slot->func, sp, g_main_gp);
+    dctx.r[4] = (uint64_t)(uint32_t)ch;
+    dctx.r[5] = (uint64_t)slot->arg;
+    ps2cell_recomp_call(&dctx, mem, slot->func);
+    int r = (int)(int32_t)dctx.r[2];
+    tls_dmac_depth--;
     return r;
 }
 
@@ -147,6 +166,7 @@ int ps2cell_recomp_init(uint32_t text_base, uint32_t text_size) {
     memset(g_sif_regs, 0, sizeof(g_sif_regs));
     memset(g_guest_threads, 0, sizeof(g_guest_threads));
     memset(g_guest_intcs, 0, sizeof(g_guest_intcs));
+    memset(g_guest_dmacs, 0, sizeof(g_guest_dmacs));
     memset(g_guest_alarms, 0, sizeof(g_guest_alarms));
     g_sif_regs[4] = 0x00060000u; /* SIF_REG_SMFLAG: IOP ready */
     ps2cell_mmio_reset();
@@ -178,7 +198,29 @@ void ps2cell_recomp_cpu_reset(ps2_cpu_t *ctx, uint32_t entry_pc, uint32_t sp, ui
 
 void ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *src, size_t len) {
     const uint8_t *s = (const uint8_t *)src;
+    if (len == 0u) return;
 #if PS2CELL_RECOMP_REV_MEM
+    if (ps2_addr_is_ram(ee_addr)) {
+        uint32_t off   = ee_addr & PS2_EE_RAM_MASK;
+        uint32_t avail = ps2cell_ee_ram_size() - off;
+        if (len > avail) len = avail;
+        uint8_t *dst_top = mem - off;
+        size_t i = 0;
+        while (i + 8u <= len) {
+            uint64_t v;
+            memcpy(&v, s + i, 8u);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            v = __builtin_bswap64(v);
+#endif
+            memcpy(dst_top - i - 8u, &v, 8u);
+            i += 8u;
+        }
+        while (i < len) {
+            dst_top[-(ptrdiff_t)i - 1] = s[i];
+            ++i;
+        }
+        return;
+    }
     for (size_t i = 0; i < len; ++i) {
         ps2_ee_wr8(mem, ee_addr + (uint32_t)i, s[i]);
     }
@@ -198,7 +240,29 @@ void ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *src, s
 
 void ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, size_t len) {
     uint8_t *d = (uint8_t *)dst;
+    if (len == 0u) return;
 #if PS2CELL_RECOMP_REV_MEM
+    if (ps2_addr_is_ram(ee_addr)) {
+        uint32_t off   = ee_addr & PS2_EE_RAM_MASK;
+        uint32_t avail = ps2cell_ee_ram_size() - off;
+        if (len > avail) len = avail;
+        const uint8_t *src_top = mem - off;
+        size_t i = 0;
+        while (i + 8u <= len) {
+            uint64_t v;
+            memcpy(&v, src_top - i - 8u, 8u);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            v = __builtin_bswap64(v);
+#endif
+            memcpy(d + i, &v, 8u);
+            i += 8u;
+        }
+        while (i < len) {
+            d[i] = src_top[-(ptrdiff_t)i - 1];
+            ++i;
+        }
+        return;
+    }
     for (size_t i = 0; i < len; ++i) {
         d[i] = ps2_ee_rd8(mem, ee_addr + (uint32_t)i);
     }
@@ -419,10 +483,32 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
             }
             break;
         }
-        case 0x12u: /* AddDmacHandler */
-        case 0x13u: /* RemoveDmacHandler */
-            ret = 1;
+        case 0x12u: { /* AddDmacHandler / AddDmacHandler2(ch, handler_pc, next, arg) */
+            int hid = -1;
+            for (int i = 0; i < MAX_GUEST_INTCS; ++i) {
+                if (!g_guest_dmacs[i].used) {
+                    g_guest_dmacs[i].used  = 1;
+                    g_guest_dmacs[i].cause = (int)a0;
+                    g_guest_dmacs[i].func  = a1;
+                    g_guest_dmacs[i].arg   = a3;
+                    hid = AddDmacHandler2((int)a0, guest_dmac_trampoline, (int)a2, &g_guest_dmacs[i]);
+                    g_guest_dmacs[i].hid   = hid;
+                    break;
+                }
+            }
+            ret = hid;
             break;
+        }
+        case 0x13u: { /* RemoveDmacHandler(ch, hid) */
+            ret = RemoveDmacHandler((int)a0, (int)a1);
+            for (int i = 0; i < MAX_GUEST_INTCS; ++i) {
+                if (g_guest_dmacs[i].used && g_guest_dmacs[i].cause == (int)a0 && g_guest_dmacs[i].hid == (int)a1) {
+                    g_guest_dmacs[i].used = 0;
+                    break;
+                }
+            }
+            break;
+        }
         case 0x14u: /* EnableIntc */
             ret = EnableIntc((int)a0);
             break;

@@ -261,7 +261,7 @@ static int hle_rpc_cdvd_ncmd(uint32_t sid, uint32_t fno, void *send_buf, int sen
         }
         static uint32_t cd_read_count = 0;
         cd_read_count++;
-        if (cd_read_count <= 20u || (cd_read_count % 25u) == 0u) {
+        if (cd_read_count <= 80u || (cd_read_count % 25u) == 0u) {
             ps2cell_log("ps2cell_sif_hle: CDVD_READ #%u lsn=%u sectors=%u (%u KB) -> ee=0x%08x\n",
                         cd_read_count, lsn, sectors, (sectors * 2u), dst_ea);
         }

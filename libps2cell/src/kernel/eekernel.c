@@ -141,6 +141,7 @@ typedef struct {
 } ee_alarm_t;
 
 static os_mutex_t   g_kern_lock;
+static os_mutex_t   g_timer_lock;
 static int          g_kern_inited = 0;
 static volatile int g_intr_enabled = 1;
 static ee_thread_t  g_threads[MAX_EE_THREADS];
@@ -190,6 +191,24 @@ void ps2cell_intc_raise(int cause) {
     dispatch_intc(cause);
 }
 
+void ps2cell_dmac_raise(int ch) {
+    if (!g_kern_inited || ch < 0 || ch >= MAX_EE_DMAC || !g_dmac_enabled[ch]) {
+        return;
+    }
+    for (int i = 0; i < MAX_EE_HANDLERS; ++i) {
+        ee_handler_t h;
+        os_mutex_lock(&g_kern_lock);
+        h = g_dmac[ch][i];
+        os_mutex_unlock(&g_kern_lock);
+        if (!h.used) continue;
+        if (h.is_v2 && h.fn2) {
+            h.fn2(ch, h.arg, NULL);
+        } else if (!h.is_v2 && h.fn1) {
+            h.fn1(ch);
+        }
+    }
+}
+
 #if defined(PS2CELL_PS3)
 static void timer_pump_entry(void *arg)
 #else
@@ -198,10 +217,13 @@ static void *timer_pump_entry(void *arg)
 {
     (void)arg;
     while (g_tick_thread_run) {
-        usleep(500); /* 0.5 ms resolution for EE Timer ISRs & Alarms */
+        usleep(250); /* 0.25 ms resolution for EE Timer ISRs & Alarms */
         uint64_t now = ps2cell_time_us();
 
-        /* Service Hardware Timers T0..T3 compare interrupts */
+        /* Service Hardware Timers T0..T3 compare interrupts.
+         * Hold g_timer_lock across start_us reset + ISR dispatch so T_COUNT never
+         * wraps out-of-phase with a guest 1 ms ISR counter (guaranteeing strictly
+         * monotonic sub-millisecond timestamps in PS2 timer-wrap read loops!). */
         for (int t = 0; t < 4; ++t) {
             uint32_t mode = g_timers[t].mode;
             uint32_t comp = g_timers[t].comp;
@@ -210,11 +232,15 @@ static void *timer_pump_entry(void *arg)
                 uint64_t period_us = ((uint64_t)comp * 1000ULL) / (uint64_t)tpm;
                 if (period_us < 250ULL) period_us = 250ULL;
                 while (now >= g_timers[t].last_fire_us + period_us) {
+                    os_mutex_lock(&g_timer_lock);
                     g_timers[t].last_fire_us += period_us;
+                    g_timers[t].base_count = 0u;
+                    g_timers[t].start_us = g_timers[t].last_fire_us;
                     g_timers[t].mode |= T_MODE_EQUF_M;
                     if (g_intr_enabled) {
                         dispatch_intc(INTC_TIM0 + t);
                     }
+                    os_mutex_unlock(&g_timer_lock);
                 }
             }
         }
@@ -254,6 +280,7 @@ static void ensure_kernel_init(void) {
     }
     g_kern_inited = 1;
     os_mutex_init(&g_kern_lock);
+    os_mutex_init(&g_timer_lock);
     memset(g_threads, 0, sizeof(g_threads));
     memset(g_semas, 0, sizeof(g_semas));
     memset(g_intc, 0, sizeof(g_intc));
@@ -292,6 +319,7 @@ void ps2cell_kernel_shutdown(void) {
 #else
     pthread_join(g_tick_thread, NULL);
 #endif
+    os_mutex_destroy(&g_timer_lock);
     os_mutex_destroy(&g_kern_lock);
     g_kern_inited = 0;
 }
@@ -301,17 +329,28 @@ void ps2cell_kernel_shutdown(void) {
 uint32_t ps2cell_timer_get_count(int timer_id) {
     ensure_kernel_init();
     if (timer_id < 0 || timer_id >= 4) return 0;
+    os_mutex_lock(&g_timer_lock);
     ee_timer_t *tm = &g_timers[timer_id];
     if (!(tm->mode & T_MODE_CUE_M)) {
-        return tm->base_count & 0xFFFFu;
+        uint32_t c = tm->base_count & 0xFFFFu;
+        os_mutex_unlock(&g_timer_lock);
+        return c;
     }
-    uint64_t elapsed_us = ps2cell_time_us() - tm->start_us;
+    uint64_t now = ps2cell_time_us();
+    uint64_t elapsed_us = (now > tm->start_us) ? (now - tm->start_us) : 0ULL;
     uint32_t tpm = timer_ticks_per_ms(tm->mode);
     uint64_t ticks = (elapsed_us * (uint64_t)tpm) / 1000ULL;
     uint32_t cnt = tm->base_count + (uint32_t)ticks;
     if ((tm->mode & T_MODE_ZRET_M) && tm->comp > 0) {
-        cnt %= tm->comp;
+        if (tm->mode & T_MODE_CMPE_M) {
+            /* Clamp at comp-1 until timer_pump_entry atomically fires the compare IRQ
+             * and resets start_us, preventing backwards sub-ms timestamp jumps! */
+            if (cnt >= tm->comp) cnt = tm->comp - 1u;
+        } else {
+            cnt %= tm->comp;
+        }
     }
+    os_mutex_unlock(&g_timer_lock);
     return cnt & 0xFFFFu;
 }
 
@@ -331,13 +370,16 @@ uint32_t ps2cell_timer_get_mode(int timer_id) {
 void ps2cell_timer_put_mode(int timer_id, uint32_t val) {
     ensure_kernel_init();
     if (timer_id < 0 || timer_id >= 4) return;
-    /* Writing 1 to EQUF/OVFF clears the sticky flag bits on PS2 hardware */
+    /* Writing 1 to EQUF/OVFF clears the sticky flag bits on PS2 hardware.
+     * Only initialize start_us/last_fire_us on the 0 -> 1 rising edge of CUE,
+     * never on ISR EQUF-clear writes (which would drift the compare period!). */
+    uint32_t prev_mode  = g_timers[timer_id].mode;
     uint32_t clear_mask = val & (T_MODE_EQUF_M | T_MODE_OVFF_M);
-    uint32_t prev_flags = g_timers[timer_id].mode & (T_MODE_EQUF_M | T_MODE_OVFF_M);
+    uint32_t prev_flags = prev_mode & (T_MODE_EQUF_M | T_MODE_OVFF_M);
     uint32_t new_flags  = prev_flags & ~clear_mask;
     uint64_t now = ps2cell_time_us();
     g_timers[timer_id].mode = (val & ~(T_MODE_EQUF_M | T_MODE_OVFF_M)) | new_flags;
-    if (val & T_MODE_CUE_M) {
+    if ((val & T_MODE_CUE_M) && !(prev_mode & T_MODE_CUE_M)) {
         g_timers[timer_id].start_us = now;
         g_timers[timer_id].last_fire_us = now;
     }
