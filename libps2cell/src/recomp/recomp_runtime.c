@@ -97,7 +97,9 @@ static int guest_intc_trampoline(int cause, void *arg, void *addr) {
     isr_lock();
     uint8_t *mem = recomp_mem_ptr();
     ps2_cpu_t ictx;
-    ps2cell_recomp_cpu_reset(&ictx, slot->func, 0x01FFE000u, g_main_gp);
+    /* Dedicated ISR stack in reserved gap (0x01F00000..0x01FF0000), strictly
+     * below main thread's 0x01FF0000..0x02000000 stack! */
+    ps2cell_recomp_cpu_reset(&ictx, slot->func, 0x01FE8000u, g_main_gp);
     ictx.r[4] = (uint64_t)(uint32_t)cause;
     ictx.r[5] = (uint64_t)slot->arg;
     ps2cell_recomp_call(&ictx, mem, slot->func);
@@ -111,7 +113,7 @@ static int guest_dmac_trampoline(int ch, void *arg, void *addr) {
     static __thread uint32_t tls_dmac_depth = 0u;
     guest_intc_t *slot = (guest_intc_t *)arg;
     if (!slot || !slot->used || !slot->func || tls_dmac_depth >= 4u) return 0;
-    uint32_t sp = 0x01FFA000u - tls_dmac_depth * 0x1000u;
+    uint32_t sp = 0x01FD8000u - tls_dmac_depth * 0x2000u;
     tls_dmac_depth++;
     uint8_t *mem = recomp_mem_ptr();
     ps2_cpu_t dctx;
@@ -133,7 +135,7 @@ static void guest_alarm_trampoline(int aid, uint16_t time_ticks, void *arg) {
     isr_lock();
     uint8_t *mem = recomp_mem_ptr();
     ps2_cpu_t actx;
-    ps2cell_recomp_cpu_reset(&actx, fn, 0x01FFC000u, g_main_gp);
+    ps2cell_recomp_cpu_reset(&actx, fn, 0x01FE0000u, g_main_gp);
     actx.r[4] = (uint64_t)(uint32_t)aid;
     actx.r[5] = (uint64_t)time_ticks;
     actx.r[6] = (uint64_t)uarg;
@@ -362,6 +364,13 @@ void ps2cell_recomp_register_table(const ps2_recomp_entry_t *entries, size_t cou
 void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
     (void)mem;
     if (guest_pc == 0u) {
+        static uint32_t zero_call_log = 0u;
+        if (zero_call_log < 8u) {
+            zero_call_log++;
+            ps2cell_log("ps2cell_recomp: ZERO indirect call #%u tid=%d ra=0x%08x r4=0x%08x r16=0x%08x r17=0x%08x r18=0x%08x sp=0x%08x\n",
+                        zero_call_log, GetThreadId(), (uint32_t)ctx->r[31], (uint32_t)ctx->r[4],
+                        (uint32_t)ctx->r[16], (uint32_t)ctx->r[17], (uint32_t)ctx->r[18], (uint32_t)ctx->r[29]);
+        }
         ctx->halt = 1u;
         return;
     }
@@ -420,6 +429,45 @@ void ps2cell_recomp_vu0_callms(ps2_cpu_t *ctx, uint32_t start_pc) {
  * Arguments: a0=r[4], a1=r[5], a2=r[6], a3=r[7]; Return value: v0=r[2]. */
 
 static uint32_t g_gs_imr_shadow = 0x0000FF00u;
+extern volatile uint64_t g_ps2cell_last_flip_us;
+extern volatile uint64_t g_ps2cell_last_poll_us;
+extern volatile uint32_t g_ps2cell_tid1_pc;
+extern volatile uint32_t g_ps2cell_tid1_ra;
+extern volatile uint32_t g_ps2cell_tid1_sys;
+extern void ps2cell_rsx_shutdown(void);
+extern void ps2cell_spu2_shutdown(void);
+
+static void recomp_main_thread_heartbeat(uint32_t pc, uint32_t ra, uint32_t sys_num, uint32_t a0) {
+    static uint32_t hb_div = 0u;
+    static uint64_t last_hb_log_us = 0ULL;
+    if (GetThreadId() != 1) return;
+    g_ps2cell_tid1_pc  = pc;
+    g_ps2cell_tid1_ra  = ra;
+    g_ps2cell_tid1_sys = sys_num;
+    if ((++hb_div & 1023u) != 0u) return;
+    uint64_t now = ps2cell_time_us();
+    if (g_ps2cell_last_poll_us == 0ULL) {
+        g_ps2cell_last_poll_us = now;
+        g_ps2cell_last_flip_us = now;
+        return;
+    }
+    if (now - g_ps2cell_last_poll_us >= 50000ULL) {
+        g_ps2cell_last_poll_us = now;
+        if (!ps2cell_poll_system()) {
+            ps2cell_rsx_shutdown();
+            ps2cell_spu2_shutdown();
+            ps2cell_shutdown();
+            exit(0);
+        }
+    }
+    if (g_ps2cell_last_flip_us != 0ULL && now - g_ps2cell_last_flip_us >= 2000000ULL &&
+        now - last_hb_log_us >= 2000000ULL) {
+        last_hb_log_us = now;
+        ps2cell_log("  [HEARTBEAT] tid=1 no-flip=%llu ms pc=0x%08x ra=0x%08x sys=0x%02x a0=0x%x\n",
+                    (unsigned long long)((now - g_ps2cell_last_flip_us) / 1000ULL),
+                    pc, ra, sys_num, a0);
+    }
+}
 
 void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
     ctx->syscalls_executed++;
@@ -431,6 +479,8 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
     uint32_t a2 = (uint32_t)ctx->r[6];
     uint32_t a3 = (uint32_t)ctx->r[7];
     int64_t  ret = 0;
+
+    recomp_main_thread_heartbeat(ctx->pc, (uint32_t)ctx->r[31], num, a0);
 
 #ifdef PS2CELL_RECOMP_TRACE
     if (ctx->syscalls_executed <= 120u ||
@@ -613,7 +663,7 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
             break;
         case 0x3Cu: /* InitMainThread(gp, stack, stack_size, args, root) -> stack_top */
             if (a0 != 0u) g_main_gp = a0;
-            ret = (a1 != 0u) ? (int64_t)(a1 + a2) : (int64_t)0x01FFF000u;
+            ret = (a1 != 0u && a1 != 0xFFFFFFFFu) ? (int64_t)(a1 + a2) : (int64_t)0x01FFF000u;
             break;
         case 0x3Du: /* InitHeap(heap, heap_size) -> heap_end */
             g_heap_end = (a1 == 0xFFFFFFFFu) ? 0x01F00000u : (a0 + a1);

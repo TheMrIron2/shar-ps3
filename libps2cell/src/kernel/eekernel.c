@@ -95,6 +95,7 @@ typedef struct {
     int            priority;
     int            wakeup_count;
     int            suspend_count;
+    int            wait_sid;
     void         (*entry)(void *);
     void          *arg;
     os_thread_t    native_thr;
@@ -124,9 +125,11 @@ typedef struct {
 } ee_handler_t;
 
 typedef struct {
+    volatile uint32_t seq;
     uint32_t mode;
     uint32_t comp;
     uint64_t start_us;
+    uint64_t start_tb;
     uint32_t base_count;
     uint64_t last_fire_us;
 } ee_timer_t;
@@ -158,6 +161,15 @@ static __thread int tls_ee_tid = 1; /* Main thread is always EE TID 1 */
 static volatile int g_tick_thread_run = 0;
 static os_thread_t  g_tick_thread;
 
+/* Diagnostic telemetry updated by recomp_runtime.c / recomp_mmio.c */
+volatile uint64_t g_ps2cell_last_flip_us = 0ULL;
+volatile uint64_t g_ps2cell_last_poll_us = 0ULL;
+volatile uint32_t g_ps2cell_tid1_pc  = 0u;
+volatile uint32_t g_ps2cell_tid1_ra  = 0u;
+volatile uint32_t g_ps2cell_tid1_sys = 0u;
+volatile uint32_t g_ps2cell_last_rpc_sid = 0u;
+volatile uint32_t g_ps2cell_last_rpc_fno = 0u;
+
 /* PS2 EE Bus Clock = 147.456 MHz; prescaler divisors from T_MODE[1:0]: 1, 16, 256, HBlank(9370) */
 static uint32_t timer_ticks_per_ms(uint32_t mode) {
     switch (mode & 3u) {
@@ -172,16 +184,18 @@ static void dispatch_intc(int cause) {
     if (cause < 0 || cause >= MAX_EE_INTC || !g_intc_enabled[cause]) {
         return;
     }
+    ee_handler_t snap[MAX_EE_HANDLERS];
+    int n = 0;
     for (int i = 0; i < MAX_EE_HANDLERS; ++i) {
-        ee_handler_t h;
-        os_mutex_lock(&g_kern_lock);
-        h = g_intc[cause][i];
-        os_mutex_unlock(&g_kern_lock);
-        if (!h.used) continue;
-        if (h.is_v2 && h.fn2) {
-            h.fn2(cause, h.arg, NULL);
-        } else if (!h.is_v2 && h.fn1) {
-            h.fn1(cause);
+        if (g_intc[cause][i].used) {
+            snap[n++] = g_intc[cause][i];
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (snap[i].is_v2 && snap[i].fn2) {
+            snap[i].fn2(cause, snap[i].arg, NULL);
+        } else if (!snap[i].is_v2 && snap[i].fn1) {
+            snap[i].fn1(cause);
         }
     }
 }
@@ -232,21 +246,28 @@ static void *timer_pump_entry(void *arg)
                 uint64_t period_us = ((uint64_t)comp * 1000ULL) / (uint64_t)tpm;
                 if (period_us < 250ULL) period_us = 250ULL;
                 while (now >= g_timers[t].last_fire_us + period_us) {
-                    os_mutex_lock(&g_timer_lock);
+                    /* Never wrap T_COUNT to 0 without firing the compare ISR (DI active):
+                     * leave T_COUNT clamped at comp-1 so PS2_Microseconds() never jumps backwards! */
+                    if (!g_intr_enabled) break;
+                    /* Lock-free seqlock odd->even around reset + ISR dispatch:
+                     * zero LV2 sys_mutex_lock syscalls on T_COUNT reads! */
+                    g_timers[t].seq++;
+                    __sync_synchronize();
                     g_timers[t].last_fire_us += period_us;
                     g_timers[t].base_count = 0u;
                     g_timers[t].start_us = g_timers[t].last_fire_us;
+                    g_timers[t].start_tb = ps2cell_ticks();
                     g_timers[t].mode |= T_MODE_EQUF_M;
-                    if (g_intr_enabled) {
-                        dispatch_intc(INTC_TIM0 + t);
-                    }
-                    os_mutex_unlock(&g_timer_lock);
+                    dispatch_intc(INTC_TIM0 + t);
+                    __sync_synchronize();
+                    g_timers[t].seq++;
                 }
             }
         }
 
-        /* Service pending Alarms */
+        /* Service pending Alarms (lock-free fast skip on empty slots!) */
         for (int a = 0; a < MAX_EE_ALARMS; ++a) {
+            if (!g_alarms[a].used || now < g_alarms[a].fire_us) continue;
             void (*cb)(int, uint16_t, void *) = NULL;
             void *cb_arg = NULL;
             int aid = 0;
@@ -264,6 +285,24 @@ static void *timer_pump_entry(void *arg)
 
             if (cb) {
                 cb(aid, raw, cb_arg);
+            }
+        }
+
+        /* Watchdog: if main thread stops flipping frames for >= 3s, dump thread wait states */
+        {
+            static uint64_t last_wd_us = 0ULL;
+            uint64_t lf = g_ps2cell_last_flip_us;
+            if (lf != 0ULL && now > lf && (now - lf) >= 3000000ULL &&
+                (last_wd_us == 0ULL || (now - last_wd_us) >= 3000000ULL)) {
+                last_wd_us = now;
+                ps2cell_log("  [WATCHDOG] no-flip=%llu ms tid1(pc=0x%08x ra=0x%08x sys=0x%02x rpc=0x%08x/%u) wait_sid=[%d,%d,%d,%d,%d,%d,%d]\n",
+                            (unsigned long long)((now - lf) / 1000ULL),
+                            (unsigned)g_ps2cell_tid1_pc, (unsigned)g_ps2cell_tid1_ra,
+                            (unsigned)g_ps2cell_tid1_sys,
+                            (unsigned)g_ps2cell_last_rpc_sid, (unsigned)g_ps2cell_last_rpc_fno,
+                            g_threads[1].wait_sid, g_threads[2].wait_sid, g_threads[3].wait_sid,
+                            g_threads[4].wait_sid, g_threads[5].wait_sid, g_threads[6].wait_sid,
+                            g_threads[7].wait_sid);
             }
         }
     }
@@ -295,6 +334,9 @@ static void ensure_kernel_init(void) {
     g_threads[1].priority = 64;
 #if defined(PS2CELL_PS3)
     sysThreadGetId(&g_threads[1].native_thr);
+    /* Match PS2 EE default main-thread priority (64 -> LV2 1064) so higher-priority
+     * EE worker threads (CDVD/audio prio 1 -> 1001, loader prio 31 -> 1031) aren't starved! */
+    sysThreadSetPriority(g_threads[1].native_thr, 1000 + g_threads[1].priority);
 #endif
     os_mutex_init(&g_threads[1].lock);
     os_cond_init(&g_threads[1].wake_cv, &g_threads[1].lock);
@@ -329,28 +371,64 @@ void ps2cell_kernel_shutdown(void) {
 uint32_t ps2cell_timer_get_count(int timer_id) {
     ensure_kernel_init();
     if (timer_id < 0 || timer_id >= 4) return 0;
-    os_mutex_lock(&g_timer_lock);
     ee_timer_t *tm = &g_timers[timer_id];
-    if (!(tm->mode & T_MODE_CUE_M)) {
-        uint32_t c = tm->base_count & 0xFFFFu;
-        os_mutex_unlock(&g_timer_lock);
-        return c;
+    uint32_t mode, comp, base_count;
+    uint64_t start_us, start_tb;
+    for (;;) {
+        uint32_t s1 = tm->seq;
+        if (s1 & 1u) {
+            __asm__ volatile("" ::: "memory");
+            continue;
+        }
+#if defined(__powerpc__) || defined(__powerpc64__)
+        __asm__ volatile("lwsync" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
+        mode       = tm->mode;
+        comp       = tm->comp;
+        base_count = tm->base_count;
+        start_us   = tm->start_us;
+        start_tb   = tm->start_tb;
+#if defined(__powerpc__) || defined(__powerpc64__)
+        __asm__ volatile("lwsync" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
+        if (tm->seq == s1) break;
     }
+    if (!(mode & T_MODE_CUE_M)) {
+        return base_count & 0xFFFFu;
+    }
+    uint64_t ticks;
+#if defined(PS2CELL_PS3)
+    /* Zero-divide fixed-point conversion directly from 79.8 MHz Cell mftb:
+     * eliminates 2x 70-cycle 64-bit divdu instructions in tight PS2_Microseconds() loops! */
+    static const uint64_t k_tb_mul[4] = {
+        7936324257ULL, /* 147.456 MHz / 79.8 MHz * 2^32 */
+        496020266ULL,  /* 9.216 MHz   / 79.8 MHz * 2^32 (1 ms timer!) */
+        31001267ULL,   /* 576 kHz     / 79.8 MHz * 2^32 */
+        846830ULL      /* 15.734 kHz  / 79.8 MHz * 2^32 */
+    };
+    uint64_t now_tb = ps2cell_ticks();
+    uint64_t dtb = (now_tb > start_tb) ? (now_tb - start_tb) : 0ULL;
+    ticks = (dtb * k_tb_mul[mode & 3u]) >> 32;
+    (void)start_us;
+#else
+    (void)start_tb;
     uint64_t now = ps2cell_time_us();
-    uint64_t elapsed_us = (now > tm->start_us) ? (now - tm->start_us) : 0ULL;
-    uint32_t tpm = timer_ticks_per_ms(tm->mode);
-    uint64_t ticks = (elapsed_us * (uint64_t)tpm) / 1000ULL;
-    uint32_t cnt = tm->base_count + (uint32_t)ticks;
-    if ((tm->mode & T_MODE_ZRET_M) && tm->comp > 0) {
-        if (tm->mode & T_MODE_CMPE_M) {
-            /* Clamp at comp-1 until timer_pump_entry atomically fires the compare IRQ
-             * and resets start_us, preventing backwards sub-ms timestamp jumps! */
-            if (cnt >= tm->comp) cnt = tm->comp - 1u;
+    uint64_t elapsed_us = (now > start_us) ? (now - start_us) : 0ULL;
+    uint32_t tpm = timer_ticks_per_ms(mode);
+    ticks = (elapsed_us * (uint64_t)tpm) / 1000ULL;
+#endif
+    uint32_t cnt = base_count + (uint32_t)ticks;
+    if ((mode & T_MODE_ZRET_M) && comp > 0) {
+        if (mode & T_MODE_CMPE_M) {
+            if (cnt >= comp) cnt = comp - 1u;
         } else {
-            cnt %= tm->comp;
+            cnt %= comp;
         }
     }
-    os_mutex_unlock(&g_timer_lock);
     return cnt & 0xFFFFu;
 }
 
@@ -359,6 +437,7 @@ void ps2cell_timer_put_count(int timer_id, uint32_t val) {
     if (timer_id < 0 || timer_id >= 4) return;
     g_timers[timer_id].base_count = val & 0xFFFFu;
     g_timers[timer_id].start_us = ps2cell_time_us();
+    g_timers[timer_id].start_tb = ps2cell_ticks();
 }
 
 uint32_t ps2cell_timer_get_mode(int timer_id) {
@@ -381,6 +460,7 @@ void ps2cell_timer_put_mode(int timer_id, uint32_t val) {
     g_timers[timer_id].mode = (val & ~(T_MODE_EQUF_M | T_MODE_OVFF_M)) | new_flags;
     if ((val & T_MODE_CUE_M) && !(prev_mode & T_MODE_CUE_M)) {
         g_timers[timer_id].start_us = now;
+        g_timers[timer_id].start_tb = ps2cell_ticks();
         g_timers[timer_id].last_fire_us = now;
     }
 }
@@ -683,9 +763,12 @@ int WaitSema(int sid) {
     }
     uint32_t my_ticket = s->next_ticket++;
     s->waiters++;
+    int tid = GetThreadId();
+    if (tid > 0 && tid < MAX_EE_THREADS) g_threads[tid].wait_sid = sid;
     while (s->used && (int32_t)(s->grant_ticket - my_ticket) <= 0) {
         os_cond_wait(&s->cv, &s->lock);
     }
+    if (tid > 0 && tid < MAX_EE_THREADS) g_threads[tid].wait_sid = 0;
     if (!s->used) {
         os_mutex_unlock(&s->lock);
         return -1;

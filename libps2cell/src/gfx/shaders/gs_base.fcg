@@ -10,15 +10,14 @@ struct FIn {
 float4 main(
     FIn              fin,
     uniform sampler2D u_tex0 : TEXUNIT0,
-    uniform float4   u_gs_mode,   /* x: tme (0/1), y: tfx (0=MOD,1=DEC,2=HI,3=HI2), z: tcc (0=RGB,1=RGBA), w: ate_ref (-1=off) */
-    uniform float4   u_tex_scale  /* x: 1/tw (when FST=1 else 1), y: 1/th, z: 0, w: 0 */
+    uniform float4   u_gs_mode    /* x: tme (0/1), y: tfx (0=MOD,1=DEC,2=HI,3=HI2), z: tcc (0=RGB,1=RGBA), w: ate_ref (-1=off) */
 ) : COLOR {
-    float4 cf = fin.color;
+    /* PS2 GS treats 0x80 (128) as 1.0 for color & alpha modulation! */
+    float4 cf = fin.color * (255.0 / 128.0);
     float4 out_col = cf;
 
     if (u_gs_mode.x > 0.5) {
-        float4 uvq = float4(fin.stq.x * u_tex_scale.x, fin.stq.y * u_tex_scale.y, 0.0, fin.stq.w);
-        float4 ct = tex2Dproj(u_tex0, uvq);
+        float4 ct = tex2Dproj(u_tex0, fin.stq);
         /* Convert PS2 texture alpha (0x80 == 1.0) into [0..2] range */
         float4 ct_ps2 = float4(ct.rgb, ct.a * (255.0 / 128.0));
 

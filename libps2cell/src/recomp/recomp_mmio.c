@@ -86,7 +86,7 @@ static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
     uint32_t call_stk[2] = { 0, 0 };
     int asp = 0;
 
-    uint8_t stack_buf[8192] __attribute__((aligned(16)));
+    static uint8_t s_mfifo_buf[131072] __attribute__((aligned(16)));
     for (uint32_t steps = 0; steps < 65536u && cur != write_ptr; ++steps) {
         uint8_t tag_raw[16];
         dmac_read_mfifo_ring(mem, cur, tag_raw, 16u);
@@ -108,7 +108,7 @@ static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
         uint32_t after_tag = mfifo_wrap(cur + 16u);
         uint32_t bytes = qwc * 16u;
         if (bytes > 0u) {
-            uint8_t *tmp = (bytes <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(bytes);
+            uint8_t *tmp = (bytes <= sizeof(s_mfifo_buf)) ? s_mfifo_buf : (uint8_t *)malloc(bytes);
             if (tmp) {
                 if (id == 0u || id == 3u || id == 4u) {
                     /* REFE / REF / REFS: source is external EE RAM or Scratchpad */
@@ -118,7 +118,7 @@ static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
                     dmac_read_mfifo_ring(mem, after_tag, tmp, bytes);
                 }
                 ps2_dmac_send_normal(ch, tmp, qwc);
-                if (tmp != stack_buf) free(tmp);
+                if (tmp != s_mfifo_buf) free(tmp);
             }
         }
 
@@ -178,9 +178,11 @@ static uint64_t g_ipu_cmd_res = 0x00000000000001B0ULL;
 static uint32_t g_ipu_ctrl    = 0u;
 static uint64_t g_ipu_top     = 0x00000000000001B0ULL;
 static uint32_t g_ipu_frames  = 0u;
-static uint32_t g_ipu_cmd_log = 0u;
+uint32_t g_ps2cell_ipu_cmd_log = 0u;
 
-/* Per-60-frame microsecond profiler accumulator */
+/* Heartbeat / live XMB exit state (defined in eekernel.c) */
+extern volatile uint64_t g_ps2cell_last_flip_us;
+extern volatile uint64_t g_ps2cell_last_poll_us;
 static uint64_t g_prof_dmac_us = 0ULL;
 
 extern void ps2cell_dmac_raise(int ch);
@@ -215,7 +217,7 @@ void ps2cell_mmio_reset(void) {
     g_ipu_ctrl    = 0u;
     g_ipu_top     = 0x00000000000001B0ULL;
     g_ipu_frames  = 0u;
-    g_ipu_cmd_log = 0u;
+    g_ps2cell_ipu_cmd_log = 0u;
     g_prof_dmac_us = 0ULL;
 }
 
@@ -257,15 +259,15 @@ static void dmac_kick_channel(int ch) {
                         mode, (int)tte, r->madr, r->qwc, r->tadr, (g_dmac_ctrl >> 2) & 3u);
         }
 #endif
-        uint8_t stack_buf[8192] __attribute__((aligned(16)));
+        static uint8_t s_dmac_buf[131072] __attribute__((aligned(16)));
         if (mode == 0u) {
             uint32_t bytes = r->qwc * 16u;
             if (bytes > 0u) {
-                uint8_t *tmp = (bytes <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(bytes);
+                uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
                 if (tmp) {
                     dmac_read_bus(mem, r->madr, tmp, bytes);
                     ps2_dmac_send_normal(ch, tmp, r->qwc);
-                    if (tmp != stack_buf) free(tmp);
+                    if (tmp != s_dmac_buf) free(tmp);
                 }
             }
             r->madr += bytes;
@@ -297,11 +299,11 @@ static void dmac_kick_channel(int ch) {
                 uint32_t src_ea = (id == 0u || id == 3u || id == 4u) ? addr32 : (cur + 16u);
                 if (qwc > 0u) {
                     uint32_t bytes = qwc * 16u;
-                    uint8_t *tmp = (bytes <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(bytes);
+                    uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
                     if (tmp) {
                         dmac_read_bus(mem, src_ea, tmp, bytes);
                         ps2_dmac_send_normal(ch, tmp, qwc);
-                        if (tmp != stack_buf) free(tmp);
+                        if (tmp != s_dmac_buf) free(tmp);
                     }
                 }
                 uint32_t next_seq = cur + 16u + qwc * 16u;
@@ -642,10 +644,10 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
             } else {
                 g_ipu_cmd_res = 0ULL;
             }
-            if (g_ipu_cmd_log < 32u) {
-                g_ipu_cmd_log++;
+            if (g_ps2cell_ipu_cmd_log < 32u) {
+                g_ps2cell_ipu_cmd_log++;
                 ps2cell_log("ps2cell_ipu: IPU_CMD #%u op=%u raw=0x%08x frames=%u -> top=0x%08x\n",
-                            g_ipu_cmd_log, op, val, g_ipu_frames, (uint32_t)g_ipu_top);
+                            g_ps2cell_ipu_cmd_log, op, val, g_ipu_frames, (uint32_t)g_ipu_top);
             }
             return;
         }
@@ -705,17 +707,27 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                 uint64_t now_us = ps2cell_time_us();
                 uint32_t fps_x10 = 0;
                 uint32_t dmac_ms_x10 = 0;
+                uint32_t vu1_ms_x10 = 0;
+                uint32_t img_ms_x10 = 0;
+                extern uint64_t g_prof_vu1_us;
+                extern uint64_t g_prof_gif_img_us;
                 if (g_frame_flips >= 60u && g_last_fps_us != 0ULL && now_us > g_last_fps_us) {
                     fps_x10 = (uint32_t)((60ULL * 10000000ULL) / (now_us - g_last_fps_us));
                     dmac_ms_x10 = (uint32_t)((g_prof_dmac_us * 10ULL) / (60ULL * 1000ULL));
+                    vu1_ms_x10  = (uint32_t)((g_prof_vu1_us * 10ULL) / (60ULL * 1000ULL));
+                    img_ms_x10  = (uint32_t)((g_prof_gif_img_us * 10ULL) / (60ULL * 1000ULL));
                 }
                 if (g_frame_flips == 1u || (g_frame_flips % 60u) == 0u) {
                     g_last_fps_us = now_us;
                     g_prof_dmac_us = 0ULL;
+                    g_prof_vu1_us = 0ULL;
+                    g_prof_gif_img_us = 0ULL;
                 }
-                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
+                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (vu1=%u.%u img=%u.%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
                             g_frame_flips, fps_x10 / 10u, fps_x10 % 10u,
                             dmac_ms_x10 / 10u, dmac_ms_x10 % 10u,
+                            vu1_ms_x10 / 10u, vu1_ms_x10 % 10u,
+                            img_ms_x10 / 10u, img_ms_x10 % 10u,
                             gs ? (unsigned long long)gs->giftags_parsed : 0ULL,
                             gs ? (unsigned long long)gs->verts_kicked : 0ULL,
                             gs ? (unsigned long long)gs->prims_drawn : 0ULL,
@@ -725,6 +737,8 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
             if (gs) {
                 ps2_gs_flush_batch(gs);
                 ps2cell_rsx_end_frame_and_flip();
+                g_ps2cell_last_flip_us = ps2cell_time_us();
+                g_ps2cell_last_poll_us = g_ps2cell_last_flip_us;
                 if (!ps2cell_poll_system()) {
                     ps2cell_rsx_shutdown();
                     ps2cell_spu2_shutdown();

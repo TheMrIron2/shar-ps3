@@ -18,6 +18,7 @@ Translates any PlayStation 2 MIPS R5900 ELF32 into Cell-PPU-optimized C11 source
 import argparse
 import collections
 import os
+import re
 import struct
 import sys
 from typing import Dict, List, Optional, Set, Tuple
@@ -646,11 +647,11 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
         ft = rt
         fd = sa
         if rs == 0x00:  # MFC1
-            return f"{{ uint32_t _b; memcpy(&_b, &f[{fs}], 4); {wr_r(rt, '(uint64_t)(int64_t)(int32_t)_b')} }}", None
+            return f"{wr_r(rt, f'(uint64_t)(int64_t)(int32_t)ps2_f32_bits(f[{fs}])')}", None
         if rs == 0x02:  # CFC1
             return wr_r(rt, "(uint64_t)(int64_t)(int32_t)ctx->fcr31"), None
         if rs == 0x04:  # MTC1
-            return f"{{ uint32_t _b = {u32_expr(rt)}; memcpy(&f[{fs}], &_b, 4); }}", None
+            return f"f[{fs}] = ps2_u32_flt({u32_expr(rt)});", None
         if rs == 0x06:  # CTC1
             return f"ctx->fcr31 = {u32_expr(rt)};", None
         if rs == 0x10:  # S-format
@@ -671,7 +672,7 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             if fn == 0x1E: return f"ctx->f_acc = ctx->f_acc + f[{fs}] * f[{ft}];", None  # MADDA.S
             if fn == 0x1F: return f"ctx->f_acc = ctx->f_acc - f[{fs}] * f[{ft}];", None  # MSUBA.S
             if fn == 0x24:  # CVT.W.S
-                return f"{{ int32_t _i = (int32_t)f[{fs}]; memcpy(&f[{fd}], &_i, 4); }}", None
+                return f"f[{fd}] = ps2_u32_flt((uint32_t)(int32_t)f[{fs}]);", None
             if fn == 0x28: return f"f[{fd}] = (f[{fs}] >= f[{ft}]) ? f[{fs}] : f[{ft}];", None  # MAX.S
             if fn == 0x29: return f"f[{fd}] = (f[{fs}] <= f[{ft}]) ? f[{fs}] : f[{ft}];", None  # MIN.S
             if fn == 0x30: return "ctx->fcr31 &= ~(1U << 23);", None  # C.F.S
@@ -679,7 +680,7 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             if fn == 0x34: return f"ctx->fcr31 = (ctx->fcr31 & ~(1U << 23)) | ((f[{fs}] < f[{ft}]) ? (1U << 23) : 0U);", None
             if fn == 0x36: return f"ctx->fcr31 = (ctx->fcr31 & ~(1U << 23)) | ((f[{fs}] <= f[{ft}]) ? (1U << 23) : 0U);", None
         if rs == 0x14 and fn == 0x20:  # CVT.S.W
-            return f"{{ int32_t _i; memcpy(&_i, &f[{fs}], 4); f[{fd}] = (float)_i; }}", None
+            return f"f[{fd}] = (float)(int32_t)ps2_f32_bits(f[{fs}]);", None
         return f"/* UNK COP1 rs=0x{rs:x} fn=0x{fn:x} */", f"COP1:{rs:#x}:{fn:#x}"
 
     # ---------------- MMI (op == 0x1C) ----------------
@@ -1067,14 +1068,12 @@ def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], 
             if pc in elf.rodata_text_ptrs:
                 labels.add(pc)
 
-    lines.append(f"void fn_{start_pc:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{")
-    lines.append("    uint64_t r[32];")
-    lines.append("    float    f[32];")
-    lines.append("    RELOAD_CTX();")
+    body_lines: List[str] = []
 
     pc = start_pc
     deferred_delay_labels: List[Tuple[int, str, int]] = []
     emitted_labels: Set[int] = set()
+    lines = body_lines
     while pc < end_pc:
         if pc in labels:
             lines.append(f"  L_{pc:08x}:;")
@@ -1224,8 +1223,34 @@ def lift_function(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], 
                 lines.append(f"    FLUSH_CTX(); fn_{end_pc:08x}(ctx, mem); return;")
             else:
                 lines.append("    FLUSH_CTX(); return;")
-    lines.append("}")
-    return "\n".join(lines)
+    body = "\n".join(body_lines)
+    # Scalar register localization: declare only MIPS GPRs/FPRs actually touched by this
+    # function as plain C locals (zero 384 B stack arrays, zero out-of-line memcpy calls,
+    # full GCC hardware register allocation + dead load/store elimination across calls!).
+    r_used = sorted({int(m) for m in re.findall(r"(?<![>.])\br\[(\d+)\]", body) if int(m) != 0})
+    f_used = sorted({int(m) for m in re.findall(r"(?<![>.])\bf\[(\d+)\]", body)})
+    r_written = sorted({int(m) for m in re.findall(r"(?<![>.])\br\[(\d+)\]\s*=(?!=)", body) if int(m) != 0})
+    f_written = sorted({int(m) for m in re.findall(r"(?<![>.])\bf\[(\d+)\]\s*=(?!=)", body)})
+
+    body = re.sub(r"(?<![>.])\br\[0\]", "0ULL", body)
+    body = re.sub(r"(?<![>.])\br\[(\d+)\]", r"r\1", body)
+    body = re.sub(r"(?<![>.])\bf\[(\d+)\]", r"f\1", body)
+
+    flush_parts = [f"ctx->r[{i}] = r{i};" for i in r_written] + [f"ctx->f[{j}] = f{j};" for j in f_written]
+    reload_parts = [f"r{i} = ctx->r[{i}];" for i in r_used] + [f"f{j} = ctx->f[{j}];" for j in f_used]
+    flush_code = " ".join(flush_parts) if flush_parts else "/* flush */"
+    reload_code = " ".join(reload_parts) if reload_parts else "/* reload */"
+
+    body = body.replace("FLUSH_CTX();", flush_code).replace("RELOAD_CTX();", reload_code)
+
+    out_lines = [f"void fn_{start_pc:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{"]
+    if r_used:
+        out_lines.append("    uint64_t " + ", ".join(f"r{i} = ctx->r[{i}]" for i in r_used) + ";")
+    if f_used:
+        out_lines.append("    float " + ", ".join(f"f{j} = ctx->f[{j}]" for j in f_used) + ";")
+    out_lines.append(body)
+    out_lines.append("}")
+    return "\n".join(out_lines)
 
 
 COMMON_HEADER = """/* Auto-generated by ps2recomp_cell (clean-room Cell-PPU MIPS R5900 static recompiler). */
@@ -1234,8 +1259,8 @@ COMMON_HEADER = """/* Auto-generated by ps2recomp_cell (clean-room Cell-PPU MIPS
 #include <math.h>
 #include <string.h>
 
-#define RELOAD_CTX() do { memcpy(r, ctx->r, sizeof(r)); r[0] = 0ULL; memcpy(f, ctx->f, sizeof(f)); } while (0)
-#define FLUSH_CTX()  do { r[0] = 0ULL; memcpy(ctx->r, r, sizeof(r)); memcpy(ctx->f, f, sizeof(f)); } while (0)
+static inline uint32_t ps2_f32_bits(float v) { union { float f; uint32_t u; } x; x.f = v; return x.u; }
+static inline float    ps2_u32_flt(uint32_t u) { union { uint32_t u; float f; } x; x.u = u; return x.f; }
 """
 
 

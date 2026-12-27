@@ -286,12 +286,13 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
         v.t = (float)((gs->uv >> 16) & 0x3FFFu) * (1.0f / 16.0f);
         v.q = 1.0f;
     } else {
-        uint32_t sb = (uint32_t)(gs->st & 0xFFFFFFFFu);
-        uint32_t tb = (uint32_t)(gs->st >> 32);
-        uint32_t qb = (uint32_t)(gs->rgbaq >> 32);
-        memcpy(&v.s, &sb, sizeof(float));
-        memcpy(&v.t, &tb, sizeof(float));
-        memcpy(&v.q, &qb, sizeof(float));
+        union { uint32_t u; float f; } su, tu, qu;
+        su.u = (uint32_t)(gs->st & 0xFFFFFFFFu);
+        tu.u = (uint32_t)(gs->st >> 32);
+        qu.u = (uint32_t)(gs->rgbaq >> 32);
+        v.s = su.f;
+        v.t = tu.f;
+        v.q = qu.f;
     }
 
     v.r = (uint8_t)(gs->rgbaq & 0xFFu);
@@ -386,8 +387,11 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
     }
 }
 
+uint64_t g_prof_gif_img_us = 0ULL;
+
 static void gs_write_hwreg_image_bulk(ps2_gs_t *gs, const uint8_t *qwords_le, uint32_t n_qwords) {
     if (!gs->vram || !gs->trx_active || n_qwords == 0u) return;
+    uint64_t ti0 = ps2cell_time_us();
 
     uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu); /* 64-word block address! */
     uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
@@ -411,20 +415,34 @@ static void gs_write_hwreg_image_bulk(ps2_gs_t *gs, const uint8_t *qwords_le, ui
             uint32_t by = ((y >> 3) & 3u) * 8u;
             uint32_t col = (y >> 1) & 3u;
             uint32_t c_row = (y & 1u) * 8u;
-            for (uint32_t p = 0; p < 4u && ty < rrh; ++p) {
-                uint32_t x = dsax + tx;
-                uint32_t blk = dbp + ((py + (x >> 6)) << 5) + k_block_32[by + ((x >> 3) & 7u)];
-                uint32_t pix = k_col_32[c_row + (x & 7u)];
-                uint32_t addr = (((blk << 6) + (col << 4) + pix) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
-                memcpy(vram + addr, qw + p * 4u, 4u);
-                if (++tx >= rrw) {
-                    tx = 0u;
-                    ty++;
-                    y = dsay + ty;
-                    py = (y >> 5) * bw;
-                    by = ((y >> 3) & 3u) * 8u;
-                    col = (y >> 1) & 3u;
-                    c_row = (y & 1u) * 8u;
+            /* Fast path: 4-pixel aligned chunk inside one 8x2 PSMCT32 column */
+            if (((dsax + tx) & 3u) == 0u && tx + 4u <= rrw) {
+                uint32_t x0 = dsax + tx;
+                uint32_t blk = dbp + ((py + (x0 >> 6)) << 5) + k_block_32[by + ((x0 >> 3) & 7u)];
+                uint32_t cbase = ((blk << 6) + (col << 4)) * 4u;
+                uint32_t cidx = c_row + (x0 & 7u);
+                memcpy(vram + ((cbase + (uint32_t)k_col_32[cidx + 0u] * 4u) & (PS2_GS_VRAM_SIZE - 1u)), qw + 0,  4u);
+                memcpy(vram + ((cbase + (uint32_t)k_col_32[cidx + 1u] * 4u) & (PS2_GS_VRAM_SIZE - 1u)), qw + 4,  4u);
+                memcpy(vram + ((cbase + (uint32_t)k_col_32[cidx + 2u] * 4u) & (PS2_GS_VRAM_SIZE - 1u)), qw + 8,  4u);
+                memcpy(vram + ((cbase + (uint32_t)k_col_32[cidx + 3u] * 4u) & (PS2_GS_VRAM_SIZE - 1u)), qw + 12, 4u);
+                tx += 4u;
+                if (tx >= rrw) { tx = 0u; ty++; }
+            } else {
+                for (uint32_t p = 0; p < 4u && ty < rrh; ++p) {
+                    uint32_t x = dsax + tx;
+                    uint32_t blk = dbp + ((py + (x >> 6)) << 5) + k_block_32[by + ((x >> 3) & 7u)];
+                    uint32_t pix = k_col_32[c_row + (x & 7u)];
+                    uint32_t addr = (((blk << 6) + (col << 4) + pix) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
+                    memcpy(vram + addr, qw + p * 4u, 4u);
+                    if (++tx >= rrw) {
+                        tx = 0u;
+                        ty++;
+                        y = dsay + ty;
+                        py = (y >> 5) * bw;
+                        by = ((y >> 3) & 3u) * 8u;
+                        col = (y >> 1) & 3u;
+                        c_row = (y & 1u) * 8u;
+                    }
                 }
             }
         }
@@ -533,6 +551,7 @@ static void gs_write_hwreg_image_bulk(ps2_gs_t *gs, const uint8_t *qwords_le, ui
     if (ty >= rrh) {
         gs->trx_active = 0u;
     }
+    g_prof_gif_img_us += (ps2cell_time_us() - ti0);
 }
 
 static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
@@ -595,6 +614,8 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
         case 0x52u: gs->trxreg = val; break;
         case 0x53u: /* TRXDIR: 0 = Host->Local */
             if ((val & 3u) == 0u) {
+                /* Flush pending draws BEFORE overwriting GS VRAM textures */
+                ps2_gs_flush_batch(gs);
                 gs->trx_active = 1u;
                 gs->trx_x = 0u;
                 gs->trx_y = 0u;
@@ -728,10 +749,7 @@ static int gs_feed_gif_impl(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qw
             }
 
             if (nloop == 0u) {
-                if (eop) {
-                    ps2_gs_flush_batch(gs);
-                    if (stop_at_eop) break;
-                }
+                if (eop && stop_at_eop) break;
                 continue;
             }
 
@@ -753,10 +771,7 @@ static int gs_feed_gif_impl(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qw
                 gs->gif_reg_idx = 0u;
                 if (--gs->gif_loop_rem == 0u) {
                     gs->gif_active = 0u;
-                    if (gs->gif_eop) {
-                        ps2_gs_flush_batch(gs);
-                        if (stop_at_eop) break;
-                    }
+                    if (gs->gif_eop && stop_at_eop) break;
                 }
             }
         } else if (gs->gif_flg == 1u) { /* REGLIST: 2 x 64-bit regs per qword */
@@ -770,10 +785,7 @@ static int gs_feed_gif_impl(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qw
             q++;
             if (gs->gif_loop_rem == 0u) {
                 gs->gif_active = 0u;
-                if (gs->gif_eop) {
-                    ps2_gs_flush_batch(gs);
-                    if (stop_at_eop) break;
-                }
+                if (gs->gif_eop && stop_at_eop) break;
             }
         } else { /* IMAGE (flg == 2 or 3): NLOOP raw 16-byte image quadwords in bulk */
             uint32_t take = max_qwords - q;
@@ -783,10 +795,7 @@ static int gs_feed_gif_impl(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qw
             gs->gif_loop_rem -= take;
             if (gs->gif_loop_rem == 0u) {
                 gs->gif_active = 0u;
-                if (gs->gif_eop) {
-                    ps2_gs_flush_batch(gs);
-                    if (stop_at_eop) break;
-                }
+                if (gs->gif_eop && stop_at_eop) break;
             }
         }
     }

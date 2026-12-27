@@ -31,21 +31,22 @@ static inline int16_t sign_ext_5(uint32_t v) {
     return (int16_t)v;
 }
 
-static void vu_update_mac_flags(ps2_vu1_t *vu, uint32_t dest_mask, const float res[4]) {
-    uint16_t mac = 0;
-    for (int lane = 0; lane < 4; ++lane) {
-        if (!(dest_mask & (1u << (3 - lane)))) continue;
-        float v = res[lane];
-        int bit_idx = 3 - lane; /* x=3, y=2, z=1, w=0 in PS2 MAC layout */
-        if (v == 0.0f) {
-            mac |= (uint16_t)(1u << bit_idx);       /* Z flag (bits 0..3) */
-        } else if (v < 0.0f) {
-            mac |= (uint16_t)(1u << (4 + bit_idx)); /* S flag (bits 4..7) */
-        }
-    }
+static inline void vu_update_mac_flags(ps2_vu1_t *vu, uint32_t dest_mask, const float res[4]) {
+    /* Branchless MAC Z/S flag update (eliminates up to 8 mispredicted float branches per VU1 op!) */
+    uint32_t z = ((res[0] == 0.0f) ? 8u : 0u) |
+                 ((res[1] == 0.0f) ? 4u : 0u) |
+                 ((res[2] == 0.0f) ? 2u : 0u) |
+                 ((res[3] == 0.0f) ? 1u : 0u);
+    uint32_t s = ((res[0] <  0.0f) ? 8u : 0u) |
+                 ((res[1] <  0.0f) ? 4u : 0u) |
+                 ((res[2] <  0.0f) ? 2u : 0u) |
+                 ((res[3] <  0.0f) ? 1u : 0u);
+    z &= dest_mask;
+    s &= dest_mask;
+    uint16_t mac = (uint16_t)(z | (s << 4));
     vu->mac_flags = mac;
-    if (mac & 0x000Fu) vu->status_flags |= 0x0041u; /* Z + ZS */
-    if (mac & 0x00F0u) vu->status_flags |= 0x0082u; /* S + SS */
+    if (z) vu->status_flags |= 0x0041u;
+    if (s) vu->status_flags |= 0x0082u;
 }
 
 static void vu_r_next(ps2_vu1_t *vu) {
@@ -154,8 +155,10 @@ static void exec_upper(ps2_vu1_t *vu, uint32_t up, vu_upper_res_t *out) {
 
     const float *vfs = vu->vf[fs].f;
     const float *vft = vu->vf[ft].f;
-    /* Direct typed load avoids 40-cycle Cell PPU stack LHS stall from memcpy! */
-    float i_f = *(const float *)(const void *)&vu->i_reg;
+    /* Union load avoids both strict-aliasing warnings and 40-cycle Cell PPU memcpy LHS stalls! */
+    union { uint32_t u; float f; } i_conv;
+    i_conv.u = vu->i_reg;
+    float i_f = i_conv.f;
 
     /* Special2 table (op >= 0x3C): subop = ((up >> 6) & 0x1F) | ((op & 3) << 5) */
     if (op >= 0x3Cu) {
@@ -701,13 +704,15 @@ static void exec_lower(ps2_vu1_t *vu, uint32_t lo, uint16_t next_pc, vu_branch_t
 int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     if (!vu) return -1;
 
-    vu->pc = start_pc & 0x7FFu;
+    uint16_t pc = start_pc & 0x7FFu;
     bool e_pending = false;
     bool branch_pending = false;
     uint16_t branch_target = 0;
+    const uint64_t *code = vu->code;
+    uint64_t executed = vu->insns_executed;
 
     for (uint32_t cyc = 0; cyc < max_cycles; ++cyc) {
-        uint64_t insn = vu->code[vu->pc & 0x7FFu];
+        uint64_t insn = code[pc];
         uint32_t lo   = (uint32_t)(insn & 0xFFFFFFFFu);
         uint32_t up   = (uint32_t)(insn >> 32);
 
@@ -715,14 +720,18 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
         bool e_bit = ((up >> 30) & 1u) != 0u;
         bool t_bit = ((up >> 27) & 1u) != 0u;
 
-        uint16_t next_pc = (uint16_t)((vu->pc + 1u) & 0x7FFu);
+        uint16_t next_pc = (uint16_t)((pc + 1u) & 0x7FFu);
 
         /* 1. Compute Upper instruction from pre-cycle register state (fast-path NOP!) */
         vu_upper_res_t ures;
-        if ((up & 0x07FFFFFFu) == 0x000002FFu) {
-            ures.has_vf_write  = false;
-            ures.has_acc_write = false;
-        } else {
+        ures.has_vf_write  = false;
+        ures.is_int_write  = false;
+        ures.has_acc_write = false;
+        ures.update_mac    = false;
+        ures.vf_reg        = 0u;
+        ures.vf_mask       = 0u;
+        ures.acc_mask      = 0u;
+        if ((up & 0x07FFFFFFu) != 0x000002FFu) {
             exec_upper(vu, up, &ures);
         }
 
@@ -753,23 +762,19 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
             }
         }
 
-        /* Enforce immutable VF00 / VI00 invariants */
-        vu->vf[0].f[0] = 0.0f; vu->vf[0].f[1] = 0.0f;
-        vu->vf[0].f[2] = 0.0f; vu->vf[0].f[3] = 1.0f;
-        vu->vi[0] = 0u;
-
-        vu->insns_executed++;
+        executed++;
 
         /* 4. Advance PC with 1-slot delay semantics for branch and E-bit */
         if (e_pending) {
             vu->pc = next_pc;
+            vu->insns_executed = executed;
             return 0; /* Clean E-bit termination after delay slot */
         }
         if (branch_pending) {
-            vu->pc = branch_target;
+            pc = branch_target;
             branch_pending = false;
         } else {
-            vu->pc = next_pc;
+            pc = next_pc;
         }
 
         if (br.take_branch) {
@@ -780,6 +785,8 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
             e_pending = true;
         }
     }
+    vu->pc = pc;
+    vu->insns_executed = executed;
 #if !defined(__SPU__)
     {
         static uint32_t vu_timeout_log = 0;

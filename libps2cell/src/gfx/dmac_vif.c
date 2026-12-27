@@ -102,6 +102,81 @@ static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
     const uint8_t *in_bytes = (const uint8_t *)payload_le;
     uint32_t in_byte_ofs = 0;
     uint32_t out_qw = addr;
+
+    /* Fast path for common unmasked, normal-mode, skipping/linear UNPACKs (95%+ of 3D geometry!) */
+    if (!use_mask && vif->mode == 0u && (wl == 0u || cl >= wl) && vif->vu1 &&
+        (uint64_t)num * elem_bytes <= (uint64_t)payload_words * 4u)
+    {
+        ps2_vu1_t *vu1 = vif->vu1;
+        uint32_t stride_skip = (wl > 0u && cl > wl) ? (cl - wl) : 0u;
+        uint32_t cyc = 0u;
+        if (vl == 0u && vn == 3u) { /* V4-32: 4x 32-bit words (matrices, positions, colors, GIFtags) */
+            const uint8_t *p = in_bytes;
+            for (uint32_t i = 0; i < num; ++i) {
+                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
+                du[0] = ps2_rd_le32(p + 0u);
+                du[1] = ps2_rd_le32(p + 4u);
+                du[2] = ps2_rd_le32(p + 8u);
+                du[3] = ps2_rd_le32(p + 12u);
+                p += 16u;
+                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+            }
+            vif->unpacks_executed++;
+            return payload_words;
+        } else if (vl == 0u && vn == 2u) { /* V3-32: 3D vertex positions / normals */
+            const uint8_t *p = in_bytes;
+            for (uint32_t i = 0; i < num; ++i) {
+                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
+                du[0] = ps2_rd_le32(p + 0u);
+                du[1] = ps2_rd_le32(p + 4u);
+                du[2] = ps2_rd_le32(p + 8u);
+                du[3] = 0u;
+                p += 12u;
+                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+            }
+            vif->unpacks_executed++;
+            return payload_words;
+        } else if (vl == 0u && vn == 1u) { /* V2-32: float ST UVs */
+            const uint8_t *p = in_bytes;
+            for (uint32_t i = 0; i < num; ++i) {
+                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
+                du[0] = ps2_rd_le32(p + 0u);
+                du[1] = ps2_rd_le32(p + 4u);
+                du[2] = 0u;
+                du[3] = 0u;
+                p += 8u;
+                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+            }
+            vif->unpacks_executed++;
+            return payload_words;
+        } else if (vl == 2u && vn == 3u && usn) { /* V4-8 unsigned: RGBA vertex colors */
+            const uint8_t *p = in_bytes;
+            for (uint32_t i = 0; i < num; ++i) {
+                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
+                du[0] = p[0]; du[1] = p[1]; du[2] = p[2]; du[3] = p[3];
+                p += 4u;
+                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+            }
+            vif->unpacks_executed++;
+            return payload_words;
+        } else if (vl == 1u && vn == 1u) { /* V2-16: packed 16-bit UVs */
+            const uint8_t *p = in_bytes;
+            for (uint32_t i = 0; i < num; ++i) {
+                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
+                uint16_t u0 = ps2_rd_le16(p + 0u);
+                uint16_t u1 = ps2_rd_le16(p + 2u);
+                du[0] = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
+                du[1] = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
+                du[2] = 0u;
+                du[3] = 0u;
+                p += 4u;
+                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+            }
+            vif->unpacks_executed++;
+            return payload_words;
+        }
+    }
+
     uint32_t saved_mask = vif->mask;
     if (!use_mask) {
         vif->mask = 0u;
@@ -169,6 +244,8 @@ static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
     return payload_words;
 }
 
+uint64_t g_prof_vu1_us = 0ULL;
+
 static void vif1_swap_buffers_and_run(ps2_vif1_t *vif, uint16_t start_pc, bool cont) {
     vif->itop = vif->itops;
     vif->top  = vif->tops;
@@ -188,7 +265,9 @@ static void vif1_swap_buffers_and_run(ps2_vif1_t *vif, uint16_t start_pc, bool c
                         cont ? "MSCNT" : "MSCAL", mscal_log, pc, vif->top, vif->itop, vif->base, vif->offset);
         }
 #endif
+        uint64_t tv0 = ps2cell_time_us();
         ps2_vu1_run(vif->vu1, pc, 200000u);
+        g_prof_vu1_us += (ps2cell_time_us() - tv0);
     }
 }
 
@@ -346,7 +425,8 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
             case 0x10u: /* FLUSHE */
             case 0x11u: /* FLUSH */
             case 0x13u: /* FLUSHA */
-                if (vif->gs) ps2_gs_flush_batch(vif->gs);
+                /* State-register changes, TRXDIR, and frame flips flush the RSX batch;
+                 * don't break multi-strip / multi-glyph batching on VIF sync barriers! */
                 break;
             case 0x14u: /* MSCAL */
             case 0x15u: /* MSCALF */

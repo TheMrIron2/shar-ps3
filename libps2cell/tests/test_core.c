@@ -453,6 +453,7 @@ static void test_ps2_gfx_pipeline(void) {
     sceDmaReset(0);
     sceDmaChan *ch1 = sceDmaGetChan(SCE_DMA_VIF1);
     sceDmaSendN(ch1, vif_pkt, (int)(w / 4u));
+    ps2_gs_flush_batch(gs);
 
     CHECK(vif->mpg_insns == 10u && vif->unpacks_executed == 3u,
           "VIF1 MPG + STCYCL skipping UNPACKs executed cleanly");
