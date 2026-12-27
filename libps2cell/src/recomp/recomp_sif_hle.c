@@ -261,7 +261,7 @@ static int hle_rpc_cdvd_ncmd(uint32_t sid, uint32_t fno, void *send_buf, int sen
         }
         static uint32_t cd_read_count = 0;
         cd_read_count++;
-        if (cd_read_count <= 80u || (cd_read_count % 25u) == 0u) {
+        if (cd_read_count <= 20u || (cd_read_count % 50u) == 0u) {
             ps2cell_log("ps2cell_sif_hle: CDVD_READ #%u lsn=%u sectors=%u (%u KB) -> ee=0x%08x\n",
                         cd_read_count, lsn, sectors, (sectors * 2u), dst_ea);
         }
@@ -407,10 +407,292 @@ static int hle_rpc_padman(uint32_t sid, uint32_t fno, void *send_buf, int send_s
 
 static int hle_rpc_mcman(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
                          void *recv_buf, int recv_size, void *user) {
-    (void)sid; (void)fno; (void)send_buf; (void)send_size; (void)user;
-    if (recv_buf && recv_size >= 4) {
+    (void)sid; (void)user;
+    const uint8_t *in = (const uint8_t *)send_buf;
+    uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+    mem += ps2cell_ee_ram_size();
+#endif
+    int res = sceMcResSucceed;
+
+    if (recv_buf && recv_size > 0) {
         memset(recv_buf, 0, (size_t)recv_size);
-        ps2_wr_le32(recv_buf, 0u);
+    }
+
+    switch (fno) {
+        case 0x70u: /* MCSERV INIT */
+        case 0xFEu: /* XMCSERV INIT */
+            sceMcInit();
+            res = 0;
+            if (recv_buf && recv_size >= 12) {
+                ps2_wr_le32((uint8_t *)recv_buf + 0, 0u);
+                ps2_wr_le32((uint8_t *)recv_buf + 4, 0x0300u); /* mcserv_version >= 0x20A (SDK 2.5+) */
+                ps2_wr_le32((uint8_t *)recv_buf + 8, 0x0300u); /* mcman_version  >= 0x20E (SDK 2.5+) */
+                return 0;
+            }
+            break;
+
+        case 0x78u: /* MCSERV GET_INFO */
+        case 0x01u: /* XMCSERV GET_INFO */
+            if (in && send_size >= 32) {
+                int port = (int)ps2_rd_le32(in + 4);
+                int slot = (int)ps2_rd_le32(in + 8);
+                uint32_t param_ea = ps2_rd_le32(in + 28);
+                int type = 0, free_c = 0, fmt = 0;
+                sceMcGetInfo(port, slot, &type, &free_c, &fmt);
+                sceMcSync(0, NULL, &res);
+                if (port != 0 || slot != 0) {
+                    res = -10; /* PS2 no card */
+                }
+                if (param_ea >= 0x00100000u && param_ea < ps2cell_ee_ram_size() - 192u) {
+                    uint8_t ep[192];
+                    memset(ep, 0, sizeof(ep));
+                    ps2_wr_le32(ep + 0, (uint32_t)type);
+                    ps2_wr_le32(ep + 4, (uint32_t)free_c);
+                    ps2_wr_le32(ep + 144, (uint32_t)fmt);
+                    ps2cell_recomp_mem_write(mem, param_ea, ep, (fno == 0x01u) ? 192u : 64u);
+                }
+                static uint32_t mc_info_log = 0u;
+                if (mc_info_log < 4u) {
+                    mc_info_log++;
+                    ps2cell_log("ps2cell_sif_hle: MCMAN GetInfo(port=%d, slot=%d) -> type=%d free=%d fmt=%d res=%d\n",
+                                port, slot, type, free_c, fmt, res);
+                }
+            }
+            break;
+
+        case 0x71u: /* MCSERV OPEN (also MKDIR when flags == 0x40) */
+        case 0x02u: /* XMCSERV OPEN */
+            if (in && send_size >= 24) {
+                int port  = (int)ps2_rd_le32(in + 0);
+                int slot  = (int)ps2_rd_le32(in + 4);
+                int flags = (int)ps2_rd_le32(in + 8);
+                char path[256];
+                size_t maxn = (size_t)(send_size - 20);
+                if (maxn >= sizeof(path)) maxn = sizeof(path) - 1u;
+                memcpy(path, in + 20, maxn);
+                path[maxn] = '\0';
+                if (flags == sceMcFileCreateDir) {
+                    sceMcMkdir(port, slot, path);
+                } else {
+                    sceMcOpen(port, slot, path, flags);
+                }
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x72u: /* MCSERV CLOSE */
+        case 0x03u: /* XMCSERV CLOSE */
+            if (in && send_size >= 4) {
+                sceMcClose((int)ps2_rd_le32(in + 0));
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x75u: /* MCSERV SEEK */
+        case 0x04u: /* XMCSERV SEEK */
+            if (in && send_size >= 24) {
+                int fd     = (int)ps2_rd_le32(in + 0);
+                int offset = (int)ps2_rd_le32(in + 16);
+                int origin = (int)ps2_rd_le32(in + 20);
+                sceMcSeek(fd, offset, origin);
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x73u: /* MCSERV READ */
+        case 0x05u: /* XMCSERV READ */
+            if (in && send_size >= 32) {
+                int fd            = (int)ps2_rd_le32(in + 0);
+                int size          = (int)ps2_rd_le32(in + 12);
+                uint32_t buf_ea   = ps2_rd_le32(in + 24);
+                uint32_t param_ea = ps2_rd_le32(in + 28);
+                if (size > 0 && size <= 4 * 1024 * 1024 && buf_ea >= 0x00100000u) {
+                    uint8_t *tmp = (uint8_t *)malloc((size_t)size);
+                    if (tmp) {
+                        sceMcRead(fd, tmp, size);
+                        sceMcSync(0, NULL, &res);
+                        if (res > 0) {
+                            ps2cell_recomp_mem_write(mem, buf_ea, tmp, (size_t)res);
+                        }
+                        free(tmp);
+                    }
+                }
+                /* Zero mcEndParam size1/size2 so EE post-DMA align fixup doesn't clobber buffer */
+                if (param_ea >= 0x00100000u && param_ea < ps2cell_ee_ram_size() - 64u) {
+                    uint8_t z[16];
+                    memset(z, 0, sizeof(z));
+                    ps2cell_recomp_mem_write(mem, param_ea, z, sizeof(z));
+                }
+            }
+            break;
+
+        case 0x74u: /* MCSERV WRITE */
+        case 0x06u: /* XMCSERV WRITE */
+            if (in && send_size >= 48) {
+                int fd          = (int)ps2_rd_le32(in + 0);
+                int size        = (int)ps2_rd_le32(in + 12);
+                int head_len    = (int)ps2_rd_le32(in + 20);
+                uint32_t buf_ea = ps2_rd_le32(in + 24);
+                int total = 0;
+                if (head_len > 0 && head_len <= 16) {
+                    sceMcWrite(fd, in + 32, head_len);
+                    sceMcSync(0, NULL, &res);
+                    if (res > 0) total += res;
+                }
+                if (size > 0 && size <= 4 * 1024 * 1024 && buf_ea >= 0x00100000u) {
+                    uint8_t *tmp = (uint8_t *)malloc((size_t)size);
+                    if (tmp) {
+                        ps2cell_recomp_mem_read(mem, buf_ea, tmp, (size_t)size);
+                        sceMcWrite(fd, tmp, size);
+                        sceMcSync(0, NULL, &res);
+                        if (res > 0) total += res;
+                        free(tmp);
+                    }
+                }
+                res = (total > 0 || (head_len == 0 && size == 0)) ? total : res;
+            }
+            break;
+
+        case 0x7Au: /* MCSERV FLUSH */
+        case 0x0Au: /* XMCSERV FLUSH */
+            if (in && send_size >= 4) {
+                int fd = (int)ps2_rd_le32(in + 0);
+                if (fd < 0) {
+                    res = sceMcResDeniedPermit;
+                } else {
+                    sceMcFlush(fd);
+                    sceMcSync(0, NULL, &res);
+                }
+            }
+            break;
+
+        case 0x7Bu: /* MCSERV CH_DIR */
+        case 0x0Cu: /* XMCSERV CH_DIR */
+            if (in && send_size >= 24) {
+                int port           = (int)ps2_rd_le32(in + 0);
+                int slot           = (int)ps2_rd_le32(in + 4);
+                uint32_t curdir_ea = ps2_rd_le32(in + 16);
+                char path[256], pwd[256];
+                size_t maxn = (size_t)(send_size - 20);
+                if (maxn >= sizeof(path)) maxn = sizeof(path) - 1u;
+                memcpy(path, in + 20, maxn);
+                path[maxn] = '\0';
+                pwd[0] = '\0';
+                sceMcChdir(port, slot, path, pwd);
+                sceMcSync(0, NULL, &res);
+                if (curdir_ea >= 0x00100000u && curdir_ea < ps2cell_ee_ram_size() - 256u) {
+                    ps2cell_recomp_mem_write(mem, curdir_ea, pwd, strlen(pwd) + 1u);
+                }
+            }
+            break;
+
+        case 0x76u: /* MCSERV GET_DIR */
+        case 0x0Du: /* XMCSERV GET_DIR */
+            if (in && send_size >= 24) {
+                int port         = (int)ps2_rd_le32(in + 0);
+                int slot         = (int)ps2_rd_le32(in + 4);
+                unsigned mode    = ps2_rd_le32(in + 8);
+                int maxent       = (int)ps2_rd_le32(in + 12);
+                uint32_t mct_ea  = ps2_rd_le32(in + 16);
+                char path[256];
+                size_t maxn = (size_t)(send_size - 20);
+                if (maxn >= sizeof(path)) maxn = sizeof(path) - 1u;
+                memcpy(path, in + 20, maxn);
+                path[maxn] = '\0';
+                if (mode != 0u) {
+                    res = 0; /* All entries already returned on mode=0 */
+                } else if (maxent > 0 && maxent <= 256 && mct_ea >= 0x00100000u) {
+                    sceMcTblGetDir *tbl = (sceMcTblGetDir *)calloc((size_t)maxent, sizeof(sceMcTblGetDir));
+                    if (tbl) {
+                        sceMcGetDir(port, slot, path, mode, maxent, tbl);
+                        sceMcSync(0, NULL, &res);
+                        if (res > 0) {
+                            for (int i = 0; i < res && i < maxent; ++i) {
+                                uint8_t ent[64];
+                                memset(ent, 0, sizeof(ent));
+                                ent[0] = tbl[i]._Create.Resv2; ent[1] = tbl[i]._Create.Sec;
+                                ent[2] = tbl[i]._Create.Min;   ent[3] = tbl[i]._Create.Hour;
+                                ent[4] = tbl[i]._Create.Day;   ent[5] = tbl[i]._Create.Month;
+                                ent[6] = (uint8_t)(tbl[i]._Create.Year & 0xFFu);
+                                ent[7] = (uint8_t)(tbl[i]._Create.Year >> 8);
+                                ent[8] = tbl[i]._Modify.Resv2; ent[9] = tbl[i]._Modify.Sec;
+                                ent[10] = tbl[i]._Modify.Min;  ent[11] = tbl[i]._Modify.Hour;
+                                ent[12] = tbl[i]._Modify.Day;  ent[13] = tbl[i]._Modify.Month;
+                                ent[14] = (uint8_t)(tbl[i]._Modify.Year & 0xFFu);
+                                ent[15] = (uint8_t)(tbl[i]._Modify.Year >> 8);
+                                ps2_wr_le32(ent + 16, tbl[i].FileSizeByte);
+                                ent[20] = (uint8_t)(tbl[i].AttrFile & 0xFFu);
+                                ent[21] = (uint8_t)(tbl[i].AttrFile >> 8);
+                                memcpy(ent + 32, tbl[i].EntryName, 32u);
+                                ps2cell_recomp_mem_write(mem, mct_ea + (uint32_t)i * 64u, ent, 64u);
+                            }
+                        }
+                        free(tbl);
+                    }
+                }
+            }
+            break;
+
+        case 0x7Cu: /* MCSERV SET_INFO */
+        case 0x0Eu: /* XMCSERV SET_INFO */
+            res = sceMcResSucceed;
+            break;
+
+        case 0x79u: /* MCSERV DELETE */
+        case 0x0Fu: /* XMCSERV DELETE */
+            if (in && send_size >= 24) {
+                int port = (int)ps2_rd_le32(in + 0);
+                int slot = (int)ps2_rd_le32(in + 4);
+                char path[256];
+                size_t maxn = (size_t)(send_size - 20);
+                if (maxn >= sizeof(path)) maxn = sizeof(path) - 1u;
+                memcpy(path, in + 20, maxn);
+                path[maxn] = '\0';
+                sceMcDelete(port, slot, path);
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x77u: /* MCSERV FORMAT */
+        case 0x10u: /* XMCSERV FORMAT */
+            if (in && send_size >= 12) {
+                sceMcFormat((int)ps2_rd_le32(in + 4), (int)ps2_rd_le32(in + 8));
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x80u: /* MCSERV UNFORMAT */
+        case 0x11u: /* XMCSERV UNFORMAT */
+            if (in && send_size >= 12) {
+                sceMcUnformat((int)ps2_rd_le32(in + 4), (int)ps2_rd_le32(in + 8));
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x12u: /* XMCSERV GET_ENT_SPACE */
+            if (in && send_size >= 24) {
+                sceMcGetEntSpace((int)ps2_rd_le32(in + 0), (int)ps2_rd_le32(in + 4), "");
+                sceMcSync(0, NULL, &res);
+            }
+            break;
+
+        case 0x15u: /* XMCSERV GET_SLOT_MAX (sceMcGetSlotMax) */
+            if (in && send_size >= 8) {
+                int port = (int)ps2_rd_le32(in + 4);
+                res = (port == 0) ? 1 : 0; /* 1 virtual Memory Card slot on Port 1 */
+            } else {
+                res = 1;
+            }
+            break;
+
+        default:
+            res = sceMcResSucceed;
+            break;
+    }
+
+    if (recv_buf && recv_size >= 4) {
+        ps2_wr_le32(recv_buf, (uint32_t)res);
     }
     return 0;
 }
@@ -439,6 +721,13 @@ static int hle_rpc_lgdev(uint32_t sid, uint32_t fno, void *send_buf, int send_si
 }
 
 void ps2cell_hle_sif_init(void) {
+#if defined(PS2CELL_PS3)
+    if (!g_sif_lock_inited) {
+        sys_mutex_attr_t a; sysMutexAttrInitialize(a);
+        sysMutexCreate(&g_sif_lock, &a);
+        g_sif_lock_inited = 1;
+    }
+#endif
     g_next_mod_id = 16u;
     g_iop_heap_ptr = 0x00100000u;
     g_rpc_log_count = 0u;
@@ -529,6 +818,10 @@ void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
         }
     }
 
+    extern volatile uint32_t g_ps2cell_last_rpc_sid;
+    extern volatile uint32_t g_ps2cell_last_rpc_fno;
+    g_ps2cell_last_rpc_sid = sid;
+    g_ps2cell_last_rpc_fno = fno;
     sif_lock();
     int rc = ps2cell_iop_call_rpc_by_sid(sid, fno, sbuf, send_size, rbuf, recv_size);
     sif_unlock();

@@ -13,6 +13,7 @@
 #include "ps2cell/recomp.h"
 #include "ps2cell/spu2.h"
 #include "sce/libcdvd.h"
+#include "sce/libmc.h"
 
 #include "recomp_decls.h"
 
@@ -75,6 +76,12 @@ int main(int argc, char **argv) {
     if (ps2cell_init(&cfg) != 0) {
         return 1;
     }
+#if defined(PS2CELL_PS3)
+    ps2cell_mc_set_root("/dev_hdd0/game/SHAR00001/USRDIR/mc0");
+#else
+    ps2cell_mc_set_root("build/mc0");
+#endif
+    sceMcInit();
 
     ps2cell_spu2_init();
     ps2cell_gfx_init();

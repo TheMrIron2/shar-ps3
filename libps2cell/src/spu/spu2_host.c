@@ -158,7 +158,13 @@ void ps2cell_spu2_voice_set_vol(uint32_t voice, int16_t vol_l, int16_t vol_r) {
 
 void ps2cell_spu2_voice_set_start(uint32_t voice, uint32_t start_addr) {
     if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
-    g_spu2_sh->voices[voice].start_addr = start_addr & 0x1FFFF0u;
+    ps2_spu2_voice_t *vc = &g_spu2_sh->voices[voice];
+    uint32_t aligned = start_addr & 0x1FFFF0u;
+    vc->start_addr = aligned;
+    if (!(vc->flags & PS2_SPU2_VOICE_ACTIVE)) {
+        vc->cur_addr = aligned;
+        vc->spu_nax  = aligned;
+    }
 }
 
 void ps2cell_spu2_voice_set_loop(uint32_t voice, uint32_t loop_addr) {
@@ -169,6 +175,8 @@ void ps2cell_spu2_voice_set_loop(uint32_t voice, uint32_t loop_addr) {
 void ps2cell_spu2_voice_keyon_current(uint32_t voice) {
     if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return;
     ps2_spu2_voice_t *vc = &g_spu2_sh->voices[voice];
+    vc->spu_nax  = vc->start_addr;
+    vc->spu_endx = 0u;
     vc->flags = PS2_SPU2_VOICE_ACTIVE | PS2_SPU2_VOICE_KEYON;
 #if defined(PS2CELL_PS3)
     __asm__ volatile("lwsync" ::: "memory");
@@ -186,6 +194,8 @@ int ps2cell_spu2_voice_keyon(uint32_t voice, uint32_t start_addr, uint32_t pitch
     vc->start_addr = start_addr & 0x1FFFF0u;
     vc->loop_addr  = vc->start_addr;
     vc->cur_addr   = vc->start_addr;
+    vc->spu_nax    = vc->start_addr;
+    vc->spu_endx   = 0u;
     vc->pitch      = pitch;
     vc->vol_left   = vol_l;
     vc->vol_right  = vol_r;
@@ -219,8 +229,14 @@ void ps2cell_spu2_voice_keyoff(uint32_t voice) {
 
 uint32_t ps2cell_spu2_voice_get_nax(uint32_t voice) {
     if (!g_spu2_sh || voice >= PS2_SPU2_TOTAL_VOICES) return 0u;
-    uint32_t nax = g_spu2_sh->voices[voice].spu_nax;
-    return nax ? nax : g_spu2_sh->voices[voice].start_addr;
+    ps2_spu2_voice_t *vc = &g_spu2_sh->voices[voice];
+    /* Stopped voices report start_addr (SSA) so streaming audio players that
+     * reuse a voice channel before KeyOn never observe a stale NAX from a prior clip! */
+    if (!(vc->flags & PS2_SPU2_VOICE_ACTIVE)) {
+        return vc->start_addr;
+    }
+    uint32_t nax = vc->spu_nax;
+    return nax ? nax : vc->start_addr;
 }
 
 uint32_t ps2cell_spu2_get_endx(uint32_t core) {

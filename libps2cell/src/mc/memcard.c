@@ -31,15 +31,38 @@ static void ensure_dir_exists(const char *path) {
     mkdir(path, 0777);
 }
 
+static int mc_wildcard_match(const char *pat, const char *str) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') ++pat;
+            if (!*pat) return 1;
+            while (*str) {
+                if (mc_wildcard_match(pat, str)) return 1;
+                ++str;
+            }
+            return 0;
+        }
+        if (!*str || (*pat != '?' && *pat != *str)) return 0;
+        ++pat;
+        ++str;
+    }
+    return *str == '\0';
+}
+
 static void build_mc_path(char *out, size_t out_sz, const char *name) {
+    int is_abs = (name && (*name == '/' || *name == '\\'));
     while (name && (*name == '/' || *name == '\\')) {
         ++name;
     }
     if (!name || name[0] == '\0') {
-        snprintf(out, out_sz, "%s", g_mc_root);
+        if (!is_abs && g_mc_cwd[0]) {
+            snprintf(out, out_sz, "%.200s/%.120s", g_mc_root, g_mc_cwd);
+        } else {
+            snprintf(out, out_sz, "%s", g_mc_root);
+        }
         return;
     }
-    if (g_mc_cwd[0]) {
+    if (!is_abs && g_mc_cwd[0]) {
         snprintf(out, out_sz, "%.200s/%.120s/%.160s", g_mc_root, g_mc_cwd, name);
     } else {
         snprintf(out, out_sz, "%.200s/%.280s", g_mc_root, name);
@@ -213,13 +236,31 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
         return 0;
     }
     ensure_dir_exists(g_mc_root);
-    char dirpath[512];
-    /* Strip trailing wildcard '*' if present */
+
     char clean[256];
-    snprintf(clean, sizeof(clean), "%s", name ? name : "");
-    char *star = strchr(clean, '*');
-    if (star) *star = '\0';
-    build_mc_path(dirpath, sizeof(dirpath), clean);
+    snprintf(clean, sizeof(clean), "%s", name ? name : "*");
+    for (char *p = clean; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    const char *pattern = "*";
+    char dir_part[256] = "";
+    char *slash = strrchr(clean, '/');
+    if (slash) {
+        size_t dlen = (size_t)(slash - clean);
+        if (dlen >= sizeof(dir_part)) dlen = sizeof(dir_part) - 1u;
+        memcpy(dir_part, clean, dlen);
+        dir_part[dlen] = '\0';
+        pattern = (slash[1] != '\0') ? (slash + 1) : "*";
+        if (dir_part[0] == '\0') {
+            dir_part[0] = '/';
+            dir_part[1] = '\0';
+        }
+    } else if (clean[0] != '\0') {
+        pattern = clean;
+    }
+
+    char dirpath[512];
+    build_mc_path(dirpath, sizeof(dirpath), dir_part);
 
     DIR *d = opendir(dirpath);
     if (!d) {
@@ -230,6 +271,7 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
     struct dirent *de;
     while (count < maxent && (de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!mc_wildcard_match(pattern, de->d_name)) continue;
         sceMcTblGetDir *e = &table[count];
         memset(e, 0, sizeof(*e));
         snprintf((char *)e->EntryName, sizeof(e->EntryName), "%.*s",
@@ -240,7 +282,9 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
         if (stat(full, &st) == 0) {
             e->FileSizeByte = (unsigned int)st.st_size;
             e->AttrFile = S_ISDIR(st.st_mode) ? sceMcFileAttrSubdir : sceMcFileAttrFile;
-            e->AttrFile |= sceMcFileAttrReadable | sceMcFileAttrWriteable;
+            e->AttrFile |= sceMcFileAttrReadable | sceMcFileAttrWriteable | 0x8000u;
+            e->_Create.Year = 2026u; e->_Create.Month = 12u; e->_Create.Day = 27u;
+            e->_Modify.Year = 2026u; e->_Modify.Month = 12u; e->_Modify.Day = 27u;
         }
         count++;
     }
