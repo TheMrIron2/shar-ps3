@@ -60,10 +60,38 @@ Checked against: **PSL1GHT `4c139d963` (2026-12-22)**, **ps3toolchain `nightly-2
 - **Symptom**: `audio.h` declares `u32 readIndex;` with comment `index of currently read block in audio port buffer`. In reality, `readIndex` is a 32-bit effective address pointing to a **64-bit big-endian `u64`** block counter in XDR RAM. Reading 32 bits from an SPU via MFC DMA reads the upper 32 bits (`0`), freezing audio ring tracking.
 - **Upstream opportunity (`PSL1GHT`)**: Clarify the comment in `ppu/include/audio/audio.h` (`EA of 64-bit big-endian read block index`).
 
+**PR draft: Document the audio read index address**
+
+Clarify that `audioPortConfig.readIndex` is a 32-bit effective address of a 64-bit big-endian block counter in
+main memory. A 32-bit SPU DMA read sees only the high word and can leave the audio ring tracker stuck. The
+counter width was verified on real PS3 hardware with the SPU2 implementation.
+
+**Branch:** PSL1GHT `docs/audio-readindex`.
+
 ### 5. `<sys/cond.h>` Missing `#include <ppu-lv2.h>`
 - **Symptom**: Including `<sys/cond.h>` before `<ppu-lv2.h>` fails to compile because inline syscall wrappers reference `LV2_SYSCALL` without pulling in `<ppu-lv2.h>`.
-- **Upstream opportunity (`PSL1GHT`)**: Add `#include <ppu-lv2.h>` to `ppu/include/sys/cond.h` (patch to be added in `upstream/psl1ght/`).
+- **Upstream opportunity (`PSL1GHT`)**: Add `#include <ppu-lv2.h>` to `ppu/include/sys/cond.h`.
+
+**PR draft: Make sys/cond.h self-contained**
+
+Include `<ppu-lv2.h>` from `<sys/cond.h>` so its inline condition-variable wrappers can use `LV2_SYSCALL`
+regardless of include order. The missing dependency surfaced in the PPU build of `eekernel.c`.
+
+**Branch:** PSL1GHT `fix/sys-cond-standalone`. The same include is in the broader `fix/standalone-headers`
+branch. Submit it once.
 
 ### 6. `gcmResetFlipStatus()` Semantics Trap
 - **Symptom**: `gcmResetFlipStatus()` sets flip status to `1` (flip pending), not `0` (ready). Calling it at the end of display init without issuing an initial `gcmSetFlip()` causes `while (gcmGetFlipStatus() != 0)` on Frame 0 to deadlock indefinitely.
 - **Upstream opportunity (`PSL1GHT`)**: Clarify in `gcm_sys.h` that `gcmResetFlipStatus()` arms the status flag to `1` immediately before calling `gcmSetFlip()`.
+
+**PR draft: Clarify the GCM flip status flag**
+
+Document that `gcmResetFlipStatus()` sets the flag to nonzero before enqueueing a flip and that
+`gcmGetFlipStatus()` returns zero on completion. Resetting without enqueueing a flip can leave the initial
+wait stuck. This sequence was verified on PS3 hardware and in RPCS3.
+
+**Branch:** PSL1GHT `docs/gcm-flip-status`. The broader `docs/fix-api-comments` branch overlaps with the
+return-value correction.
+
+OpenAI Codex prepared the local branches and drafted the PR descriptions. Review and edit the drafts
+before submission and disclose any assistance used to prepare or validate the original patches.

@@ -7,7 +7,7 @@ enqueueing gcmSetFlip(). The previous Doxygen comment stated the opposite.
 
 --- a/ppu/include/rsx/gcm_sys.h
 +++ b/ppu/include/rsx/gcm_sys.h
-@@ -1172,9 +1172,9 @@
+@@ -1173,8 +1173,8 @@
  /*! \brief Gets the flip status.
  
  Once a flip occurred, querying for a subsequent flip requires the flip status
