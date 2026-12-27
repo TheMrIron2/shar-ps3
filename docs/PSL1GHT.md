@@ -25,6 +25,7 @@ Checked against: **PSL1GHT `4c139d963` (2026-12-22)**, **ps3toolchain `nightly-2
 | 5 | `PSL1GHT` (`sys/cond.h`) | `<sys/cond.h>` uses `LV2_SYSCALL` macros without `#include <ppu-lv2.h>`, causing compile errors if included standalone | **Tested** (`ppu-gcc` build failure in `eekernel.c`) | [sys-cond-include-ppu-lv2.patch](../upstream/psl1ght/sys-cond-include-ppu-lv2.patch) |
 | 6 | `PSL1GHT` (`librsx` / `gcm_sys.h`) | `gcmGetFlipStatus()` Doxygen is inverted (says `0` = no flip occurred, when `0` actually means flip completed and `gcmResetFlipStatus()` sets it to `1` pending) | **Tested on real PS3 & RPCS3** | [gcm-flip-status-doc.patch](../upstream/psl1ght/gcm-flip-status-doc.patch) |
 | 7 | `PSL1GHT` (`sprxlinker` / `ppu_rules`) | Unlinked `.elf` (without `sprxlinker`) leaves `OS/ABI=0` and zeroed `.opd+16` OPD32 slots; running `sprxlinker` on `.elf` before `ppu-strip` keeps both `.elf` and `.self` bootable | **Tested on RPCS3 & real PS3** | Documented in `Makefile`; candidate `ppu_rules` note |
+| 8 | `ps3toolchain` (newlib 1.20.0 `sys/reent.h`) | `struct __sFILE` declares 32-bit `int _offset;` despite 64-bit `_off_t`/`_fpos_t`, causing `fseeko()`/`fread()` to silently corrupt seeks past **2 GiB (`0x80000000`)** | **Tested on real PS3 & RPCS3** + `__sseek`/`_fseek_r` disassembly | [newlib-sfile-64bit-offset.patch](../upstream/ps3toolchain/newlib-sfile-64bit-offset.patch) |
 
 *(Also tracking all 20 upstream `PSL1GHT`/`ps3toolchain` issues previously identified in `fzgx-ps3/docs/PSL1GHT-fixes.md`, including `rsxSetVertexProgramConstants`, `rsxSetupContextData` 4× end bug, `rsxSetUserCallback` OPD32 bug, newlib 32-bit `setjmp`, `sin_len`, post-flip state reset, and `rsxHeap` uncached VRAM free-list degradation.)*
 
@@ -83,6 +84,22 @@ branch. Submit it once.
 ### 6. `gcmResetFlipStatus()` Semantics Trap
 - **Symptom**: `gcmResetFlipStatus()` sets flip status to `1` (flip pending), not `0` (ready). Calling it at the end of display init without issuing an initial `gcmSetFlip()` causes `while (gcmGetFlipStatus() != 0)` on Frame 0 to deadlock indefinitely.
 - **Upstream opportunity (`PSL1GHT`)**: Clarify in `gcm_sys.h` that `gcmResetFlipStatus()` arms the status flag to `1` immediately before calling `gcmSetFlip()`.
+
+### 8. newlib 1.20.0 (`sys/reent.h`): 32-Bit `FILE->_offset` Silently Corrupts `fseeko()` Past 2 GiB
+- **Symptom**: On `powerpc64-ps3-elf`, `off_t` / `_off_t` / `_fpos_t` are 64-bit (`long long`) and LV2 `sys_fs_lseek` (syscall 818) is natively 64-bit, **but** `__LARGE64_FILES` is not enabled and `newlib/libc/include/sys/reent.h:206` declares `struct __sFILE { ... int _offset; ... };` as a signed 32-bit `int`.
+- **Disassembly Proof** (`powerpc64-ps3-elf` `libc.a` linked into `shar_recomp.elf`):
+  ```asm
+  # __sseek (0x1f951b0..0x1f951c8):
+  bl    ._lseek_r          # returns 64-bit offset 0x0000000080366800 in r3
+  cmpdi r3, -1
+  stw   r3, 140(r31)       # TRUNCATES 64-bit offset to 32-bit int fp->_offset!
+
+  # _fseek_r (0x1f91a84):
+  lwa   r3, 140(r31)       # SIGN-EXTENDS 32-bit fp->_offset -> 0xFFFFFFFF80366800 (-2.14 GiB)!
+  ```
+- **Observed Failure (Real PS3 & RPCS3)**: Reading a PS2 DVD ISO (`SLUS_206.24`) via `fopen`/`fseeko`/`fread` succeeded for every sector below 2 GiB (`lsn <= 833,052`), then on the very first read past 2 GiB (`CDVD_READ #220`, `lsn = 1,050,269`, offset `0x80366800`), `__sseek` truncated `fp->_offset` and the next 11 `fseeko()` calls (`#221..#231`, up to `0x80629000`) failed to invoke `sys_fs_lseek` (confirmed via RPCS3 syscall counter staying stuck at `sys_fs_lseek = 218`), delivering corrupted bytes into the movie audio header and crashing/hanging both real PS3 and RPCS3 while Host Linux (`glibc`) ran cleanly.
+- **Workaround in `libps2cell`**: `libps2cell/src/cdvd/iso9660.c` uses unbuffered POSIX `open()`/`lseek()`/`read()` (`lseek()` → `_lseek_r` → `__librt_lseek_r` → LV2 syscall 818 is verified 100% 64-bit clean), supporting full 4.7 GB / 8.5 GB DVD ISOs.
+- **Upstream Patch (`ps3toolchain` / `newlib`)**: [upstream/ps3toolchain/newlib-sfile-64bit-offset.patch](../upstream/ps3toolchain/newlib-sfile-64bit-offset.patch) changes `int _offset;` to `_off_t _offset;` in `struct __sFILE`.
 
 **PR draft: Clarify the GCM flip status flag**
 

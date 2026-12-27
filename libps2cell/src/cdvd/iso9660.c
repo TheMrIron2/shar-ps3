@@ -5,18 +5,52 @@
 #include "sce/libscf.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ISO9660 Primary Volume Descriptor sits at LSN 16 */
 #define ISO_PVD_LSN 16u
 
-static FILE    *g_iso_fp = NULL;
+/* Use unbuffered POSIX fd (open/lseek/read) rather than stdio FILE* because
+ * PSL1GHT's newlib struct __sFILE declares 32-bit `int _offset`, silently
+ * corrupting fseeko()/fread() past 2 GB (0x80000000) on PS2 DVD ISOs! */
+static int      g_iso_fd = -1;
+static uint64_t g_iso_pos = 0ULL;
 static uint32_t g_root_lsn = 0;
 static uint32_t g_root_size = 0;
 static int      g_cd_err = 0;
+
+static int64_t iso_read_at(uint64_t ofs, void *buf, size_t len) {
+    if (g_iso_fd < 0 || !buf) {
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (g_iso_pos != ofs) {
+        off_t res = lseek(g_iso_fd, (off_t)ofs, SEEK_SET);
+        if (res < 0 || (uint64_t)res != ofs) {
+            g_iso_pos = UINT64_MAX;
+            return -1;
+        }
+        g_iso_pos = ofs;
+    }
+    uint8_t *dst = (uint8_t *)buf;
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = read(g_iso_fd, dst + total, len - total);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+        g_iso_pos += (uint64_t)n;
+    }
+    return (int64_t)total;
+}
 
 static int seg_ieq(const char *iso_name, size_t iso_len, const char *seg, size_t seg_len) {
     /* Strip ISO9660 ";1" version suffix from iso_name for comparison */
@@ -51,34 +85,37 @@ int ps2cell_cdvd_mount_iso(const char *iso_path) {
     if (!iso_path) {
         return -1;
     }
-    FILE *fp = fopen(iso_path, "rb");
-    if (!fp) {
+    int fd = open(iso_path, O_RDONLY);
+    if (fd < 0) {
         return -1;
     }
+    g_iso_fd  = fd;
+    g_iso_pos = 0ULL;
     uint8_t pvd[PS2_CDVD_SECTOR_SIZE];
-    if (fseeko(fp, (off_t)ISO_PVD_LSN * PS2_CDVD_SECTOR_SIZE, SEEK_SET) != 0 ||
-        fread(pvd, 1, sizeof(pvd), fp) != sizeof(pvd)) {
-        fclose(fp);
+    if (iso_read_at((uint64_t)ISO_PVD_LSN * PS2_CDVD_SECTOR_SIZE, pvd, sizeof(pvd)) != (int64_t)sizeof(pvd)) {
+        close(fd);
+        g_iso_fd = -1;
         return -1;
     }
     if (pvd[0] != 1 || memcmp(&pvd[1], "CD001", 5) != 0) {
-        fclose(fp);
+        close(fd);
+        g_iso_fd = -1;
         return -1;
     }
     /* Root directory record begins at PVD offset 156 */
     const uint8_t *root_rec = &pvd[156];
     g_root_lsn  = ps2_rd_le32(&root_rec[2]);
     g_root_size = ps2_rd_le32(&root_rec[10]);
-    g_iso_fp    = fp;
     g_cd_err    = 0;
     return 0;
 }
 
 void ps2cell_cdvd_unmount(void) {
-    if (g_iso_fp) {
-        fclose(g_iso_fp);
-        g_iso_fp = NULL;
+    if (g_iso_fd >= 0) {
+        close(g_iso_fd);
+        g_iso_fd = -1;
     }
+    g_iso_pos = 0ULL;
     g_root_lsn = 0;
     g_root_size = 0;
 }
@@ -86,15 +123,14 @@ void ps2cell_cdvd_unmount(void) {
 static int find_in_dir(uint32_t dir_lsn, uint32_t dir_size,
                        const char *seg, size_t seg_len,
                        uint32_t *out_lsn, uint32_t *out_size, int *out_is_dir) {
-    if (!g_iso_fp || dir_size == 0 || dir_size > (16u * 1024u * 1024u)) {
+    if (g_iso_fd < 0 || dir_size == 0 || dir_size > (16u * 1024u * 1024u)) {
         return -1;
     }
     uint8_t *buf = (uint8_t *)malloc(dir_size);
     if (!buf) {
         return -1;
     }
-    if (fseeko(g_iso_fp, (off_t)dir_lsn * PS2_CDVD_SECTOR_SIZE, SEEK_SET) != 0 ||
-        fread(buf, 1, dir_size, g_iso_fp) != dir_size) {
+    if (iso_read_at((uint64_t)dir_lsn * PS2_CDVD_SECTOR_SIZE, buf, dir_size) != (int64_t)dir_size) {
         free(buf);
         return -1;
     }
@@ -133,7 +169,7 @@ static int find_in_dir(uint32_t dir_lsn, uint32_t dir_size,
 }
 
 int ps2cell_cdvd_search_file(ps2cell_cd_file_t *out, const char *ps2_path) {
-    if (!g_iso_fp || !out || !ps2_path) {
+    if (g_iso_fd < 0 || !out || !ps2_path) {
         return -1;
     }
     /* Strip optional "cdrom0:" prefix */
@@ -191,24 +227,24 @@ int ps2cell_cdvd_search_file(ps2cell_cd_file_t *out, const char *ps2_path) {
 }
 
 int ps2cell_cdvd_read_sectors(uint32_t lsn, uint32_t sectors, void *buf) {
-    if (!g_iso_fp || !buf) {
+    if (g_iso_fd < 0 || !buf) {
         return -1;
     }
     if (sectors == 0) {
         return 0;
     }
-    off_t ofs = (off_t)lsn * PS2_CDVD_SECTOR_SIZE;
+    uint64_t ofs = (uint64_t)lsn * PS2_CDVD_SECTOR_SIZE;
     size_t bytes = (size_t)sectors * PS2_CDVD_SECTOR_SIZE;
-    if (fseeko(g_iso_fp, ofs, SEEK_SET) != 0) {
+    int64_t got = iso_read_at(ofs, buf, bytes);
+    if (got < 0) {
         return -1;
     }
-    size_t got = fread(buf, 1, bytes, g_iso_fp);
-    return (int)(got / PS2_CDVD_SECTOR_SIZE);
+    return (int)((uint64_t)got / PS2_CDVD_SECTOR_SIZE);
 }
 
 int64_t ps2cell_cdvd_read_file_range(const ps2cell_cd_file_t *f,
                                      uint64_t offset, void *buf, size_t len) {
-    if (!g_iso_fp || !f || !buf) {
+    if (g_iso_fd < 0 || !f || !buf) {
         return -1;
     }
     if (offset >= f->size) {
@@ -217,11 +253,8 @@ int64_t ps2cell_cdvd_read_file_range(const ps2cell_cd_file_t *f,
     if (offset + len > f->size) {
         len = (size_t)(f->size - offset);
     }
-    off_t ofs = (off_t)f->lsn * PS2_CDVD_SECTOR_SIZE + (off_t)offset;
-    if (fseeko(g_iso_fp, ofs, SEEK_SET) != 0) {
-        return -1;
-    }
-    return (int64_t)fread(buf, 1, len, g_iso_fp);
+    uint64_t ofs = (uint64_t)f->lsn * PS2_CDVD_SECTOR_SIZE + offset;
+    return iso_read_at(ofs, buf, len);
 }
 
 /* ---------------- Tier 1 SCE libcdvd API ---------------- */
@@ -238,15 +271,15 @@ int sceCdMmode(int media) {
 
 int sceCdDiskReady(int mode) {
     (void)mode;
-    return g_iso_fp ? SCECdComplete : SCECdNotReady;
+    return (g_iso_fd >= 0) ? SCECdComplete : SCECdNotReady;
 }
 
 int sceCdGetDiskType(void) {
-    return g_iso_fp ? SCECdPS2DVD : SCECdNODISC;
+    return (g_iso_fd >= 0) ? SCECdPS2DVD : SCECdNODISC;
 }
 
 int sceCdStatus(void) {
-    return g_iso_fp ? SCECdStatPause : SCECdStatStop;
+    return (g_iso_fd >= 0) ? SCECdStatPause : SCECdStatStop;
 }
 
 int sceCdTrayReq(int param, uint32_t *traychk) {

@@ -1,0 +1,27 @@
+From: libps2cell / shar-ps3 project
+Subject: [PATCH] newlib: widen struct __sFILE::_offset from int to _off_t
+
+On powerpc64-ps3-elf (ps3toolchain / PSL1GHT, newlib 1.20.0), _off_t and
+_fpos_t are 64-bit (`long long`) and LV2 sys_fs_lseek (syscall 818) is
+natively 64-bit, but __LARGE64_FILES is not enabled so stdio uses
+`struct __sFILE` where `_offset` was declared as 32-bit `int`.
+
+As a result, `__sseek` stores the 64-bit lseek return value via a 32-bit
+`stw`, and `_fseek_r` sign-extends it back via `lwa`. Any `fseeko()`/`fread()`
+past 2 GiB (0x80000000) -- e.g. reading DVD9/PS2 ISO images > 2 GiB --
+silently sign-extends `fp->_offset` to a negative 64-bit value and breaks
+subsequent seeks/reads without returning an error.
+
+Change `struct __sFILE::_offset` to `_off_t` (matching upstream newlib).
+
+--- a/newlib/libc/include/sys/reent.h
++++ b/newlib/libc/include/sys/reent.h
+@@ -203,7 +203,7 @@ struct __sFILE {
+ 
+   /* Unix stdio files get aligned to block boundaries on fseek() */
+   int	_blksize;	/* stat.st_blksize (may be != _bf._size) */
+-  int	_offset;	/* current lseek offset */
++  _off_t _offset;	/* current lseek offset */
+ 
+ #ifndef _REENT_SMALL
+   struct _reent *_data;	/* Here for binary compatibility? Remove? */
