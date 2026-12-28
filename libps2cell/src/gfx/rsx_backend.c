@@ -32,7 +32,8 @@ extern const uint8_t gs_base_fpo[];
 #define RSX_DUMMY_TEX_OFS     (8u * 1024u * 1024u - 128u)
 #define RSX_NUM_BUFFERS       3u
 #define RSX_TEX_CACHE_SLOTS   512u
-#define RSX_CONTENT_SLOTS     1024u
+#define RSX_CONTENT_SETS      512u
+#define RSX_CONTENT_WAYS      4u
 #define RSX_FP_RING_SLOTS     256u
 
 typedef struct rsx_gs_vtx {
@@ -115,9 +116,12 @@ typedef struct rsx_fp_variant {
 } rsx_fp_variant_t;
 
 static rsx_tex_slot_t     g_tex_cache[RSX_TEX_CACHE_SLOTS];
-static rsx_content_slot_t g_content_cache[RSX_CONTENT_SLOTS];
+static rsx_content_slot_t g_content_cache[RSX_CONTENT_SETS][RSX_CONTENT_WAYS];
+static uint8_t            g_content_rr[RSX_CONTENT_SETS];
 static rsx_fp_variant_t   g_fp_variants[RSX_FP_RING_SLOTS];
 static uint32_t           g_fp_variant_count = 0u;
+static const ps2_gs_t    *g_attached_gs = NULL;
+static uint32_t           g_vram_gen_at_flip[512];
 
 /* Per-60-frame RSX backend profiler counters */
 static uint32_t g_prof_rsx_frames   = 0u;
@@ -315,25 +319,27 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
     if (tw > 1024u) tw = 1024u;
     if (th > 1024u) th = 1024u;
 
-    /* Content-addressed lookup: catches Pure3D re-uploading identical font/UI/world textures
-     * into the 4 MB GS VRAM every frame -> skips unswizzle + RSX texture cache invalidation! */
+    /* Content-addressed 4-way set-associative lookup: catches Pure3D re-uploading identical
+     * font/UI/world textures into 4 MB GS VRAM without direct-mapped conflict thrashing! */
     uint64_t t_h0 = ps2cell_time_us();
     uint64_t chash = compute_gs_tex_content_hash(gs->vram, tex0, tw, th);
     g_prof_rsx_hash_us += (ps2cell_time_us() - t_h0);
-    uint32_t cidx  = (uint32_t)(chash & (RSX_CONTENT_SLOTS - 1u));
-    rsx_content_slot_t *cslot = &g_content_cache[cidx];
-    if (cslot->valid && cslot->content_hash == chash &&
-        cslot->width == tw && cslot->height == th) {
-        g_prof_rsx_c_hit++;
-        slot->key_tex0    = key;
-        slot->tbp_gen     = tbp_gen;
-        slot->cbp_gen     = cbp_gen;
-        slot->width       = cslot->width;
-        slot->height      = cslot->height;
-        slot->pitch       = cslot->pitch;
-        slot->main_offset = cslot->main_offset;
-        slot->valid       = 1u;
-        return slot;
+    uint32_t cset = (uint32_t)(chash & (RSX_CONTENT_SETS - 1u));
+    rsx_content_slot_t *cway = g_content_cache[cset];
+    for (uint32_t w = 0; w < RSX_CONTENT_WAYS; ++w) {
+        if (cway[w].valid && cway[w].content_hash == chash &&
+            cway[w].width == tw && cway[w].height == th) {
+            g_prof_rsx_c_hit++;
+            slot->key_tex0    = key;
+            slot->tbp_gen     = tbp_gen;
+            slot->cbp_gen     = cbp_gen;
+            slot->width       = cway[w].width;
+            slot->height      = cway[w].height;
+            slot->pitch       = cway[w].pitch;
+            slot->main_offset = cway[w].main_offset;
+            slot->valid       = 1u;
+            return slot;
+        }
     }
 
     uint64_t t_d0 = ps2cell_time_us();
@@ -349,6 +355,7 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
         ofs = RSX_VTX_RING_SIZE;
         memset(g_tex_cache, 0, sizeof(g_tex_cache));
         memset(g_content_cache, 0, sizeof(g_content_cache));
+        memset(g_content_rr, 0, sizeof(g_content_rr));
     }
     /* Decode tightly packed into scratch end of buffer or directly when pitch == tw*4 */
     uint8_t *dst_bytes = g_main_pool + ofs;
@@ -396,6 +403,12 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
     slot->main_offset = g_main_pool_ofs + ofs;
     slot->valid       = 1u;
 
+    uint32_t victim = g_content_rr[cset] & (RSX_CONTENT_WAYS - 1u);
+    for (uint32_t w = 0; w < RSX_CONTENT_WAYS; ++w) {
+        if (!cway[w].valid) { victim = w; break; }
+    }
+    g_content_rr[cset] = (uint8_t)((victim + 1u) & (RSX_CONTENT_WAYS - 1u));
+    rsx_content_slot_t *cslot = &cway[victim];
     cslot->content_hash = chash;
     cslot->width        = tw;
     cslot->height       = th;
@@ -434,12 +447,16 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         }
     }
     uint32_t tex_tbp = (uint32_t)(tex0 & 0x3FFFu);
+    uint32_t tex_pg  = (tex_tbp >> 5) & 511u;
     uint32_t tex_psm = (uint32_t)((tex0 >> 20) & 0x3Fu);
     uint32_t tex_tw  = 1u << ((tex0 >> 26) & 0xFu);
     uint32_t tex_th  = 1u << ((tex0 >> 30) & 0xFu);
+    /* Only allow sampling a known framebuffer slot if TRXDIR actually uploaded fresh
+     * image data (e.g. an FMV frame) to that page DURING THIS FRAME; otherwise it is a
+     * PS2 SwapBuffers / blur copy referencing stale virtual GS VRAM! */
     if (tme && (tex_psm == 0u || tex_psm == 1u || tex_psm == 2u || tex_psm == 10u) &&
         tex_tw >= 512u && tex_th >= 512u &&
-        gs->vram_page_gen[(tex_tbp >> 5) & 511u] == 0u &&
+        gs->vram_page_gen[tex_pg] == g_vram_gen_at_flip[tex_pg] &&
         (tex_tbp == s_seen_fb_tbp[0] || tex_tbp == s_seen_fb_tbp[1])) {
         return;
     }
@@ -747,6 +764,9 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
         return -1;
     }
     memset(g_tex_cache, 0, sizeof(g_tex_cache));
+    memset(g_content_cache, 0, sizeof(g_content_cache));
+    memset(g_content_rr, 0, sizeof(g_content_rr));
+    memset(g_vram_gen_at_flip, 0, sizeof(g_vram_gen_at_flip));
     /* Populate 1x1 white dummy texture (64-byte pitch line) for untextured draws */
     memset(g_main_pool + RSX_DUMMY_TEX_OFS, 0xFF, 64u);
 
@@ -795,9 +815,11 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
 }
 
 void ps2cell_rsx_attach_gs(ps2_gs_t *gs) {
+    g_attached_gs = gs;
     if (gs) {
         gs->draw_cb   = rsx_gs_draw_cb;
         gs->draw_user = NULL;
+        memcpy(g_vram_gen_at_flip, gs->vram_page_gen, sizeof(g_vram_gen_at_flip));
     }
 }
 
@@ -827,6 +849,9 @@ void ps2cell_rsx_shutdown(void) {
 
 void ps2cell_rsx_begin_frame(uint32_t clear_argb) {
     if (!g_rsx_inited) return;
+    if (g_attached_gs) {
+        memcpy(g_vram_gen_at_flip, g_attached_gs->vram_page_gen, sizeof(g_vram_gen_at_flip));
+    }
     /* Mandatory post-flip surface & viewport rebind (fzgx-ps3/docs/PSL1GHT-fixes.md #10) */
     bind_surface_and_viewport(g_cur_buf);
     rsxSetClearColor(g_rsx_ctx, clear_argb);
