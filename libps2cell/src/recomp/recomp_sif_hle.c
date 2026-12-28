@@ -314,6 +314,13 @@ static void pad_write_dma_state(uint32_t port, uint32_t slot, uint32_t dma_ea) {
                 pad_frame[14] = 0xFFu;
             }
         }
+        const char *auto_st = getenv("SHAR_AUTO_PRESS_START");
+        if (auto_st && port == 0u && slot == 0u) {
+            uint32_t f0 = (uint32_t)atoi(auto_st);
+            if (f0 > 0u && g_pad_frame_seq >= f0 && g_pad_frame_seq < f0 + 15u) {
+                pad_frame[2] &= (uint8_t)~0x08u; /* Start pressed */
+            }
+        }
 #endif
     }
     if (connected) {

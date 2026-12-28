@@ -677,6 +677,7 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
             uint32_t idx = (off >> 3) & ((addr < 0x11008000u) ? 0x1FFu : 0x7FFu);
             if (off & 4u) vu->code[idx] = (vu->code[idx] & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
             else          vu->code[idx] = (vu->code[idx] & 0xFFFFFFFF00000000ULL) | (uint64_t)val;
+            vu->code_dirty = 1u;
         } else {
             uint32_t doff = off - 0x4000u;
             uint32_t qw   = (doff >> 4) & ((addr < 0x11008000u) ? 0xFFu : 0x3FFu);

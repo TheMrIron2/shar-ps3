@@ -256,14 +256,6 @@ static void vif1_swap_buffers_and_run(ps2_vif1_t *vif, uint16_t start_pc, bool c
         vif->vu1->top  = vif->top;
         vif->vu1->itop = vif->itop;
         uint16_t pc = cont ? vif->vu1->pc : start_pc;
-#ifdef PS2CELL_GFX_TRACE
-        static uint32_t mscal_log = 0;
-        if (mscal_log < 15u) {
-            mscal_log++;
-            ps2cell_log("  [VIF1 %s #%u] pc=0x%03x top=0x%x itop=0x%x base=0x%x ofs=0x%x\n",
-                        cont ? "MSCNT" : "MSCAL", mscal_log, pc, vif->top, vif->itop, vif->base, vif->offset);
-        }
-#endif
         uint64_t tv0 = ps2cell_time_us();
         ps2_vu1_run(vif->vu1, pc, 200000u);
         g_prof_vu1_us += (ps2cell_time_us() - tv0);

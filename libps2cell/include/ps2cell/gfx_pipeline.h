@@ -45,10 +45,29 @@ typedef struct ps2_gs_vertex {
 typedef void (*ps2_gs_draw_cb)(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
                                uint32_t count, uint8_t prim_type, void *user);
 
+/* Pre-decoded 16-byte VU1 dual-instruction cache entry (32 KB fits in Cell PPU L1 D-cache!) */
+typedef struct ps2_vu1_dec {
+    uint8_t  up_op;
+    uint8_t  up_dest;
+    uint8_t  up_fd;
+    uint8_t  up_fs;
+    uint8_t  up_ft;
+    uint8_t  up_bc;
+    uint8_t  flags;   /* bit0=I, bit1=E|T, bit2=WAITQ_PRE, bit3=UP_MAC */
+    uint8_t  lo_op;
+    uint8_t  lo_dest;
+    uint8_t  lo_fs;
+    uint8_t  lo_ft;
+    uint8_t  lo_id;
+    int32_t  lo_imm;
+} ps2_vu1_dec_t;
+
 /* ---------------- Binary PS2 VU1 Machine State ---------------- */
 struct ps2_vu1 {
     /* 16 KB VU1 Code Memory (2,048 little-endian 64-bit upper|lower pairs) */
     uint64_t code[PS2_VU1_CODE_INSNS] __attribute__((aligned(16)));
+    /* 32 KB Pre-decoded VU1 instruction cache (populated on MPG / MMIO code upload) */
+    ps2_vu1_dec_t dec[PS2_VU1_CODE_INSNS] __attribute__((aligned(16)));
     /* 16 KB VU1 Data Memory (1,024 128-bit quadwords, host-endian floats/u32s) */
     union {
         float    f[4];
@@ -80,7 +99,8 @@ struct ps2_vu1 {
     uint16_t pc;         /* Current PC in 8-byte instruction units (0..2047) */
     uint16_t top;        /* Double-buffer XTOP register (set by VIF1 MSCAL/MSCNT) */
     uint16_t itop;       /* XITOP register (set by VIF1 ITOP) */
-    uint16_t _pad;
+    uint8_t  code_dirty; /* Set if raw vu->code[] was modified via MMIO outside load_code */
+    uint8_t  has_fs_read;/* Nonzero if loaded VU1 microcode reads status_flags (FSEQ/FSAND/FSOR) */
 
     uint64_t insns_executed;
     uint32_t xgkicks_issued;

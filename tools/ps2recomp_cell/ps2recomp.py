@@ -148,7 +148,8 @@ def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
             if base <= tgt < end:
                 cond_branch_targets.add(tgt)
 
-    # 1. Direct JAL targets
+    # 1. Direct JAL targets (always valid function entries, never filtered out)
+    jal_targets: Set[int] = set()
     for i, w in enumerate(words):
         op = (w >> 26) & 0x3F
         if op == 0x03:  # JAL
@@ -156,6 +157,7 @@ def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
             tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
             if base <= tgt < end:
                 starts.add(tgt)
+                jal_targets.add(tgt)
 
     # 1b. Sony EE BIOS syscall stub pattern: `addiu v1, $0, imm` followed by `syscall`
     for i in range(n - 1):
@@ -350,12 +352,21 @@ def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
                 if looks_like_fn_start(idx):
                     starts.add(val)
 
-    # Filter out any bogus split that lands in the branch delay slot of a preceding
-    # control-flow instruction (e.g. `beql v0, zero, target; addiu sp, sp, -64`).
+    # Filter out any bogus heuristic split that lands in the branch delay slot of a
+    # preceding branch instruction (e.g. `beql v0, zero, target; addiu sp, sp, -64`),
+    # while never discarding direct JAL targets (which can follow dead `jr $ra` padding).
+    def is_branch_insn(w: int) -> bool:
+        op = (w >> 26) & 0x3F
+        if op in (0x01, 0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17):
+            return True
+        if op in (0x10, 0x11, 0x12) and ((w >> 21) & 0x1F) == 0x08:
+            return True
+        return False
+
     filtered_starts = []
     for st in sorted(starts):
         idx = (st - base) >> 2
-        if idx > 0 and is_control_flow(words[idx - 1]):
+        if st not in jal_targets and idx > 0 and is_branch_insn(words[idx - 1]):
             continue
         filtered_starts.append(st)
 

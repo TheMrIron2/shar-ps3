@@ -322,13 +322,13 @@ static void test_eekernel_and_mc(void) {
 
 static uint32_t       g_captured_verts = 0;
 static uint8_t        g_captured_prim  = 0xFF;
-static ps2_gs_vertex_t g_captured_tri[3];
+static ps2_gs_vertex_t g_captured_tri[8];
 
 static void test_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
                             uint32_t count, uint8_t prim_type, void *user) {
     (void)gs; (void)user;
     g_captured_prim = prim_type;
-    for (uint32_t i = 0; i < count && g_captured_verts < 3u; ++i) {
+    for (uint32_t i = 0; i < count && g_captured_verts < 8u; ++i) {
         g_captured_tri[g_captured_verts++] = verts[i];
     }
 }
@@ -536,6 +536,37 @@ static void test_ps2_gfx_pipeline(void) {
               fabsf(g_captured_tri[1].x - 140.0f) < 1e-3f &&
               fabsf(g_captured_tri[2].x - 150.0f) < 1e-3f,
               "GS TRIANGLE ADC=1 resets vertex queue phase so subsequent triangles stay aligned");
+    }
+
+    /* Verify GS TRIFAN (prim=5, used by VU1 clipper) keeps v0 anchored without using stale vq[2] */
+    {
+        g_captured_verts = 0u;
+        /* Poison vq[2] with a huge stale coordinate before starting a fresh TRIFAN */
+        gs->vq[2].x = 9999.0f;
+        gs->vq[2].y = 9999.0f;
+        uint32_t gif_fan[20]; /* GIFtag + 4 vertices (2 fan triangles: (0,1,2) and (0,2,3)) */
+        memset(gif_fan, 0, sizeof(gif_fan));
+        uint64_t tag_lo = 4ULL | (1ULL << 15) | (1ULL << 46) | (5ULL << 47) | (1ULL << 60);
+        ps2_wr_le32(&gif_fan[0], (uint32_t)tag_lo);
+        ps2_wr_le32(&gif_fan[1], (uint32_t)(tag_lo >> 32));
+        ps2_wr_le32(&gif_fan[2], 0x5u);
+        for (int v = 0; v < 4; ++v) {
+            uint32_t *q = &gif_fan[4 + v * 4];
+            ps2_wr_le32(&q[0], (uint32_t)((50 + v * 20) * 16));
+            ps2_wr_le32(&q[1], (uint32_t)((60 + v * 10) * 16));
+            ps2_wr_le32(&q[2], 500u);
+            ps2_wr_le32(&q[3], 0x7FFFu);
+        }
+        ps2_gs_feed_gif(gs, gif_fan, 5u);
+        ps2_gs_flush_batch(gs);
+        CHECK(g_captured_verts == 6u &&
+              fabsf(g_captured_tri[0].x - 50.0f) < 1e-3f &&
+              fabsf(g_captured_tri[1].x - 70.0f) < 1e-3f &&
+              fabsf(g_captured_tri[2].x - 90.0f) < 1e-3f &&
+              fabsf(g_captured_tri[3].x - 50.0f) < 1e-3f &&
+              fabsf(g_captured_tri[4].x - 90.0f) < 1e-3f &&
+              fabsf(g_captured_tri[5].x - 110.0f) < 1e-3f,
+              "GS TRIFAN (prim=5) forms (v0,v1,v2)+(v0,v2,v3) cleanly without pulling stale vq[2]");
     }
 
     /* 3. PS2 GS VRAM Swizzle + CSM1 CLUT Test (sub-page block addressing: CLUT & PSMT8 in SAME page!) */

@@ -310,8 +310,8 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
     gs->verts_kicked++;
 
     /* Shift into 3-vertex primitive queue */
-    if (prim_type == 5u && gs->vq_count >= 2u) {
-        /* TRIFAN keeps vq[0] anchored */
+    if (prim_type == 5u && gs->vq_count >= 3u) {
+        /* TRIFAN keeps vq[0] anchored once the first triangle (v0,v1,v2) has been formed */
         gs->vq[1] = gs->vq[2];
         gs->vq[2] = v;
         gs->vq_count = 3u;
