@@ -350,10 +350,18 @@ def discover_functions(elf: PS2Elf) -> List[Tuple[int, int]]:
                 if looks_like_fn_start(idx):
                     starts.add(val)
 
-    sorted_starts = sorted(starts)
+    # Filter out any bogus split that lands in the branch delay slot of a preceding
+    # control-flow instruction (e.g. `beql v0, zero, target; addiu sp, sp, -64`).
+    filtered_starts = []
+    for st in sorted(starts):
+        idx = (st - base) >> 2
+        if idx > 0 and is_control_flow(words[idx - 1]):
+            continue
+        filtered_starts.append(st)
+
     funcs: List[Tuple[int, int]] = []
-    for k, st in enumerate(sorted_starts):
-        en = sorted_starts[k + 1] if k + 1 < len(sorted_starts) else end
+    for k, st in enumerate(filtered_starts):
+        en = filtered_starts[k + 1] if k + 1 < len(filtered_starts) else end
         if en > st:
             funcs.append((st, en))
     return funcs

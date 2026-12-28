@@ -191,11 +191,22 @@ static int rpc_audio_voice(uint32_t sid, uint32_t fno,
     if (fno == VOICE_FNO_SYNC && in && send_size >= 788) {
         uint32_t stamp = ps2_rd_le32(in + 0);
 
-        /* 1. Apply dirty voice parameters across Core 0 (0..23) and Core 1 (24..47) */
+        /* Extract dry & effect routing bitmasks (VMIXL/VMIXR/VMIXEL/VMIXER) when present */
+        uint32_t mix_l[2] = { 0x00FFFFFFu, 0x00FFFFFFu };
+        uint32_t mix_r[2] = { 0x00FFFFFFu, 0x00FFFFFFu };
+        if (send_size >= 820) {
+            mix_l[0] = ps2_rd_le32(in + 788) | ps2_rd_le32(in + 804);
+            mix_l[1] = ps2_rd_le32(in + 792) | ps2_rd_le32(in + 808);
+            mix_r[0] = ps2_rd_le32(in + 796) | ps2_rd_le32(in + 812);
+            mix_r[1] = ps2_rd_le32(in + 800) | ps2_rd_le32(in + 816);
+        }
+
+        /* 1. Apply dirty voice parameters & routing mute masks across Core 0 (0..23) and Core 1 (24..47) */
         for (uint32_t v = 0; v < PS2_SPU2_TOTAL_VOICES; ++v) {
             const uint8_t *vp = in + 4u + v * 16u;
             uint16_t flags = ps2_rd_le16(vp + 6);
-            if (flags == 0u) continue;
+            uint32_t core  = (v >= 24u) ? 1u : 0u;
+            uint32_t bit   = 1u << (v - core * 24u);
 
             if (flags & DIRTY_START_ADDR) {
                 ps2cell_spu2_voice_set_start(v, ps2_rd_le32(vp + 8));
@@ -206,11 +217,12 @@ static int rpc_audio_voice(uint32_t sid, uint32_t fno,
             if (flags & DIRTY_PITCH) {
                 ps2cell_spu2_voice_set_pitch(v, (uint32_t)ps2_rd_le16(vp + 0));
             }
-            if (flags & (DIRTY_VOL_L | DIRTY_VOL_R)) {
-                if (flags & DIRTY_VOL_L) g_voice_vol_l[v] = (int16_t)ps2_rd_le16(vp + 2);
-                if (flags & DIRTY_VOL_R) g_voice_vol_r[v] = (int16_t)ps2_rd_le16(vp + 4);
-                ps2cell_spu2_voice_set_vol(v, g_voice_vol_l[v], g_voice_vol_r[v]);
-            }
+            if (flags & DIRTY_VOL_L) g_voice_vol_l[v] = (int16_t)ps2_rd_le16(vp + 2);
+            if (flags & DIRTY_VOL_R) g_voice_vol_r[v] = (int16_t)ps2_rd_le16(vp + 4);
+
+            int16_t eff_l = (mix_l[core] & bit) ? g_voice_vol_l[v] : 0;
+            int16_t eff_r = (mix_r[core] & bit) ? g_voice_vol_r[v] : 0;
+            ps2cell_spu2_voice_set_vol(v, eff_l, eff_r);
         }
 
         /* 2. Key-off before key-on (matches PS2 SPU2 hardware ordering) */

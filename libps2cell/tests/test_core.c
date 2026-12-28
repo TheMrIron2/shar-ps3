@@ -482,6 +482,62 @@ static void test_ps2_gfx_pipeline(void) {
               "VU1 hardware XTOP (0x6BC) & XITOP (0x6BD) decode exact VIF TOP/ITOP registers");
     }
 
+    /* Verify VU1 DIV 6-cycle Q latency, pre-upper WAITQ commit, and ERLENG + MFP */
+    {
+        uint32_t qefu_prog[12];
+        vu1->q = 0.5f;
+        vu1->q_pending = 0.5f;
+        vu1->q_delay = 0u;
+        vu1->vf[1].f[0] = 3.0f; vu1->vf[1].f[1] = 4.0f; vu1->vf[1].f[2] = 0.0f; vu1->vf[1].f[3] = 4.0f;
+        vu1->vf[2].f[0] = 8.0f; vu1->vf[2].f[1] = 8.0f; vu1->vf[2].f[2] = 8.0f; vu1->vf[2].f[3] = 8.0f;
+        vu1->vf[3].f[0] = 0.0f; vu1->vf[4].f[0] = 0.0f; vu1->vf[5].f[0] = 0.0f;
+        /* Insn 0: DIV Q, vf00.w (1.0), vf01.w (4.0) -> q_pending = 0.25 (6-cycle latency) */
+        emit_vu1_insn(&qefu_prog[0], VU_UP_NOP, (0x40u << 25) | (3u << 23) | (3u << 21) | (1u << 16) | (0u << 11) | (0x0Eu << 6) | 0x3Cu);
+        /* Insn 1: MULq.x vf03, vf02, Q (must read OLD Q=0.5 -> 4.0!) | ERLENG P, vf01 (1/5 = 0.2) */
+        emit_vu1_insn(&qefu_prog[2], (0x8u << 21) | (2u << 11) | (3u << 6) | 0x1Cu,
+                      (0x40u << 25) | (1u << 11) | (0x1Cu << 6) | 0x3Fu);
+        /* Insn 2: MULq.x vf04, vf02, Q | WAITQ (must stall & read NEW Q=0.25 -> 2.0!) */
+        emit_vu1_insn(&qefu_prog[4], (0x8u << 21) | (2u << 11) | (4u << 6) | 0x1Cu,
+                      (0x40u << 25) | (0x0Eu << 6) | 0x3Fu);
+        /* Insn 3: [E] NOP | MFP.x vf05, P (reads 0.2) */
+        emit_vu1_insn(&qefu_prog[6], (1u << 30) | VU_UP_NOP,
+                      (0x40u << 25) | (0x8u << 21) | (5u << 16) | (0x19u << 6) | 0x3Cu);
+        emit_vu1_insn(&qefu_prog[8], VU_UP_NOP, VU_LO_NOP);
+        ps2_vu1_load_code(vu1, 0x110u, qefu_prog, 5u);
+        int rc_qe = ps2_vu1_run(vu1, 0x110u, 16u);
+        CHECK(rc_qe == 0 &&
+              fabsf(vu1->vf[3].f[0] - 4.0f) < 1e-4f &&
+              fabsf(vu1->vf[4].f[0] - 2.0f) < 1e-4f &&
+              fabsf(vu1->vf[5].f[0] - 0.2f) < 1e-4f,
+              "VU1 DIV Q-latency, pre-upper WAITQ commit, and ERLENG/MFP match PS2 hardware");
+    }
+
+    /* Verify GS TRIANGLE ADC=1 (no_draw) still resets vertex queue so next triangle stays aligned */
+    {
+        g_captured_verts = 0u;
+        uint32_t gif_adc[28]; /* GIFtag + 6 vertices (2 triangles: tri0 has ADC=1, tri1 has ADC=0) */
+        memset(gif_adc, 0, sizeof(gif_adc));
+        /* PACKED NLOOP=6, EOP=1, PRE=1, PRIM=3 (TRIANGLE), NREG=1, REGS=0x5 (XYZ2) */
+        uint64_t tag_lo = 6ULL | (1ULL << 15) | (1ULL << 46) | (3ULL << 47) | (1ULL << 60);
+        ps2_wr_le32(&gif_adc[0], (uint32_t)tag_lo);
+        ps2_wr_le32(&gif_adc[1], (uint32_t)(tag_lo >> 32));
+        ps2_wr_le32(&gif_adc[2], 0x5u);
+        for (int v = 0; v < 6; ++v) {
+            uint32_t *q = &gif_adc[4 + v * 4];
+            ps2_wr_le32(&q[0], (uint32_t)((100 + v * 10) * 16));
+            ps2_wr_le32(&q[1], (uint32_t)((200 + v * 10) * 16));
+            ps2_wr_le32(&q[2], 1000u);
+            ps2_wr_le32(&q[3], (v < 3) ? 0x8000u : 0x7FFFu); /* Tri0 culled (ADC=1), Tri1 drawn */
+        }
+        ps2_gs_feed_gif(gs, gif_adc, 7u);
+        ps2_gs_flush_batch(gs);
+        CHECK(g_captured_verts == 3u &&
+              fabsf(g_captured_tri[0].x - 130.0f) < 1e-3f &&
+              fabsf(g_captured_tri[1].x - 140.0f) < 1e-3f &&
+              fabsf(g_captured_tri[2].x - 150.0f) < 1e-3f,
+              "GS TRIANGLE ADC=1 resets vertex queue phase so subsequent triangles stay aligned");
+    }
+
     /* 3. PS2 GS VRAM Swizzle + CSM1 CLUT Test (sub-page block addressing: CLUT & PSMT8 in SAME page!) */
     uint32_t clut_bp_blk = 32u * 10u + 0u; /* Page 10, block 0 (4 blocks for 16x16 CLUT) */
     uint32_t tex8_bp_blk = 32u * 10u + 4u; /* Page 10, block 4 (sub-page texture right after CLUT!) */

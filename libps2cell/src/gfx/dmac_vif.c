@@ -30,16 +30,15 @@ static void vif1_write_vu1_word(ps2_vif1_t *vif, uint32_t qw_addr, uint32_t lane
     uint32_t cyc_clamped = (cycle > 3u) ? 3u : cycle;
     uint32_t m_bits = (vif->mask >> ((cyc_clamped * 4u + lane) * 2u)) & 3u;
 
-    /* Apply STMOD before mask when writing data (mode 1 = +ROW, mode 2 = +ROW & update ROW) */
-    uint32_t data_val = val;
-    if (vif->mode == 1u) {
-        data_val = (uint32_t)((int32_t)val + (int32_t)vif->row[lane]);
-    } else if (vif->mode == 2u) {
-        data_val = (uint32_t)((int32_t)val + (int32_t)vif->row[lane]);
-        vif->row[lane] = data_val;
-    }
-
     if (m_bits == 0u) {
+        /* Apply STMOD only on unmasked data writes (masked lanes must never mutate ROW!) */
+        uint32_t data_val = val;
+        if (vif->mode == 1u) {
+            data_val = (uint32_t)((int32_t)val + (int32_t)vif->row[lane]);
+        } else if (vif->mode == 2u) {
+            data_val = (uint32_t)((int32_t)val + (int32_t)vif->row[lane]);
+            vif->row[lane] = data_val;
+        }
         vif->vu1->data[addr].u[lane] = data_val;
     } else if (m_bits == 1u) {
         vif->vu1->data[addr].u[lane] = vif->row[lane];

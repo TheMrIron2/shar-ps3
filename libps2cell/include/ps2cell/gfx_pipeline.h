@@ -67,6 +67,8 @@ struct ps2_vu1 {
     uint16_t vi[16];     /* 16 x 16-bit integer registers (VI00 = 0 immutable) */
 
     float    q;          /* DIV/SQRT/RSQRT quotient register */
+    float    q_pending;  /* In-flight DIV/SQRT/RSQRT result (6-cycle / 12-cycle latency) */
+    uint32_t q_delay;    /* Remaining cycles until q_pending commits to q (0 = idle) */
     float    p;          /* EFU result register */
     uint32_t i_reg;      /* 32-bit immediate (I-bit) */
     uint32_t r_reg;      /* LFSR random register (bits 22:0 mutable, 31:23 = 0x3F800000) */

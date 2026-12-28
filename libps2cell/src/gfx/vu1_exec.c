@@ -108,6 +108,8 @@ void ps2_vu1_init(ps2_vu1_t *vu, ps2_xgkick_fn xgkick_cb, void *user) {
     vu->vf[0].f[2] = 0.0f;
     vu->vf[0].f[3] = 1.0f;
     vu->q = 1.0f;
+    vu->q_pending = 1.0f;
+    vu->q_delay = 0u;
     vu->r_reg = 0x3F800000u;
     vu->xgkick_cb = xgkick_cb;
     vu->xgkick_user = user;
@@ -446,27 +448,34 @@ static void exec_lower(ps2_vu1_t *vu, uint32_t lo, uint16_t next_pc, vu_branch_t
                     }
                     return;
                 }
-                case 0x0Eu: { /* DIV */
+                case 0x0Eu: { /* DIV (6-cycle hardware latency before Q updates) */
                     uint32_t fsf = (lo >> 21) & 3u;
                     uint32_t ftf = (lo >> 23) & 3u;
                     float num = vu->vf[fs].f[fsf];
                     float den = vu->vf[ft].f[ftf];
-                    vu->q = (den == 0.0f) ? ((num < 0.0f) ? -3.4e38f : 3.4e38f) : (num / den);
+                    vu->q_pending = (den == 0.0f) ? ((num < 0.0f) ? -3.4e38f : 3.4e38f) : (num / den);
+                    vu->q_delay = 6u;
                     return;
                 }
-                case 0x2Eu: { /* SQRT */
+                case 0x2Eu: { /* SQRT (6-cycle hardware latency) */
                     uint32_t ftf = (lo >> 23) & 3u;
-                    vu->q = sqrtf(fabsf(vu->vf[ft].f[ftf]));
+                    vu->q_pending = sqrtf(fabsf(vu->vf[ft].f[ftf]));
+                    vu->q_delay = 6u;
                     return;
                 }
-                case 0x4Eu: { /* RSQRT */
+                case 0x4Eu: { /* RSQRT (12-cycle hardware latency) */
                     uint32_t fsf = (lo >> 21) & 3u;
                     uint32_t ftf = (lo >> 23) & 3u;
                     float den = sqrtf(fabsf(vu->vf[ft].f[ftf]));
-                    vu->q = (den == 0.0f) ? 3.4e38f : (vu->vf[fs].f[fsf] / den);
+                    vu->q_pending = (den == 0.0f) ? 3.4e38f : (vu->vf[fs].f[fsf] / den);
+                    vu->q_delay = 12u;
                     return;
                 }
-                case 0x6Eu: /* WAITQ */
+                case 0x6Eu: /* WAITQ (also pre-committed before exec_upper) */
+                    if (vu->q_delay > 0u) {
+                        vu->q = vu->q_pending;
+                        vu->q_delay = 0u;
+                    }
                     return;
                 case 0x0Fu: { /* MTIR */
                     uint32_t fsf = (lo >> 21) & 3u;
@@ -536,7 +545,62 @@ static void exec_lower(ps2_vu1_t *vu, uint32_t lo, uint16_t next_pc, vu_branch_t
                         vu->xgkick_cb(vu, vu->vi[is] & 0x3FFu, vu->xgkick_user);
                     }
                     return;
+                case 0x1Cu: { /* ESADD P, fs (x^2 + y^2 + z^2) */
+                    const float *v = vu->vf[fs].f;
+                    vu->p = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    return;
+                }
+                case 0x3Cu: { /* ERSADD P, fs (1 / (x^2 + y^2 + z^2)) */
+                    const float *v = vu->vf[fs].f;
+                    float d = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    vu->p = (d == 0.0f) ? 3.4e38f : (1.0f / d);
+                    return;
+                }
+                case 0x5Cu: { /* ELENG P, fs (sqrt(x^2 + y^2 + z^2)) */
+                    const float *v = vu->vf[fs].f;
+                    vu->p = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    return;
+                }
+                case 0x7Cu: { /* ERLENG P, fs (1 / sqrt(x^2 + y^2 + z^2)) */
+                    const float *v = vu->vf[fs].f;
+                    float d = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    vu->p = (d == 0.0f) ? 3.4e38f : (1.0f / d);
+                    return;
+                }
+                case 0x1Du: /* EATANxy P, fs */
+                    vu->p = atan2f(vu->vf[fs].f[1], vu->vf[fs].f[0]);
+                    return;
+                case 0x3Du: /* EATANxz P, fs */
+                    vu->p = atan2f(vu->vf[fs].f[2], vu->vf[fs].f[0]);
+                    return;
+                case 0x5Du: { /* ESUM P, fs */
+                    const float *v = vu->vf[fs].f;
+                    vu->p = v[0] + v[1] + v[2] + v[3];
+                    return;
+                }
+                case 0x7Du: { /* ERCPR P, fs.fsf */
+                    float d = vu->vf[fs].f[(lo >> 21) & 3u];
+                    vu->p = (d == 0.0f) ? 3.4e38f : (1.0f / d);
+                    return;
+                }
+                case 0x1Eu: /* ESQRT P, fs.fsf */
+                    vu->p = sqrtf(fabsf(vu->vf[fs].f[(lo >> 21) & 3u]));
+                    return;
+                case 0x3Eu: { /* ERSQRT P, fs.fsf */
+                    float d = sqrtf(fabsf(vu->vf[fs].f[(lo >> 21) & 3u]));
+                    vu->p = (d == 0.0f) ? 3.4e38f : (1.0f / d);
+                    return;
+                }
+                case 0x5Eu: /* ESIN P, fs.fsf */
+                    vu->p = sinf(vu->vf[fs].f[(lo >> 21) & 3u]);
+                    return;
                 case 0x7Eu: /* WAITP (bits[10:6]=0x1E, fn=0x3F -> 0x7BF) */
+                    return;
+                case 0x1Fu: /* EATAN P, fs.fsf */
+                    vu->p = atanf(vu->vf[fs].f[(lo >> 21) & 3u]);
+                    return;
+                case 0x3Fu: /* EEXP P, fs.fsf */
+                    vu->p = expf(-vu->vf[fs].f[(lo >> 21) & 3u]);
                     return;
                 default:
                     return;
@@ -722,6 +786,13 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
 
         uint16_t next_pc = (uint16_t)((pc + 1u) & 0x7FFu);
 
+        /* 0. Hardware WAITQ stalls before the paired Upper instruction executes,
+         *    so `mulq/addq | waitq` immediately observes the newly finished Q! */
+        if (!i_bit && (lo & 0xFE0007FFu) == 0x800003BFu && vu->q_delay > 0u) {
+            vu->q = vu->q_pending;
+            vu->q_delay = 0u;
+        }
+
         /* 1. Compute Upper instruction from pre-cycle register state (fast-path NOP!) */
         vu_upper_res_t ures;
         ures.has_vf_write  = false;
@@ -762,10 +833,21 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
             }
         }
 
+        /* 3b. Advance in-flight DIV/SQRT/RSQRT Q-pipeline by 1 cycle */
+        if (vu->q_delay > 0u) {
+            if (--vu->q_delay == 0u) {
+                vu->q = vu->q_pending;
+            }
+        }
+
         executed++;
 
         /* 4. Advance PC with 1-slot delay semantics for branch and E-bit */
         if (e_pending) {
+            if (vu->q_delay > 0u) {
+                vu->q = vu->q_pending;
+                vu->q_delay = 0u;
+            }
             vu->pc = next_pc;
             vu->insns_executed = executed;
             return 0; /* Clean E-bit termination after delay slot */

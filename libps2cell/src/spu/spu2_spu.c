@@ -73,22 +73,32 @@ static void mix_block(uint64_t shared_ea) {
 
         int state_changed = 0;
 
-        /* Latch lock-free KeyOff / KeyOn transitions from PPU */
-        if (vc->keyoff_seq != loc->last_keyoff_seq) {
+        /* Latch lock-free KeyOff / KeyOn transitions from PPU.
+         * Use PS2_SPU2_VOICE_ACTIVE to break ties when both KeyOn and KeyOff
+         * occurred within a single 5.3ms block so KeyOn->KeyOff never resurrects a voice! */
+        int got_keyoff = (vc->keyoff_seq != loc->last_keyoff_seq);
+        int got_keyon  = (vc->keyon_seq  != loc->last_keyon_seq);
+        if (got_keyoff) {
             loc->last_keyoff_seq = vc->keyoff_seq;
-            loc->active = 0u;
+            if (!(vc->flags & PS2_SPU2_VOICE_ACTIVE)) {
+                loc->active = 0u;
+            }
             state_changed = 1;
         }
-        if (vc->keyon_seq != loc->last_keyon_seq) {
+        if (got_keyon) {
             loc->last_keyon_seq = vc->keyon_seq;
-            loc->cur_addr  = vc->start_addr & 0x1FFFF0u;
-            loc->loop_addr = vc->loop_addr ? (vc->loop_addr & 0x1FFFF0u) : loc->cur_addr;
-            loc->phase     = PS2_SPU2_VAG_BLOCK_SAMPS << 12;
-            loc->s_1       = 0;
-            loc->s_2       = 0;
-            loc->active    = 1u;
-            loc->endx      = 0u;
-            memset(g_pcm_cache[v], 0, sizeof(g_pcm_cache[v]));
+            if (vc->flags & PS2_SPU2_VOICE_ACTIVE) {
+                loc->cur_addr  = vc->start_addr & 0x1FFFF0u;
+                loc->loop_addr = vc->loop_addr ? (vc->loop_addr & 0x1FFFF0u) : loc->cur_addr;
+                loc->phase     = PS2_SPU2_VAG_BLOCK_SAMPS << 12;
+                loc->s_1       = 0;
+                loc->s_2       = 0;
+                loc->active    = 1u;
+                loc->endx      = 0u;
+                memset(g_pcm_cache[v], 0, sizeof(g_pcm_cache[v]));
+            } else {
+                loc->active = 0u;
+            }
             state_changed = 1;
         }
 
@@ -103,8 +113,13 @@ static void mix_block(uint64_t shared_ea) {
             }
             continue;
         }
-        float gain_l = ((float)vc->vol_left  / 16384.0f) * (1.0f / 32768.0f);
-        float gain_r = ((float)vc->vol_right / 16384.0f) * (1.0f / 32768.0f);
+        /* PS2 SPU2 constant volume is 15-bit SIGNED in bits [14:0] (0x0000..0x3FFF = 0..+1.0,
+         * 0x4000..0x7FFF = -1.0..0 phase-inverted surround). Sign-extend bit 14 so small
+         * negative surround volumes (e.g. 0x7F5C = -164) don't blast at +200% full scale! */
+        int16_t vl15 = (int16_t)((((uint16_t)vc->vol_left)  & 0x7FFFu) << 1) >> 1;
+        int16_t vr15 = (int16_t)((((uint16_t)vc->vol_right) & 0x7FFFu) << 1) >> 1;
+        float gain_l = ((float)vl15 / 16384.0f) * (1.0f / 32768.0f);
+        float gain_r = ((float)vr15 / 16384.0f) * (1.0f / 32768.0f);
 
         for (uint32_t i = 0; i < PS2_SPU2_BLOCK_SAMPLES; ++i) {
             uint32_t samp_idx = loc->phase >> 12;
@@ -159,6 +174,14 @@ static void mix_block(uint64_t shared_ea) {
         vc->spu_endx = loc->endx;
         mfc_put(&vc->spu_nax, shared_ea + nax_ofs, 8u, DMA_TAG_CTRL, 0, 0);
         mfc_wait_tag(DMA_TAG_CTRL);
+    }
+
+    /* Soft-clamp final stereo mix to [-1.0, +1.0] for LV2 float audioPort */
+    for (uint32_t i = 0; i < PS2_SPU2_BLOCK_SAMPLES * 2u; ++i) {
+        float x = g_out_block[i];
+        if (x >  1.0f) x =  1.0f;
+        if (x < -1.0f) x = -1.0f;
+        g_out_block[i] = x;
     }
 }
 

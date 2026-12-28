@@ -323,29 +323,36 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
         gs->vq[2] = v;
     }
 
-    if (no_draw) return;
-
-    if (gs->batch_count > 0u && gs->batch_prim != prim_type) {
-        ps2_gs_flush_batch(gs);
+    /* On PS2 GS hardware, independent primitives (POINT/LINE/TRIANGLE/SPRITE) STILL advance
+     * and reset the vertex queue modulo counter on ADC=1 (no_draw) — ADC=1 only suppresses
+     * rasterizing that primitive, NEVER leaves vq_count full to corrupt subsequent primitives! */
+    if (!no_draw) {
+        if (gs->batch_count > 0u && gs->batch_prim != prim_type) {
+            ps2_gs_flush_batch(gs);
+        }
+        gs->batch_prim = prim_type;
     }
-    gs->batch_prim = prim_type;
 
     switch (prim_type) {
         case 0: /* POINT */
-            gs_push_vertex(gs, &v);
-            gs->prims_drawn++;
+            if (!no_draw) {
+                gs_push_vertex(gs, &v);
+                gs->prims_drawn++;
+            }
             gs->vq_count = 0u;
             break;
         case 1: /* LINE */
             if (gs->vq_count >= 2u) {
-                gs_push_vertex(gs, &gs->vq[0]);
-                gs_push_vertex(gs, &gs->vq[1]);
-                gs->prims_drawn++;
+                if (!no_draw) {
+                    gs_push_vertex(gs, &gs->vq[0]);
+                    gs_push_vertex(gs, &gs->vq[1]);
+                    gs->prims_drawn++;
+                }
                 gs->vq_count = 0u;
             }
             break;
         case 2: /* LINESTRIP */
-            if (gs->vq_count >= 2u) {
+            if (!no_draw && gs->vq_count >= 2u) {
                 gs_push_vertex(gs, &gs->vq[gs->vq_count - 2u]);
                 gs_push_vertex(gs, &gs->vq[gs->vq_count - 1u]);
                 gs->prims_drawn++;
@@ -353,16 +360,18 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
             break;
         case 3: /* TRIANGLE */
             if (gs->vq_count >= 3u) {
-                gs_push_vertex(gs, &gs->vq[0]);
-                gs_push_vertex(gs, &gs->vq[1]);
-                gs_push_vertex(gs, &gs->vq[2]);
-                gs->prims_drawn++;
+                if (!no_draw) {
+                    gs_push_vertex(gs, &gs->vq[0]);
+                    gs_push_vertex(gs, &gs->vq[1]);
+                    gs_push_vertex(gs, &gs->vq[2]);
+                    gs->prims_drawn++;
+                }
                 gs->vq_count = 0u;
             }
             break;
         case 4: /* TRISTRIP */
         case 5: /* TRIFAN */
-            if (gs->vq_count >= 3u) {
+            if (!no_draw && gs->vq_count >= 3u) {
                 gs_push_vertex(gs, &gs->vq[0]);
                 gs_push_vertex(gs, &gs->vq[1]);
                 gs_push_vertex(gs, &gs->vq[2]);
@@ -371,14 +380,16 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
             break;
         case 6: /* SPRITE (2 vertices -> 2 triangles; PS2 GS uses 2nd vertex RGBA/Z across entire sprite) */
             if (gs->vq_count >= 2u) {
-                ps2_gs_vertex_t a = gs->vq[0];
-                ps2_gs_vertex_t b = gs->vq[1];
-                a.r = b.r; a.g = b.g; a.b = b.b; a.a = b.a; a.z = b.z;
-                ps2_gs_vertex_t tr = b; tr.y = a.y; tr.t = a.t;
-                ps2_gs_vertex_t bl = b; bl.x = a.x; bl.s = a.s;
-                gs_push_vertex(gs, &a);  gs_push_vertex(gs, &tr); gs_push_vertex(gs, &b);
-                gs_push_vertex(gs, &a);  gs_push_vertex(gs, &b);  gs_push_vertex(gs, &bl);
-                gs->prims_drawn++;
+                if (!no_draw) {
+                    ps2_gs_vertex_t a = gs->vq[0];
+                    ps2_gs_vertex_t b = gs->vq[1];
+                    a.r = b.r; a.g = b.g; a.b = b.b; a.a = b.a; a.z = b.z;
+                    ps2_gs_vertex_t tr = b; tr.y = a.y; tr.t = a.t;
+                    ps2_gs_vertex_t bl = b; bl.x = a.x; bl.s = a.s;
+                    gs_push_vertex(gs, &a);  gs_push_vertex(gs, &tr); gs_push_vertex(gs, &b);
+                    gs_push_vertex(gs, &a);  gs_push_vertex(gs, &b);  gs_push_vertex(gs, &bl);
+                    gs->prims_drawn++;
+                }
                 gs->vq_count = 0u;
             }
             break;
