@@ -201,11 +201,11 @@ struct ps2_gs {
     uint64_t gif_regs;
 
     /* Primitive vertex assembly queue (last 3 vertices for strip/fan/sprite) */
-    ps2_gs_vertex_t vq[3];
+    ps2_gs_vertex_t vq[3] __attribute__((aligned(16)));
     uint32_t        vq_count;
 
     /* Output vertex batch */
-    ps2_gs_vertex_t batch[PS2_GS_BATCH_MAX_VERTS];
+    ps2_gs_vertex_t batch[PS2_GS_BATCH_MAX_VERTS] __attribute__((aligned(16)));
     uint32_t        batch_count;
     uint8_t         batch_prim;
 

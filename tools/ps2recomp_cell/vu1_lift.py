@@ -1371,6 +1371,61 @@ def find_outlineable_loops(dec: List[dict], active_count: int, labels: Set[int],
         hdr = entries[0]
         if any(blocks[b][3] for b in comp):
             continue
+
+        # Absorb small BAL leaf guards (e.g. trivial-reject checks ending in JR back
+        # into this loop, or exiting cleanly to a cold slow path) as private inline
+        # blocks so loops never exit/spill/re-enter on trivial rejections!
+        owned_cset: Set[int] = set(cset)
+        inlined_set: Set[int] = set()
+        init_exits = sorted({s for b in comp for s in blocks[b][2] if s not in cset})
+        for ex in init_exits:
+            if ex in claimed or ex not in blocks or blocks[ex][3]:
+                continue
+            ex_insns = blocks[ex][1]
+            if len(ex_insns) < 2:
+                continue
+            bal_pc = ex_insns[-2]
+            bd = dec[bal_pc]
+            if bd["lo_op"] != "BAL":
+                continue
+            ret_pc = (bal_pc + 2) & 0x7FF
+            callee_pc = bd["br_target"]
+            if ret_pc not in owned_cset or callee_pc not in blocks or callee_pc in cset:
+                continue
+            # Forward-trace small acyclic DAG from callee_pc (no E-bit, BAL, JALR, back-edge)
+            dag: Set[int] = set()
+            bfs = [callee_pc]
+            while bfs and len(dag) <= 16:
+                cb = bfs.pop(0)
+                if cb in dag or cb not in blocks or blocks[cb][3]:
+                    continue
+                cb_insns = blocks[cb][1]
+                term_op = dec[cb_insns[-2]]["lo_op"] if (len(cb_insns) >= 2 and dec[cb_insns[-2]]["is_branch"]) else ""
+                if term_op in ("BAL", "JALR"):
+                    continue
+                dag.add(cb)
+                if not blocks[cb][4]:  # stop expanding past JR
+                    for cs in blocks[cb][2]:
+                        if cs > cb and cs in blocks and cs not in dag:
+                            bfs.append(cs)
+            # Keep only blocks in dag that can reach a JR block within dag
+            can_jr: Set[int] = {b for b in dag if blocks[b][4]}
+            changed_jr = True
+            while changed_jr:
+                changed_jr = False
+                for b in dag:
+                    if b not in can_jr and any(cs in can_jr for cs in blocks[b][2]):
+                        can_jr.add(b)
+                        changed_jr = True
+            if callee_pc in can_jr and 1 <= len(can_jr) <= 16 and not (can_jr & cset):
+                if preds[ex].issubset(owned_cset):
+                    owned_cset.add(ex)
+                else:
+                    inlined_set.add(ex)
+                inlined_set |= can_jr
+                cset |= ({ex} | can_jr)
+        comp = sorted(cset)
+
         has_jr = any(blocks[b][4] for b in comp)
         exits = sorted({s for b in comp for s in blocks[b][2] if s not in cset})
         if (not exits and not has_jr) or any(x not in labels for x in exits):
@@ -1542,11 +1597,13 @@ def find_outlineable_loops(dec: List[dict], active_count: int, labels: Set[int],
         if len(vf_all) > 27:
             continue
 
-        claimed |= cset
+        claimed |= owned_cset
         loops[hdr] = {
             "hdr": hdr,
             "comp": comp,
             "cset": cset,
+            "owned_cset": owned_cset,
+            "owned_comp": sorted(owned_cset),
             "exits": exits,
             "has_jr": has_jr,
             "blocks": {b: blocks[b][0] for b in comp},
@@ -1608,10 +1665,10 @@ def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
     out.append("    uint32_t run_insns = *io_insns;")
     out.append("    uint16_t exit_pc = 0u;")
     out.append("    typeof(vu->data[0]) * const vdata = vu->data; (void)vdata;")
-    if len(loop["comp"]) > 1:
+    if len(loop["owned_comp"]) > 1:
         out.append(f"    if (entry_pc != 0x{hdr:03x}u) {{")
         out.append("        switch (entry_pc) {")
-        for cb in loop["comp"]:
+        for cb in loop["owned_comp"]:
             out.append(f"            case 0x{cb:03x}u: goto L_{cb:03x};")
         out.append("            default: exit_pc = entry_pc; goto L_exit;")
         out.append("        }")
@@ -1677,7 +1734,7 @@ def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
                     tq = f"q_delay = {q2[0]}u; " if (q2[0] is not None and (loop["q_r"] or loop["q_w"])) else ""
                     out.append(f"        {tq}if (run_insns >= max_cycles) {{ exit_pc = (uint16_t)(0x8000u | _bt); goto L_exit; }}")
                     out.append("        switch (_bt) {")
-                    for cb in loop["comp"]:
+                    for cb in loop["owned_comp"]:
                         out.append(f"            case 0x{cb:03x}u: goto L_{cb:03x};")
                     out.append("            default: exit_pc = _bt; goto L_exit;")
                     out.append("        }")
@@ -1744,8 +1801,8 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     outlined_blocks: Set[int] = set()
     block_to_loop: Dict[int, int] = {}
     for hdr, lp in loops.items():
-        outlined_blocks |= lp["cset"]
-        for cb in lp["cset"]:
+        outlined_blocks |= lp["owned_cset"]
+        for cb in lp["owned_cset"]:
             block_to_loop[cb] = hdr
 
     fn_name = f"ps2_vu1_aot_{code_hash:016x}"

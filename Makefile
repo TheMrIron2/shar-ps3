@@ -128,7 +128,7 @@ recomp-gen:
 RECOMP_SRCS       := $(wildcard $(RECOMP_DIR)/recomp_chunk_*.c) $(RECOMP_DIR)/recomp_table.c $(RECOMP_DIR)/recomp_vu1.c
 RECOMP_HOST_OBJS  := $(patsubst %.c,$(HOST_DIR)/%.o,$(RECOMP_SRCS))
 RECOMP_PS3_OBJS   := $(patsubst %.c,$(PS3_DIR)/%.o,$(RECOMP_SRCS))
-RECOMP_CFLAGS     := -O1 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR) -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM)
+RECOMP_CFLAGS     := -O2 -fno-inline-functions -fno-align-functions -fno-align-loops -fno-align-jumps -fno-align-labels -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR) -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM)
 RECOMP_VU1_CFLAGS := -O2 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR) -maltivec -mabi=altivec
 
 SHAR_APPID        := SHAR00001
@@ -320,6 +320,14 @@ $(PS3_DIR)/libps2cell/src/recomp/recomp_runtime.o: libps2cell/src/recomp/recomp_
 	$(PPU_CC) $(PPU_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
 
 $(HOST_DIR)/libps2cell/src/recomp/recomp_runtime.o: libps2cell/src/recomp/recomp_runtime.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -mcpu=970 $(HOST_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
+
+$(PS3_DIR)/libps2cell/src/gfx/gif_gs.o: libps2cell/src/gfx/gif_gs.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(PPU_CC) $(PPU_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
+
+$(HOST_DIR)/libps2cell/src/gfx/gif_gs.o: libps2cell/src/gfx/gif_gs.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -mcpu=970 $(HOST_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
 

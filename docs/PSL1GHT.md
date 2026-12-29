@@ -27,6 +27,7 @@ Checked against: **PSL1GHT `4c139d963` (2026-12-22)**, **ps3toolchain `nightly-2
 | 7 | `PSL1GHT` (`sprxlinker` / `ppu_rules`) | Unlinked `.elf` (without `sprxlinker`) leaves `OS/ABI=0` and zeroed `.opd+16` OPD32 slots; running `sprxlinker` on `.elf` before `ppu-strip` keeps both `.elf` and `.self` bootable | **Tested on RPCS3 & real PS3** | Documented in `Makefile`; candidate `ppu_rules` note |
 | 8 | `ps3toolchain` (newlib 1.20.0 `sys/reent.h`) | `struct __sFILE` declares 32-bit `int _offset;` despite 64-bit `_off_t`/`_fpos_t`, causing `fseeko()`/`fread()` to silently corrupt seeks past **2 GiB (`0x80000000`)** | **Tested on real PS3 & RPCS3** + `__sseek`/`_fseek_r` disassembly | [newlib-sfile-64bit-offset.patch](../upstream/ps3toolchain/newlib-sfile-64bit-offset.patch) |
 | 9 | `ps3toolchain` (GCC 13.2 PPU `-mcpu=cell`) | `vec_splat(vector float, 1..3)` lowers to `stvx` → `lwz` → `stw` → `lvewx` → `vspltw 0` (**two 40-cycle Cell LHS stalls**) instead of a single 2-cycle `vspltw` | **Tested on real PS3** (`vu1`: `272.6 ms` → `28.7 ms`, **10.3 FPS** living room) + `ppu-objdump` | Candidate `rs6000` / `<altivec.h>` fix (`upstream/ps3toolchain/`) |
+| 10 | `ps3toolchain` (GCC 13.2 PPU `-mcpu=cell`) | `(float)(int32_t)` emits 11-insn 64-bit double-rounding guard + `std`/`lfd` (**40-cycle Cell LHS stall** per int→float) even though `int32_t` has only 32 bits (never double-rounds through `double`) | **`ppu-objdump`** (`gif_gs.o` `gs_feed_vu1_xgkick`: 3× back-to-back `std`/`lfd` on `208(r1)`) | Candidate `rs6000` `floatsisf2` fix (`upstream/ps3toolchain/`) |
 
 *(Also tracking all 20 upstream `PSL1GHT`/`ps3toolchain` issues previously identified in `fzgx-ps3/docs/PSL1GHT-fixes.md`, including `rsxSetVertexProgramConstants`, `rsxSetupContextData` 4× end bug, `rsxSetUserCallback` OPD32 bug, newlib 32-bit `setjmp`, `sin_len`, post-flip state reset, and `rsxHeap` uncached VRAM free-list degradation.)*
 
@@ -117,6 +118,25 @@ branch. Submit it once.
   - On real PS3 hardware (SHAR 3D living room), pure VU1 time dropped from **272.6 ms → 28.7 ms** (**~9.5× faster**, jumping overall 3D framerate to **10.3 FPS**, with all recompiled MIPS game logic taking only **2.6 ms/frame**).
 - **Workaround in `tools/ps2recomp_cell/vu1_lift.py`**: `VU_SPLAT_LANE(v, l)` uses direct `vspltw` inline assembly under `#if defined(__ALTIVEC__)`.
 - **Upstream opportunity (`ps3toolchain` / `gcc-PS3`)**: Ensure `vec_splat` on `V4SFmode` matches the `altivec_vspltw` pattern directly on `-mcpu=cell` instead of extracting via `vec_extract` + `vec_splats` through memory.
+
+### 10. GCC 13.2 PPU (`-mcpu=cell`): `(float)(int32_t)` Emits Unnecessary 64-Bit Double-Rounding Guard + 40-Cycle LHS Stall
+- **Symptom**: Converting a 32-bit signed integer to `float` (`(float)((int32_t)raw_x - ofx)`) under `ppu-gcc -O2 -mcpu=cell -mhard-float` lowers to an 11-instruction 64-bit `fcfid` double-rounding workaround (`sradi`/`cmpdi`/`bne`/`rldicr`/`or` + `std` → `lfd` **40-cycle Cell LHS stall** → `fcfid` → `frsp`), even though every `int32_t` is exact in IEEE-754 `double` (53-bit significand) and can NEVER double-round through `fcfid` + `frsp`!
+- **Disassembly Proof** (`ppu-objdump -d build/ps3/libps2cell/src/gfx/gif_gs.o` before AltiVec vectorization):
+  ```asm
+  # Emitted 3x in a row per vertex (x, y, z) on the EXACT same stack slot 208(r1)!
+  extsw  r8, r8
+  sradi  r6, r8, 53
+  addi   r6, r6, 1
+  cmpldi r6, 1
+  ble    +20              # unnecessary for 32-bit int!
+  ...
+  std    r8, 208(r1)      # store GPR to stack
+  lfd    f0, 208(r1)      # 40-cycle Cell Load-Hit-Store stall!
+  fcfid  f0, f0
+  frsp   f0, f0
+  ```
+- **Workaround in `libps2cell`**: `gs_feed_vu1_xgkick` in `libps2cell/src/gfx/gif_gs.c` vectorizes `STQ + RGBAQ + XYZ(F)2` vertex unpacking in pure VMX128 using 4-cycle hardware `vec_ctf` (`vcfsx`/`vcfux`) and register-resident `vq0..vq2` vectors — eliminating all `fcfid`, `std`/`lfd` LHS stalls, and stack vertex traffic.
+- **Upstream opportunity (`ps3toolchain` / `gcc-PS3`)**: In `rs6000` `floatsisf2` / `floatunssisf2` for `-mcpu=cell` (no `fcfids`), skip the 53-bit double-rounding guard whenever the input is `SImode` (<= 32 bits, strictly exact in `DFmode`), and when `-maltivec` is active consider `vcfsx`/`vcfux` for vectorizable loops.
 
 **PR draft: Clarify the GCM flip status flag**
 

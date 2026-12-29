@@ -46,25 +46,38 @@ typedef union ps2_vec128 {
 } ps2_vec128_t;
 
 /* Guest Emotion Engine (MIPS R5900 + COP1 FPU + COP2 VU0) state.
- * 128-byte aligned so it sits cleanly in PPU L1 cache lines. */
+ * 128-byte aligned & cache-line packed for Cell PPU's 32 KB write-through L1D:
+ *   Lines 0-1 (0..255)  : r[32]   (hot MIPS GPRs)
+ *   Line  2   (256..383): f[32]   (hot COP1 FPRs)
+ *   Line  3   (384..511): hi/lo/f_acc/fcr31/sa/pc/cop0/halt (hot scalars)
+ *   Lines 4-5 (512..767): r_hi[32] (cold 128-bit MMI/LQ/SQ upper halves)
+ *   Lines 6+  (768+)    : vf[32], vu0_* (cold COP2 VU0 macro state) */
 typedef struct ps2_cpu {
+    /* Cache lines 0-1 (256 B) */
     uint64_t     r[32];        /* Low 64 bits of MIPS GPRs r0..r31 (r[0] always 0) */
-    uint64_t     r_hi[32];     /* Upper 64 bits of R5900 128-bit GPRs (lq/sq/MMI) */
+    /* Cache line 2 (128 B) */
+    float        f[32];        /* COP1 single-precision FPU */
+    /* Cache line 3 (<= 128 B) */
     uint64_t     hi;           /* Primary HI register (64-bit) */
     uint64_t     lo;           /* Primary LO register (64-bit) */
     uint64_t     hi1;          /* Secondary R5900 HI1 register (MULT1/DIV1/MADD1) */
     uint64_t     lo1;          /* Secondary R5900 LO1 register */
-    uint32_t     sa;           /* R5900 funnel shift amount (MTSA/MFSA/QFSRV) */
-    uint32_t     pc;           /* Current guest PC (for diagnostics / syscalls) */
-
-    /* COP1 single-precision FPU */
-    float        f[32];
     float        f_acc;        /* R5900 FPU accumulator (ADDA.S/MULA.S/MADD.S/MSUB.S) */
     uint32_t     fcr31;        /* Bit 23 = FP condition flag (C) */
+    uint32_t     sa;           /* R5900 funnel shift amount (MTSA/MFSA/QFSRV) */
+    uint32_t     pc;           /* Current guest PC (for diagnostics / syscalls) */
     uint32_t     cop0_status;  /* COP0 Status (bit 16 = EIE, bit 0 = IE) */
     uint32_t     cop0_count;   /* COP0 Count cycle counter */
+    uint32_t     halt;
+    uint32_t     _pad0;
+    uint64_t     syscalls_executed;
+    uint64_t     indirect_calls;
+    uint64_t     _pad_line3[6];
 
-    /* COP2 (VU0 Macro Mode) */
+    /* Cache lines 4-5 (256 B, cold) */
+    uint64_t     r_hi[32];     /* Upper 64 bits of R5900 128-bit GPRs (lq/sq/MMI) */
+
+    /* Cache lines 6+ (cold COP2 VU0 Macro Mode) */
     ps2_vec128_t vf[32];       /* VF00 = {0,0,0,1} */
     float        vu0_acc[4];
     uint32_t     vi[16];       /* VI00 = 0 */
@@ -76,12 +89,6 @@ typedef struct ps2_cpu {
     uint32_t     vu0_status;
     uint32_t     vu0_clip;
     uint32_t     vu0_cmsar0;
-
-    /* Runtime control & counters */
-    uint32_t     halt;
-    uint32_t     _pad0;
-    uint64_t     syscalls_executed;
-    uint64_t     indirect_calls;
 } __attribute__((aligned(128))) ps2_cpu_t;
 
 /* Recompiled guest function / native hook signature. */
@@ -123,7 +130,9 @@ extern uint32_t         g_ps2_recomp_slots;
 void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc);
 
 static inline void ps2cell_recomp_call(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
+#ifdef PS2CELL_RECOMP_TRACE
     ctx->indirect_calls++;
+#endif
     uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
     if (__builtin_expect(idx < g_ps2_recomp_slots && ((guest_pc & 3u) == 0u), 1)) {
         ps2_recomp_fn_t fn = g_ps2_recomp_table[idx];
@@ -150,6 +159,21 @@ void     ps2cell_mmio_reset(void);
 /* Direct guest-RAM bulk copy helpers (respects PS2CELL_RECOMP_REV_MEM layout). */
 void     ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *src, size_t len);
 void     ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, size_t len);
+
+/* Out-of-line slow-path accessors for uncached mirrors (0x20/0x30), Scratchpad (0x70), and MMIO (0x10-0x12).
+ * Keeping these out of line shrinks recompiled .text by >2x and keeps Cell PPU's 32 KB L1 I-cache hot! */
+uint8_t  ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a);
+uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a);
+uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a);
+uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a);
+float    ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a);
+void     ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi);
+void     ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v);
+void     ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v);
+void     ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v);
+void     ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v);
+void     ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v);
+void     ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi);
 
 /* ---------------- Fast Inline Guest Memory Accessors ----------------
  * Address map (PS2 EE physical / KUSEG / uncached mirrors):
@@ -237,19 +261,13 @@ static inline uint8_t ps2_rev_rd8(const uint8_t *top, uint32_t a) {
     return *(const uint8_t *)(top - a - 1u);
 }
 static inline uint16_t ps2_rev_rd16(const uint8_t *top, uint32_t a) {
-    uint16_t v;
-    memcpy(&v, top - a - 2u, 2);
-    return v;
+    return *(const uint16_t *)(top - a - 2u);
 }
 static inline uint32_t ps2_rev_rd32(const uint8_t *top, uint32_t a) {
-    uint32_t v;
-    memcpy(&v, top - a - 4u, 4);
-    return v;
+    return *(const uint32_t *)(top - a - 4u);
 }
 static inline uint64_t ps2_rev_rd64(const uint8_t *top, uint32_t a) {
-    uint64_t v;
-    memcpy(&v, top - a - 8u, 8);
-    return v;
+    return *(const uint64_t *)(top - a - 8u);
 }
 static inline float ps2_rev_rdf32(const uint8_t *top, uint32_t a) {
     /* Direct aligned float load compiles to single lfsx on Cell PPU (zero stack LHS stall!). */
@@ -272,168 +290,265 @@ static inline void ps2_rev_wrf32(uint8_t *top, uint32_t a, float v) {
     *(float *)(top - a - 4u) = v;
 }
 
-/* Unified Tier 1B Guest Memory Accessors */
+/* Unified Tier 1B Guest Memory Accessors (1-compare fast path for 0x00000000-0x01FFFFFF!) */
 static inline uint8_t ps2_ee_rd8(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd8(mem, off);
+        return ps2_rev_rd8(mem, a);
 #else
-        return mem[off];
+        return mem[a];
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2cell_scratchpad_base()[a & 0x3FFFu];
-    if (ps2_addr_is_mmio(a)) return (uint8_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 3u) * 8u));
-    return 0;
+    return ps2_ee_rd8_slow(mem, a);
 }
 
 static inline uint16_t ps2_ee_rd16(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd16(mem, off);
+        return ps2_rev_rd16(mem, a);
 #else
-        return ps2_raw_rd16_le(mem + off);
+        return ps2_raw_rd16_le(mem + a);
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2_raw_rd16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu));
-    if (ps2_addr_is_mmio(a)) return (uint16_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 2u) * 8u));
-    return 0;
+    return ps2_ee_rd16_slow(mem, a);
 }
 
 static inline uint32_t ps2_ee_rd32(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd32(mem, off);
+        return ps2_rev_rd32(mem, a);
 #else
-        return ps2_raw_rd32_le(mem + off);
+        return ps2_raw_rd32_le(mem + a);
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2_raw_rd32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu));
-    if (ps2_addr_is_mmio(a)) return ps2cell_mmio_rd32(a);
-    return 0;
+    return ps2_ee_rd32_slow(mem, a);
 }
 
 static inline uint64_t ps2_ee_rd64(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd64(mem, off);
+        return ps2_rev_rd64(mem, a);
 #else
-        return ps2_raw_rd64_le(mem + off);
+        return ps2_raw_rd64_le(mem + a);
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2_raw_rd64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu));
-    if (ps2_addr_is_mmio(a)) return ps2cell_mmio_rd64(a);
-    return 0;
+    return ps2_ee_rd64_slow(mem, a);
 }
 
 static inline float ps2_ee_rdf32(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rdf32(mem, off);
+        return ps2_rev_rdf32(mem, a);
 #else
-        uint32_t bits = ps2_raw_rd32_le(mem + off);
+        uint32_t bits = ps2_raw_rd32_le(mem + a);
         float f;
         memcpy(&f, &bits, 4);
         return f;
 #endif
     }
-    uint32_t bits = ps2_ee_rd32(mem, a);
-    float f;
-    memcpy(&f, &bits, 4);
-    return f;
+    return ps2_ee_rdf32_slow(mem, a);
 }
 
 static inline void ps2_ee_wr8(uint8_t *mem, uint32_t a, uint8_t v) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr8(mem, off, v);
+        ps2_rev_wr8(mem, a, v);
 #else
-        mem[off] = v;
+        mem[a] = v;
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2cell_scratchpad_base()[a & 0x3FFFu] = v; return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
+    ps2_ee_wr8_slow(mem, a, v);
 }
 
 static inline void ps2_ee_wr16(uint8_t *mem, uint32_t a, uint16_t v) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr16(mem, off, v);
+        ps2_rev_wr16(mem, a, v);
 #else
-        ps2_raw_wr16_le(mem + off, v);
+        ps2_raw_wr16_le(mem + a, v);
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2_raw_wr16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
+    ps2_ee_wr16_slow(mem, a, v);
 }
 
 static inline void ps2_ee_wr32(uint8_t *mem, uint32_t a, uint32_t v) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr32(mem, off, v);
+        ps2_rev_wr32(mem, a, v);
 #else
-        ps2_raw_wr32_le(mem + off, v);
+        ps2_raw_wr32_le(mem + a, v);
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2_raw_wr32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr32(a, v); }
+    ps2_ee_wr32_slow(mem, a, v);
 }
 
 static inline void ps2_ee_wr64(uint8_t *mem, uint32_t a, uint64_t v) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr64(mem, off, v);
+        ps2_rev_wr64(mem, a, v);
 #else
-        ps2_raw_wr64_le(mem + off, v);
+        ps2_raw_wr64_le(mem + a, v);
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2_raw_wr64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr64(a, v); }
+    ps2_ee_wr64_slow(mem, a, v);
 }
 
 static inline void ps2_ee_wrf32(uint8_t *mem, uint32_t a, float v) {
-    if (__builtin_expect(ps2_addr_is_ram(a), 1)) {
-        uint32_t off = a & PS2_EE_RAM_MASK;
+    if (__builtin_expect(a < 0x02000000u, 1)) {
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wrf32(mem, off, v);
+        ps2_rev_wrf32(mem, a, v);
 #else
         uint32_t bits;
         memcpy(&bits, &v, 4);
-        ps2_raw_wr32_le(mem + off, bits);
+        ps2_raw_wr32_le(mem + a, bits);
 #endif
         return;
     }
-    uint32_t bits;
-    memcpy(&bits, &v, 4);
-    ps2_ee_wr32(mem, a, bits);
+    ps2_ee_wrf32_slow(mem, a, v);
 }
 
 static inline void ps2_ee_rd128(const uint8_t *mem, uint32_t a, uint64_t *lo, uint64_t *hi) {
     uint32_t qa = a & ~15u;
-    *lo = ps2_ee_rd64(mem, qa);
-    *hi = ps2_ee_rd64(mem, qa + 8u);
+    if (__builtin_expect(qa < 0x02000000u, 1)) {
+#if PS2CELL_RECOMP_REV_MEM
+        *lo = ps2_rev_rd64(mem, qa);
+        *hi = ps2_rev_rd64(mem, qa + 8u);
+#else
+        *lo = ps2_raw_rd64_le(mem + qa);
+        *hi = ps2_raw_rd64_le(mem + qa + 8u);
+#endif
+        return;
+    }
+    ps2_ee_rd128_slow(mem, qa, lo, hi);
 }
 
 static inline void ps2_ee_wr128(uint8_t *mem, uint32_t a, uint64_t lo, uint64_t hi) {
     uint32_t qa = a & ~15u;
-    if (ps2_addr_is_mmio(qa)) {
-        ps2cell_mmio_wr128(qa, lo, hi);
+    if (__builtin_expect(qa < 0x02000000u, 1)) {
+#if PS2CELL_RECOMP_REV_MEM
+        ps2_rev_wr64(mem, qa, lo);
+        ps2_rev_wr64(mem, qa + 8u, hi);
+#else
+        ps2_raw_wr64_le(mem + qa, lo);
+        ps2_raw_wr64_le(mem + qa + 8u, hi);
+#endif
         return;
     }
-    ps2_ee_wr64(mem, qa, lo);
-    ps2_ee_wr64(mem, qa + 8u, hi);
+    ps2_ee_wr128_slow(mem, qa, lo, hi);
+}
+
+/* Branchless Main-RAM-only accessors (for verified RAM-bound bases such as $sp/$gp).
+ * Single rlwinm mask handles both cached 0x00000000-0x01FFFFFF and uncached 0x20/0x30
+ * mirrors with zero branches and zero slow-path calls, keeping leaf functions true
+ * zero-stack-frame leaves and dramatically shrinking L1 I-cache footprint! */
+static inline uint8_t ps2_ram_rd8(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    return ps2_rev_rd8(mem, ma);
+#else
+    return mem[ma];
+#endif
+}
+static inline uint16_t ps2_ram_rd16(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    return ps2_rev_rd16(mem, ma);
+#else
+    return ps2_raw_rd16_le(mem + ma);
+#endif
+}
+static inline uint32_t ps2_ram_rd32(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    return ps2_rev_rd32(mem, ma);
+#else
+    return ps2_raw_rd32_le(mem + ma);
+#endif
+}
+static inline uint64_t ps2_ram_rd64(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    return ps2_rev_rd64(mem, ma);
+#else
+    return ps2_raw_rd64_le(mem + ma);
+#endif
+}
+static inline float ps2_ram_rdf32(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    return ps2_rev_rdf32(mem, ma);
+#else
+    uint32_t bits = ps2_raw_rd32_le(mem + ma);
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+#endif
+}
+static inline void ps2_ram_rd128(const uint8_t *mem, uint32_t a, uint64_t *lo, uint64_t *hi) {
+    uint32_t qa = a & (PS2_EE_RAM_MASK & ~15u);
+#if PS2CELL_RECOMP_REV_MEM
+    *lo = ps2_rev_rd64(mem, qa);
+    *hi = ps2_rev_rd64(mem, qa + 8u);
+#else
+    *lo = ps2_raw_rd64_le(mem + qa);
+    *hi = ps2_raw_rd64_le(mem + qa + 8u);
+#endif
+}
+static inline void ps2_ram_wr8(uint8_t *mem, uint32_t a, uint8_t v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    ps2_rev_wr8(mem, ma, v);
+#else
+    mem[ma] = v;
+#endif
+}
+static inline void ps2_ram_wr16(uint8_t *mem, uint32_t a, uint16_t v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    ps2_rev_wr16(mem, ma, v);
+#else
+    ps2_raw_wr16_le(mem + ma, v);
+#endif
+}
+static inline void ps2_ram_wr32(uint8_t *mem, uint32_t a, uint32_t v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    ps2_rev_wr32(mem, ma, v);
+#else
+    ps2_raw_wr32_le(mem + ma, v);
+#endif
+}
+static inline void ps2_ram_wr64(uint8_t *mem, uint32_t a, uint64_t v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    ps2_rev_wr64(mem, ma, v);
+#else
+    ps2_raw_wr64_le(mem + ma, v);
+#endif
+}
+static inline void ps2_ram_wrf32(uint8_t *mem, uint32_t a, float v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    ps2_rev_wrf32(mem, ma, v);
+#else
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    ps2_raw_wr32_le(mem + ma, bits);
+#endif
+}
+static inline void ps2_ram_wr128(uint8_t *mem, uint32_t a, uint64_t lo, uint64_t hi) {
+    uint32_t qa = a & (PS2_EE_RAM_MASK & ~15u);
+#if PS2CELL_RECOMP_REV_MEM
+    ps2_rev_wr64(mem, qa, lo);
+    ps2_rev_wr64(mem, qa + 8u, hi);
+#else
+    ps2_raw_wr64_le(mem + qa, lo);
+    ps2_raw_wr64_le(mem + qa + 8u, hi);
+#endif
 }
 
 /* Recompiler microbenchmark (measures ctx-> vs C-locals vs reversed-RAM on real PS3 / QEMU) */

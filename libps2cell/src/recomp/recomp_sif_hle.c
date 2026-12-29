@@ -12,6 +12,7 @@
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/recomp.h"
+#include "sce/eekernel.h"
 #include "sce/libcdvd.h"
 #include "sce/libmc.h"
 #include "sce/libpad.h"
@@ -787,7 +788,11 @@ void ps2cell_hle_sceSifBindRpc(ps2_cpu_t *ctx, uint8_t *mem) {
     ctx->r[2] = 0ULL;
 }
 
+uint64_t g_prof_sif_us = 0ULL;
+
 void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
+    int is_main = (GetThreadId() == 1);
+    uint64_t tr0 = is_main ? ps2cell_time_us() : 0ULL;
     uint32_t cd_ea     = (uint32_t)ctx->r[4];
     uint32_t fno       = (uint32_t)ctx->r[5];
     uint32_t mode      = (uint32_t)ctx->r[6];
@@ -843,6 +848,7 @@ void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
     }
     if (sbuf && sbuf != stack_send) free(sbuf);
     if (rbuf && rbuf != stack_recv) free(rbuf);
+    if (is_main) g_prof_sif_us += (ps2cell_time_us() - tr0);
 
     if (cd_ea != 0u) {
         ps2_ee_wr32(mem, cd_ea + 0x00u, 0u); /* rpcd.paddr = 0 (completed) */

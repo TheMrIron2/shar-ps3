@@ -6,7 +6,24 @@
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 
+#include <stddef.h>
 #include <string.h>
+
+#if defined(__ALTIVEC__) && defined(__BIG_ENDIAN__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#define bool _Bool
+#define PS2_GS_USE_ALTIVEC 1
+_Static_assert(sizeof(ps2_gs_vertex_t) == 32u, "ps2_gs_vertex_t must be 32 B for VMX128 packing");
+_Static_assert(offsetof(ps2_gs_vertex_t, s) == 12u, "ps2_gs_vertex_t.s offset");
+_Static_assert(offsetof(ps2_gs_vertex_t, t) == 16u, "ps2_gs_vertex_t.t offset");
+_Static_assert(offsetof(ps2_gs_vertex_t, r) == 24u, "ps2_gs_vertex_t.r offset");
+_Static_assert(offsetof(ps2_gs_vertex_t, fog) == 28u, "ps2_gs_vertex_t.fog offset");
+#else
+#define PS2_GS_USE_ALTIVEC 0
+#endif
 
 /* ============================================================================
  * Exact PS2 GS VRAM Page/Block/Column Swizzle Tables (Sony GS User's Manual)
@@ -1012,6 +1029,146 @@ static void gs_feed_vu1_xgkick(ps2_gs_t *gs, const ps2_vu1_t *vu, uint32_t qword
                 }
                 gs->batch_prim = prim_type;
 
+#if PS2_GS_USE_ALTIVEC
+                /* Pure VMX128 (AltiVec) fast path for Cell PPU & PPC64 BE:
+                 * Eliminates GCC 13.2 -mcpu=cell (float)(int32_t) double-rounding +
+                 * triple std/lfd 40-cycle LHS stalls and keeps the 3-vertex ring
+                 * entirely in 6 VMX128 registers (zero stack vq[] traffic)! */
+                static const __vector unsigned int k_mask_xyzf2 = { 0xFFFFu, 0xFFFFu, 0x0FFFFFF0u, 0u };
+                static const __vector unsigned int k_mask_xy    = { 0xFFFFu, 0xFFFFu, 0u, 0u };
+                static const __vector unsigned int k_sel_w2     = { 0u, 0u, 0xFFFFFFFFu, 0u };
+                static const __vector unsigned int k_sel_w3     = { 0u, 0u, 0u, 0xFFFFFFFFu };
+                static const __vector unsigned int k_sh4        = { 4u, 4u, 4u, 4u };
+                static const __vector unsigned char k_perm_xyz_s = {
+                    0,1,2,3, 4,5,6,7, 8,9,10,11, 16,17,18,19
+                };
+                static const __vector unsigned char k_perm_tq_rgba = {
+                    4,5,6,7, 8,9,10,11, 19,23,27,31, 0,0,0,0
+                };
+                static const __vector unsigned char k_perm_fog_meta = {
+                    0,0,0,0, 0,0,0,0, 0,0,0,0, 15, 29,30,31
+                };
+
+                const __vector unsigned int v_ofs = { (uint32_t)ofx, (uint32_t)ofy, 0u, 0u };
+                const uint32_t meta_u = ((uint32_t)gs->fog << 24) |
+                                        ((uint32_t)prim_type << 16) |
+                                        ((uint32_t)ctxt << 8) |
+                                        (uint32_t)vflags;
+                const __vector unsigned char v_meta = (__vector unsigned char)(__vector unsigned int){ 0u, 0u, 0u, meta_u };
+
+                __vector unsigned char vq0_lo = {0}, vq0_hi = {0};
+                __vector unsigned char vq1_lo = {0}, vq1_hi = {0};
+                __vector unsigned char vq2_lo = {0}, vq2_hi = {0};
+                uint32_t vq_cnt = gs->vq_count;
+                if (vq_cnt == 1u) {
+                    const uint8_t *p0 = (const uint8_t *)&gs->vq[0];
+                    vq2_lo = vec_ld(0, p0); vq2_hi = vec_ld(16, p0);
+                } else if (vq_cnt == 2u) {
+                    const uint8_t *p0 = (const uint8_t *)&gs->vq[0];
+                    const uint8_t *p1 = (const uint8_t *)&gs->vq[1];
+                    vq1_lo = vec_ld(0, p0); vq1_hi = vec_ld(16, p0);
+                    vq2_lo = vec_ld(0, p1); vq2_hi = vec_ld(16, p1);
+                } else if (vq_cnt == 3u) {
+                    const uint8_t *p0 = (const uint8_t *)&gs->vq[0];
+                    const uint8_t *p1 = (const uint8_t *)&gs->vq[1];
+                    const uint8_t *p2 = (const uint8_t *)&gs->vq[2];
+                    vq0_lo = vec_ld(0, p0); vq0_hi = vec_ld(16, p0);
+                    vq1_lo = vec_ld(0, p1); vq1_hi = vec_ld(16, p1);
+                    vq2_lo = vec_ld(0, p2); vq2_hi = vec_ld(16, p2);
+                }
+                uint32_t drawn = 0u;
+
+                for (uint32_t vi = 0u; vi < nloop; ++vi) {
+                    const ps2_vu1_qword_t *qs = &vdata[cur];
+                    const ps2_vu1_qword_t *qc = &vdata[(cur + 1u) & 0x3FFu];
+                    const ps2_vu1_qword_t *qx = &vdata[(cur + 2u) & 0x3FFu];
+                    cur = (cur + 3u) & 0x3FFu;
+
+                    __vector unsigned int v_qs = vec_ld(0, qs->u);
+                    __vector unsigned int v_qc = vec_ld(0, qc->u);
+                    __vector unsigned int v_qx = vec_ld(0, qx->u);
+                    uint32_t xw3 = qx->u[3];
+
+                    __vector float v_xyz;
+                    __vector unsigned char v_hi;
+                    __vector unsigned char v_tq_rgba = vec_perm((__vector unsigned char)v_qs,
+                                                                (__vector unsigned char)v_qc,
+                                                                k_perm_tq_rgba);
+                    if (is_xyzf2) {
+                        __vector signed int v_i = (__vector signed int)vec_sub(vec_and(v_qx, k_mask_xyzf2), v_ofs);
+                        v_xyz = vec_ctf(v_i, 4);
+                        __vector unsigned char v_fm = vec_perm((__vector unsigned char)vec_sr(v_qx, k_sh4),
+                                                               v_meta, k_perm_fog_meta);
+                        v_hi = vec_sel(v_tq_rgba, v_fm, (__vector unsigned char)k_sel_w3);
+                    } else {
+                        __vector float v_xy = vec_ctf((__vector signed int)vec_sub(vec_and(v_qx, k_mask_xy), v_ofs), 4);
+                        __vector float v_zu = vec_ctf(v_qx, 0);
+                        v_xyz = vec_sel(v_xy, v_zu, k_sel_w2);
+                        v_hi = vec_sel(v_tq_rgba, v_meta, (__vector unsigned char)k_sel_w3);
+                    }
+                    __vector unsigned char v_lo = vec_perm((__vector unsigned char)v_xyz,
+                                                           (__vector unsigned char)v_qs,
+                                                           k_perm_xyz_s);
+
+                    vq0_lo = vq1_lo; vq0_hi = vq1_hi;
+                    vq1_lo = vq2_lo; vq1_hi = vq2_hi;
+                    vq2_lo = v_lo;   vq2_hi = v_hi;
+                    if (vq_cnt < 3u) vq_cnt++;
+
+                    if (vq_cnt == 3u) {
+                        if ((xw3 & 0x8000u) == 0u) {
+                            if (gs->batch_count + 3u > PS2_GS_BATCH_MAX_VERTS) {
+                                ps2_gs_flush_batch(gs);
+                                gs->batch_prim = prim_type;
+                            }
+                            uint32_t bc = gs->batch_count;
+                            uint8_t *dst = (uint8_t *)&gs->batch[bc];
+                            vec_st(vq0_lo,  0, dst); vec_st(vq0_hi, 16, dst);
+                            vec_st(vq1_lo, 32, dst); vec_st(vq1_hi, 48, dst);
+                            vec_st(vq2_lo, 64, dst); vec_st(vq2_hi, 80, dst);
+                            gs->batch_count = bc + 3u;
+                            drawn++;
+                        }
+                        if (prim_type == 3u) {
+                            vq_cnt = 0u;
+                        }
+                    }
+                }
+
+                if (vq_cnt == 1u) {
+                    uint8_t *p0 = (uint8_t *)&gs->vq[0];
+                    vec_st(vq2_lo, 0, p0); vec_st(vq2_hi, 16, p0);
+                } else if (vq_cnt == 2u) {
+                    uint8_t *p0 = (uint8_t *)&gs->vq[0];
+                    uint8_t *p1 = (uint8_t *)&gs->vq[1];
+                    vec_st(vq1_lo, 0, p0); vec_st(vq1_hi, 16, p0);
+                    vec_st(vq2_lo, 0, p1); vec_st(vq2_hi, 16, p1);
+                } else if (vq_cnt == 3u) {
+                    uint8_t *p0 = (uint8_t *)&gs->vq[0];
+                    uint8_t *p1 = (uint8_t *)&gs->vq[1];
+                    uint8_t *p2 = (uint8_t *)&gs->vq[2];
+                    vec_st(vq0_lo, 0, p0); vec_st(vq0_hi, 16, p0);
+                    vec_st(vq1_lo, 0, p1); vec_st(vq1_hi, 16, p1);
+                    vec_st(vq2_lo, 0, p2); vec_st(vq2_hi, 16, p2);
+                }
+                gs->vq_count = vq_cnt;
+                {
+                    uint32_t lcur = (cur - 3u) & 0x3FFu;
+                    const ps2_vu1_qword_t *lqs = &vdata[lcur];
+                    const ps2_vu1_qword_t *lqc = &vdata[(lcur + 1u) & 0x3FFu];
+                    const ps2_vu1_qword_t *lqx = &vdata[(lcur + 2u) & 0x3FFu];
+                    gs->st    = (uint64_t)lqs->u[0] | ((uint64_t)lqs->u[1] << 32);
+                    gs->rgbaq = ((uint64_t)lqs->u[2] << 32) |
+                                (uint64_t)(lqc->u[0] & 0xFFu) |
+                                ((uint64_t)(lqc->u[1] & 0xFFu) << 8) |
+                                ((uint64_t)(lqc->u[2] & 0xFFu) << 16) |
+                                ((uint64_t)(lqc->u[3] & 0xFFu) << 24);
+                    if (is_xyzf2) gs->fog = (uint8_t)((lqx->u[3] >> 4) & 0xFFu);
+                }
+                gs->verts_kicked += nloop;
+                gs->prims_drawn  += drawn;
+                consumed += nloop * 3u;
+#else
                 ps2_gs_vertex_t vq[3];
                 vq[0] = gs->vq[0];
                 vq[1] = gs->vq[1];
@@ -1097,6 +1254,7 @@ static void gs_feed_vu1_xgkick(ps2_gs_t *gs, const ps2_vu1_t *vu, uint32_t qword
                 gs->verts_kicked += nloop;
                 gs->prims_drawn  += drawn;
                 consumed += nloop * 3u;
+#endif
             } else {
                 uint32_t total_qws = nloop * nreg;
                 if (consumed + total_qws > PS2_VU1_DATA_QWORDS) {
