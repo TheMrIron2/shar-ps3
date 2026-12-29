@@ -75,6 +75,7 @@ LIB_CORE_SRCS := \
 	libps2cell/src/gfx/vu1_exec.c \
 	libps2cell/src/gfx/gif_gs.c \
 	libps2cell/src/gfx/rsx_backend.c \
+	libps2cell/src/ipu/ipu_mpeg2.c \
 	libps2cell/src/recomp/recomp_mmio.c \
 	libps2cell/src/recomp/recomp_runtime.c \
 	libps2cell/src/recomp/recomp_sif_hle.c

@@ -5,6 +5,7 @@
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/gs_state_rsx.h"
 #include "ps2cell/iop_rpc.h"
+#include "ps2cell/ipu.h"
 #include "ps2cell/mem.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/recomp.h"
@@ -879,6 +880,55 @@ static void test_tier1b_recomp_layer(void) {
     ps2cell_recomp_shutdown();
 }
 
+static void test_ipu_and_fast_vram(void) {
+    /* 1. Clean-room synthetic 1-macroblock MPEG-2 Intra bitstream (Y=Cb=Cr=128) + 0x000001B1 */
+    static const uint8_t synth_mb[8] = {
+        0xCAu, 0x52u, 0x91u, 0x10u, /* 1 (mbt=Intra) + 4x(100,10) + 2x(00,10) + 3 pad zeros */
+        0x00u, 0x00u, 0x01u, 0xB1u  /* ISO/IEC 13818-2 / PS2 IPU Movie End start code */
+    };
+    uint8_t mb_rgba[1024];
+    memset(mb_rgba, 0, sizeof(mb_rgba));
+    uint32_t consumed = 0u;
+    int mbs = ps2cell_ipu_decode_idec_frame(synth_mb, sizeof(synth_mb), 0x00u, mb_rgba, 4u, &consumed);
+    bool px_ok = (mbs == 1 && consumed == 4u);
+    for (int i = 0; i < 256 && px_ok; ++i) {
+        if (mb_rgba[i * 4 + 0] != 130u || mb_rgba[i * 4 + 1] != 130u ||
+            mb_rgba[i * 4 + 2] != 130u || mb_rgba[i * 4 + 3] != 0x80u) {
+            px_ok = false;
+        }
+    }
+    CHECK(px_ok, "IPU IDEC decodes synthetic MPEG-2 intra macroblock to exact BT.601 RGBA32 & stops at 0x000001B1");
+
+    /* 2. Fast 8-pixel-per-column PSMCT32 unswizzler -> big-endian 0xFFRRGGBB (RSX A8R8G8B8) */
+    uint8_t *vram = (uint8_t *)calloc(1u, PS2_GS_VRAM_SIZE);
+    uint32_t argb[128 * 64];
+    CHECK(vram != NULL, "Alloc 4 MB scratch GS VRAM for fast PSMCT32 rect test");
+    if (vram) {
+        for (uint32_t y = 0; y < 64u; ++y) {
+            for (uint32_t x = 0; x < 128u; ++x) {
+                uint32_t r = (x * 2u) & 0xFFu;
+                uint32_t g = (y * 4u) & 0xFFu;
+                uint32_t b = (x ^ y) & 0xFFu;
+                uint32_t rgba_le = r | (g << 8) | (b << 16) | 0x80000000u;
+                ps2_gs_vram_write_psmct32(vram, 64u, 2u, x, y, rgba_le);
+            }
+        }
+        ps2_gs_decode_psmct32_rect_argb8(vram, 64u, 2u, 128u, 64u, argb);
+        bool match = true;
+        for (uint32_t y = 0; y < 64u && match; ++y) {
+            for (uint32_t x = 0; x < 128u; ++x) {
+                uint32_t r = (x * 2u) & 0xFFu;
+                uint32_t g = (y * 4u) & 0xFFu;
+                uint32_t b = (x ^ y) & 0xFFu;
+                uint32_t exp = 0xFF000000u | (r << 16) | (g << 8) | b;
+                if (argb[y * 128u + x] != exp) { match = false; break; }
+            }
+        }
+        CHECK(match, "ps2_gs_decode_psmct32_rect_argb8 unswizzles multi-page PSMCT32 to exact 0xFFRRGGBB");
+        free(vram);
+    }
+}
+
 int main(void) {
     ps2cell_config_t cfg = {
         .mode           = PS2CELL_MODE_TIER1_UNIVERSAL,
@@ -898,6 +948,7 @@ int main(void) {
     test_iop_rpc();
     test_eekernel_and_mc();
     test_ps2_gfx_pipeline();
+    test_ipu_and_fast_vram();
     test_tier1b_recomp_layer();
     test_spu2_vag_synthetic();
     test_shar_iso_and_real_vag();

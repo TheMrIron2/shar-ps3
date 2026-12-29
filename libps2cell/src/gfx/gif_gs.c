@@ -247,6 +247,56 @@ int ps2_gs_decode_tex0_rgba8(const uint8_t *vram, uint64_t tex0,
     return (int)(tw * th);
 }
 
+void ps2_gs_decode_psmct32_rect_argb8(const uint8_t *vram, uint32_t bp_blk, uint32_t bw,
+                                      uint32_t w, uint32_t h, uint32_t *out_argb) {
+    if (!vram || !out_argb || w == 0u || h == 0u) return;
+    if (bw == 0u) bw = 1u;
+    /* Unswizzle 8 pixels per 8x2 PSMCT32 column (one block lookup per 8 pixels!) */
+    for (uint32_t y = 0; y < h; ++y) {
+        uint32_t *dst = out_argb + y * w;
+        uint32_t py   = (y >> 5) * bw;
+        uint32_t by   = ((y >> 3) & 3u) * 8u;
+        uint32_t col  = (y >> 1) & 3u;
+        uint32_t odd  = y & 1u;
+        uint32_t x    = 0u;
+        for (; x + 8u <= w; x += 8u) {
+            uint32_t page = py + (x >> 6);
+            uint32_t blk  = bp_blk + (page << 5) + k_block_32[by + ((x >> 3) & 7u)];
+            uint32_t base = (((blk << 6) + (col << 4)) * 4u) & (PS2_GS_VRAM_SIZE - 1u);
+            const uint32_t *src = (const uint32_t *)(vram + base);
+            uint32_t o = odd ? 2u : 0u;
+            uint32_t p0 = src[o + 0u],  p1 = src[o + 1u];
+            uint32_t p2 = src[o + 4u],  p3 = src[o + 5u];
+            uint32_t p4 = src[o + 8u],  p5 = src[o + 9u];
+            uint32_t p6 = src[o + 12u], p7 = src[o + 13u];
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            /* Guest PS2 LE RGBA bytes [R,G,B,A] read as BE 0xRRGGBBAA -> >>8 | 0xFF000000 = 0xFFRRGGBB */
+            dst[x + 0u] = (p0 >> 8) | 0xFF000000u;
+            dst[x + 1u] = (p1 >> 8) | 0xFF000000u;
+            dst[x + 2u] = (p2 >> 8) | 0xFF000000u;
+            dst[x + 3u] = (p3 >> 8) | 0xFF000000u;
+            dst[x + 4u] = (p4 >> 8) | 0xFF000000u;
+            dst[x + 5u] = (p5 >> 8) | 0xFF000000u;
+            dst[x + 6u] = (p6 >> 8) | 0xFF000000u;
+            dst[x + 7u] = (p7 >> 8) | 0xFF000000u;
+#else
+            dst[x + 0u] = 0xFF000000u | ((p0 & 0xFFu) << 16) | (p0 & 0xFF00u) | ((p0 >> 16) & 0xFFu);
+            dst[x + 1u] = 0xFF000000u | ((p1 & 0xFFu) << 16) | (p1 & 0xFF00u) | ((p1 >> 16) & 0xFFu);
+            dst[x + 2u] = 0xFF000000u | ((p2 & 0xFFu) << 16) | (p2 & 0xFF00u) | ((p2 >> 16) & 0xFFu);
+            dst[x + 3u] = 0xFF000000u | ((p3 & 0xFFu) << 16) | (p3 & 0xFF00u) | ((p3 >> 16) & 0xFFu);
+            dst[x + 4u] = 0xFF000000u | ((p4 & 0xFFu) << 16) | (p4 & 0xFF00u) | ((p4 >> 16) & 0xFFu);
+            dst[x + 5u] = 0xFF000000u | ((p5 & 0xFFu) << 16) | (p5 & 0xFF00u) | ((p5 >> 16) & 0xFFu);
+            dst[x + 6u] = 0xFF000000u | ((p6 & 0xFFu) << 16) | (p6 & 0xFF00u) | ((p6 >> 16) & 0xFFu);
+            dst[x + 7u] = 0xFF000000u | ((p7 & 0xFFu) << 16) | (p7 & 0xFF00u) | ((p7 >> 16) & 0xFFu);
+#endif
+        }
+        for (; x < w; ++x) {
+            uint32_t c = ps2_gs_vram_read_psmct32(vram, bp_blk, bw, x, y);
+            dst[x] = 0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+        }
+    }
+}
+
 /* ============================================================================
  * GIF Tag Parser & GS Context Shadow + Primitive Assembly
  * ============================================================================ */
@@ -868,42 +918,244 @@ static ps2_vif1_t g_vif1;
 static ps2_gs_t   g_gs;
 static bool       g_gfx_inited = false;
 
-static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
-    ps2_gs_t *gs = (ps2_gs_t *)user;
+static void gs_feed_vu1_xgkick(ps2_gs_t *gs, const ps2_vu1_t *vu, uint32_t qword_addr) {
     if (!vu || !gs) return;
-    /* PATH1 XGKICK: measure exact packet length up to EOP=1 (typically 4-64 qwords)
-     * instead of byte-swapping the entire 16 KB VU1 data memory on every kick! */
-    uint8_t  tmp_le[PS2_VU1_DATA_BYTES];
-    uint32_t base = qword_addr & 0x3FFu;
-    uint32_t total = 0;
-    while (total < PS2_VU1_DATA_QWORDS) {
-        uint32_t tag_idx = (base + total) & 0x3FFu;
-        uint32_t w0 = vu->data[tag_idx].u[0];
-        uint32_t w1 = vu->data[tag_idx].u[1];
+
+    /* Zero-copy native-endian PATH1 XGKICK parser: reads vu->data[] directly
+     * without 16 KB stack bounce or double LE/BE byte-swapping, and specializes
+     * the universal PS2 3-register PACKED STQ+RGBAQ+XYZ(F)2 geometry loop! */
+    const ps2_vu1_qword_t * const vdata = vu->data;
+    uint32_t cur = qword_addr & 0x3FFu;
+    uint32_t consumed = 0u;
+
+    while (consumed < PS2_VU1_DATA_QWORDS) {
+        const ps2_vu1_qword_t *tag = &vdata[cur];
+        uint32_t w0 = tag->u[0];
+        uint32_t w1 = tag->u[1];
+        uint32_t w2 = tag->u[2];
+        uint32_t w3 = tag->u[3];
+        cur = (cur + 1u) & 0x3FFu;
+        consumed++;
+
         uint32_t nloop = w0 & 0x7FFFu;
         uint32_t eop   = (w0 >> 15) & 1u;
+        bool     pre   = ((w1 >> 14) & 1u) != 0u;
+        uint32_t prim  = (w1 >> 15) & 0x7FFu;
         uint32_t flg   = (w1 >> 26) & 3u;
         uint32_t nreg  = (w1 >> 28) & 0xFu;
         if (nreg == 0u) nreg = 16u;
-        uint32_t payload = (flg == 0u) ? (nloop * nreg)
-                         : (flg == 1u) ? ((nloop * nreg + 1u) >> 1)
-                         : nloop;
-        uint32_t pkt_qw = 1u + payload;
-        if (total + pkt_qw > PS2_VU1_DATA_QWORDS) pkt_qw = PS2_VU1_DATA_QWORDS - total;
-        for (uint32_t k = 0; k < pkt_qw; ++k) {
-            uint32_t idx = (base + total + k) & 0x3FFu;
-            uint8_t *dst = tmp_le + (total + k) * 16u;
-            ps2_wr_le32(dst + 0,  vu->data[idx].u[0]);
-            ps2_wr_le32(dst + 4,  vu->data[idx].u[1]);
-            ps2_wr_le32(dst + 8,  vu->data[idx].u[2]);
-            ps2_wr_le32(dst + 12, vu->data[idx].u[3]);
+        uint64_t regs  = (uint64_t)w2 | ((uint64_t)w3 << 32);
+
+        gs->giftags_parsed++;
+
+        if ((flg == 0u || flg == 1u) && pre) {
+            gs_write_reg(gs, 0x00u, (uint64_t)prim);
         }
-        total += pkt_qw;
+
+        if (nloop == 0u) {
+            if (eop) break;
+            continue;
+        }
+
+        if (flg == 0u) { /* PACKED */
+            uint64_t attr      = gs->prmodecont ? gs->prim : gs->prmode;
+            uint8_t  prim_type = (uint8_t)(gs->prim & 7u);
+            bool     fst       = ((attr >> 8) & 1u) != 0u;
+
+            /* Fast path: 3-register STQ(2) + RGBAQ(1) + XYZF2(4)/XYZ2(5) TRIANGLE/TRISTRIP */
+            if (nreg == 3u && (regs == 0x412ULL || regs == 0x512ULL) &&
+                !fst && (prim_type == 3u || prim_type == 4u) &&
+                consumed + nloop * 3u <= PS2_VU1_DATA_QWORDS)
+            {
+                const bool     is_xyzf2 = (regs == 0x412ULL);
+                const uint8_t  ctxt     = (uint8_t)((attr >> 9) & 1u);
+                const uint64_t xyofs    = gs->xyoffset[ctxt];
+                const int32_t  ofx      = (int32_t)(xyofs & 0xFFFFu);
+                const int32_t  ofy      = (int32_t)((xyofs >> 32) & 0xFFFFu);
+                const uint8_t  vflags   = (uint8_t)((((attr >> 4) & 1u) << 1) |
+                                                    (((attr >> 6) & 1u) << 2) |
+                                                    (((attr >> 3) & 1u) << 3));
+
+                if (gs->batch_count > 0u && gs->batch_prim != prim_type) {
+                    ps2_gs_flush_batch(gs);
+                }
+                gs->batch_prim = prim_type;
+
+                ps2_gs_vertex_t vq[3];
+                vq[0] = gs->vq[0];
+                vq[1] = gs->vq[1];
+                vq[2] = gs->vq[2];
+                uint32_t vq_cnt = gs->vq_count;
+                uint32_t i0 = 0u, i1 = 1u, i2 = 2u;
+                uint32_t drawn = 0u;
+                uint8_t  last_fog = gs->fog;
+                uint32_t last_su = 0u, last_tu = 0u, last_qu = 0u;
+                uint32_t last_r = 0u, last_g = 0u, last_b = 0u, last_a = 0u;
+
+                for (uint32_t vi = 0u; vi < nloop; ++vi) {
+                    const ps2_vu1_qword_t *qs = &vdata[cur];
+                    const ps2_vu1_qword_t *qc = &vdata[(cur + 1u) & 0x3FFu];
+                    const ps2_vu1_qword_t *qx = &vdata[(cur + 2u) & 0x3FFu];
+                    cur = (cur + 3u) & 0x3FFu;
+
+                    last_su = qs->u[0]; last_tu = qs->u[1]; last_qu = qs->u[2];
+                    last_r  = qc->u[0] & 0xFFu;
+                    last_g  = qc->u[1] & 0xFFu;
+                    last_b  = qc->u[2] & 0xFFu;
+                    last_a  = qc->u[3] & 0xFFu;
+
+                    uint32_t raw_x = qx->u[0] & 0xFFFFu;
+                    uint32_t raw_y = qx->u[1] & 0xFFFFu;
+                    uint32_t raw_z = is_xyzf2 ? ((qx->u[2] >> 4) & 0xFFFFFFu) : qx->u[2];
+                    uint32_t xw3   = qx->u[3];
+                    if (is_xyzf2) last_fog = (uint8_t)((xw3 >> 4) & 0xFFu);
+                    bool no_draw = ((xw3 >> 15) & 1u) != 0u;
+
+                    ps2_gs_vertex_t *slot;
+                    if (vq_cnt < 3u) {
+                        slot = &vq[vq_cnt++];
+                    } else {
+                        /* Rotate 3-slot ring in O(1) without 192-byte struct shifts! */
+                        uint32_t old0 = i0;
+                        i0 = i1; i1 = i2; i2 = old0;
+                        slot = &vq[i2];
+                    }
+                    slot->x = (float)((int32_t)raw_x - ofx) * (1.0f / 16.0f);
+                    slot->y = (float)((int32_t)raw_y - ofy) * (1.0f / 16.0f);
+                    slot->z = (float)raw_z;
+                    slot->s = qs->f[0];
+                    slot->t = qs->f[1];
+                    slot->q = qs->f[2];
+                    slot->r = (uint8_t)last_r;
+                    slot->g = (uint8_t)last_g;
+                    slot->b = (uint8_t)last_b;
+                    slot->a = (uint8_t)last_a;
+                    slot->fog       = last_fog;
+                    slot->prim_type = prim_type;
+                    slot->ctxt      = ctxt;
+                    slot->flags     = vflags;
+
+                    if (vq_cnt == 3u) {
+                        if (!no_draw) {
+                            if (gs->batch_count + 3u > PS2_GS_BATCH_MAX_VERTS) {
+                                ps2_gs_flush_batch(gs);
+                                gs->batch_prim = prim_type;
+                            }
+                            uint32_t bc = gs->batch_count;
+                            gs->batch[bc + 0u] = vq[i0];
+                            gs->batch[bc + 1u] = vq[i1];
+                            gs->batch[bc + 2u] = vq[i2];
+                            gs->batch_count = bc + 3u;
+                            drawn++;
+                        }
+                        if (prim_type == 3u) {
+                            vq_cnt = 0u;
+                            i0 = 0u; i1 = 1u; i2 = 2u;
+                        }
+                    }
+                }
+
+                gs->vq[0] = vq[i0];
+                gs->vq[1] = vq[i1];
+                gs->vq[2] = vq[i2];
+                gs->vq_count = vq_cnt;
+                gs->st    = (uint64_t)last_su | ((uint64_t)last_tu << 32);
+                gs->rgbaq = ((uint64_t)last_qu << 32) | (uint64_t)last_r |
+                            ((uint64_t)last_g << 8) | ((uint64_t)last_b << 16) | ((uint64_t)last_a << 24);
+                gs->fog   = last_fog;
+                gs->verts_kicked += nloop;
+                gs->prims_drawn  += drawn;
+                consumed += nloop * 3u;
+            } else {
+                uint32_t total_qws = nloop * nreg;
+                if (consumed + total_qws > PS2_VU1_DATA_QWORDS) {
+                    total_qws = PS2_VU1_DATA_QWORDS - consumed;
+                }
+                uint32_t ridx = 0u;
+                for (uint32_t k = 0u; k < total_qws; ++k) {
+                    const ps2_vu1_qword_t *q = &vdata[cur];
+                    cur = (cur + 1u) & 0x3FFu;
+                    uint8_t desc = (uint8_t)((regs >> (ridx * 4u)) & 0xFu);
+                    if (++ridx >= nreg) ridx = 0u;
+
+                    switch (desc) {
+                        case 0x0u: gs_write_reg(gs, 0x00u, (uint64_t)q->u[0] | ((uint64_t)q->u[1] << 32)); break;
+                        case 0x1u: {
+                            uint64_t q_hi = gs->rgbaq & 0xFFFFFFFF00000000ULL;
+                            gs->rgbaq = q_hi | (uint64_t)(q->u[0] & 0xFFu) |
+                                        ((uint64_t)(q->u[1] & 0xFFu) << 8) |
+                                        ((uint64_t)(q->u[2] & 0xFFu) << 16) |
+                                        ((uint64_t)(q->u[3] & 0xFFu) << 24);
+                            break;
+                        }
+                        case 0x2u:
+                            gs->st = (uint64_t)q->u[0] | ((uint64_t)q->u[1] << 32);
+                            gs->rgbaq = (gs->rgbaq & 0xFFFFFFFFULL) | ((uint64_t)q->u[2] << 32);
+                            break;
+                        case 0x3u:
+                            gs->uv = (uint64_t)(q->u[0] & 0x3FFFu) | ((uint64_t)(q->u[1] & 0x3FFFu) << 16);
+                            break;
+                        case 0x4u:
+                            gs->fog = (uint8_t)((q->u[3] >> 4) & 0xFFu);
+                            gs_kick_vertex(gs, q->u[0] & 0xFFFFu, q->u[1] & 0xFFFFu,
+                                           (q->u[2] >> 4) & 0xFFFFFFu, ((q->u[3] >> 15) & 1u) != 0u);
+                            break;
+                        case 0x5u:
+                            gs_kick_vertex(gs, q->u[0] & 0xFFFFu, q->u[1] & 0xFFFFu,
+                                           q->u[2], ((q->u[3] >> 15) & 1u) != 0u);
+                            break;
+                        case 0xEu:
+                            gs_write_reg(gs, (uint8_t)(q->u[2] & 0xFFu),
+                                         (uint64_t)q->u[0] | ((uint64_t)q->u[1] << 32));
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                consumed += total_qws;
+            }
+        } else if (flg == 1u) { /* REGLIST */
+            uint32_t rem_regs = nloop * nreg;
+            uint32_t total_qws = (rem_regs + 1u) >> 1;
+            if (consumed + total_qws > PS2_VU1_DATA_QWORDS) {
+                total_qws = PS2_VU1_DATA_QWORDS - consumed;
+            }
+            uint32_t ridx = 0u;
+            for (uint32_t k = 0u; k < total_qws && rem_regs > 0u; ++k) {
+                const ps2_vu1_qword_t *q = &vdata[cur];
+                cur = (cur + 1u) & 0x3FFu;
+                for (int half = 0; half < 2 && rem_regs > 0u; ++half) {
+                    uint8_t desc = (uint8_t)((regs >> (ridx * 4u)) & 0xFu);
+                    uint64_t val = half ? ((uint64_t)q->u[2] | ((uint64_t)q->u[3] << 32))
+                                        : ((uint64_t)q->u[0] | ((uint64_t)q->u[1] << 32));
+                    if (desc != 0xFu) gs_write_reg(gs, desc, val);
+                    if (++ridx >= nreg) ridx = 0u;
+                    rem_regs--;
+                }
+            }
+            consumed += total_qws;
+        } else { /* IMAGE */
+            uint32_t total_qws = nloop;
+            if (consumed + total_qws > PS2_VU1_DATA_QWORDS) {
+                total_qws = PS2_VU1_DATA_QWORDS - consumed;
+            }
+            for (uint32_t k = 0u; k < total_qws; ++k) {
+                const ps2_vu1_qword_t *q = &vdata[cur];
+                cur = (cur + 1u) & 0x3FFu;
+                uint8_t le_qw[16];
+                ps2_wr_le32(le_qw + 0, q->u[0]); ps2_wr_le32(le_qw + 4, q->u[1]);
+                ps2_wr_le32(le_qw + 8, q->u[2]); ps2_wr_le32(le_qw + 12, q->u[3]);
+                gs_write_hwreg_image_bulk(gs, le_qw, 1u);
+            }
+            consumed += total_qws;
+        }
+
         if (eop) break;
     }
-    if (total > 0u) {
-        gs_feed_gif_impl(gs, tmp_le, total, true);
-    }
+}
+
+static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
+    gs_feed_vu1_xgkick((ps2_gs_t *)user, vu, qword_addr);
 }
 
 int ps2cell_gfx_init(void) {

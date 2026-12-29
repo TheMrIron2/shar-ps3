@@ -65,6 +65,12 @@ typedef struct ps2_vu1_dec {
     int32_t  lo_imm;
 } ps2_vu1_dec_t;
 
+typedef union ps2_vu1_qword {
+    float    f[4];
+    uint32_t u[4];
+    int32_t  s[4];
+} ps2_vu1_qword_t;
+
 /* ---------------- Binary PS2 VU1 Machine State ---------------- */
 struct ps2_vu1 {
     /* 16 KB VU1 Code Memory (2,048 little-endian 64-bit upper|lower pairs) */
@@ -72,18 +78,10 @@ struct ps2_vu1 {
     /* 32 KB Pre-decoded VU1 instruction cache (populated on MPG / MMIO code upload) */
     ps2_vu1_dec_t dec[PS2_VU1_CODE_INSNS] __attribute__((aligned(16)));
     /* 16 KB VU1 Data Memory (1,024 128-bit quadwords, host-endian floats/u32s) */
-    union {
-        float    f[4];
-        uint32_t u[4];
-        int32_t  s[4];
-    } data[PS2_VU1_DATA_QWORDS] __attribute__((aligned(16)));
+    ps2_vu1_qword_t data[PS2_VU1_DATA_QWORDS] __attribute__((aligned(16)));
 
     /* 32 x 128-bit vector float registers (VF00 = {0,0,0,1} immutable) */
-    union {
-        float    f[4];
-        uint32_t u[4];
-        int32_t  s[4];
-    } vf[32] __attribute__((aligned(16)));
+    ps2_vu1_qword_t vf[32] __attribute__((aligned(16)));
 
     float    acc[4] __attribute__((aligned(16)));
     uint16_t vi[16];     /* 16 x 16-bit integer registers (VI00 = 0 immutable) */
@@ -216,6 +214,7 @@ struct ps2_gs {
     uint64_t prims_drawn;
     uint64_t vram_bytes_uploaded;
     uint32_t vram_page_gen[512]; /* Per-page (8 KB) generation counter bumped on TRXDIR upload */
+    uint32_t disp_fbp;           /* Active GS DISPFB2 FBP (page index 0..511) for direct-VRAM blits */
 
     ps2_gs_draw_cb draw_cb;
     void          *draw_user;
@@ -273,6 +272,9 @@ uint8_t ps2_gs_vram_read_psmt4(const uint8_t *vram, uint32_t bp, uint32_t bw,
 /* Decode a GS texture described by TEX0 register into linear RGBA8888 (out_rgba = w*h u32s). */
 int ps2_gs_decode_tex0_rgba8(const uint8_t *vram, uint64_t tex0,
                              uint32_t *out_rgba, uint32_t max_pixels);
+/* Fast direct PSMCT32 framebuffer unswizzler -> opaque 0xFFRRGGBB (RSX A8R8G8B8). */
+void ps2_gs_decode_psmct32_rect_argb8(const uint8_t *vram, uint32_t bp_blk, uint32_t bw,
+                                      uint32_t w, uint32_t h, uint32_t *out_argb);
 
 /* PS3 Hardware RSX Tiled Display, ZCull & GS Draw Submission Manager (no-op on host) */
 int  ps2cell_rsx_init(uint32_t width, uint32_t height);

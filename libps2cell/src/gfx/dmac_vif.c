@@ -106,73 +106,143 @@ static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
     if (!use_mask && vif->mode == 0u && (wl == 0u || cl >= wl) && vif->vu1 &&
         (uint64_t)num * elem_bytes <= (uint64_t)payload_words * 4u)
     {
-        ps2_vu1_t *vu1 = vif->vu1;
+        ps2_vu1_qword_t * const vdata = vif->vu1->data;
         uint32_t stride_skip = (wl > 0u && cl > wl) ? (cl - wl) : 0u;
-        uint32_t cyc = 0u;
-        if (vl == 0u && vn == 3u) { /* V4-32: 4x 32-bit words (matrices, positions, colors, GIFtags) */
-            const uint8_t *p = in_bytes;
-            for (uint32_t i = 0; i < num; ++i) {
-                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
-                du[0] = ps2_rd_le32(p + 0u);
-                du[1] = ps2_rd_le32(p + 4u);
-                du[2] = ps2_rd_le32(p + 8u);
-                du[3] = ps2_rd_le32(p + 12u);
-                p += 16u;
-                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+        const uint8_t *p = in_bytes;
+
+        if (stride_skip == 0u) {
+            /* Zero-branch linear UNPACK fast loops (contiguous VU1 data writes) */
+            if (vl == 0u && vn == 3u) { /* V4-32 */
+                for (uint32_t i = 0; i < num; ++i, p += 16u) {
+                    uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                    du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                    du[2] = ps2_rd_le32(p + 8u);  du[3] = ps2_rd_le32(p + 12u);
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 0u && vn == 2u) { /* V3-32 */
+                for (uint32_t i = 0; i < num; ++i, p += 12u) {
+                    uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                    du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                    du[2] = ps2_rd_le32(p + 8u);  du[3] = 0u;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 0u && vn == 1u) { /* V2-32 */
+                for (uint32_t i = 0; i < num; ++i, p += 8u) {
+                    uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                    du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                    du[2] = 0u;                   du[3] = 0u;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 2u && vn == 3u) { /* V4-8 (signed or unsigned) */
+                if (usn) {
+                    for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                        uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                        du[0] = p[0]; du[1] = p[1]; du[2] = p[2]; du[3] = p[3];
+                    }
+                } else {
+                    for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                        uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                        du[0] = (uint32_t)(int32_t)(int8_t)p[0]; du[1] = (uint32_t)(int32_t)(int8_t)p[1];
+                        du[2] = (uint32_t)(int32_t)(int8_t)p[2]; du[3] = (uint32_t)(int32_t)(int8_t)p[3];
+                    }
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 1u && vn == 1u) { /* V2-16 */
+                if (usn) {
+                    for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                        uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                        du[0] = ps2_rd_le16(p + 0u); du[1] = ps2_rd_le16(p + 2u);
+                        du[2] = 0u;                  du[3] = 0u;
+                    }
+                } else {
+                    for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                        uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                        du[0] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 0u);
+                        du[1] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 2u);
+                        du[2] = 0u; du[3] = 0u;
+                    }
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 1u && vn == 3u) { /* V4-16 */
+                if (usn) {
+                    for (uint32_t i = 0; i < num; ++i, p += 8u) {
+                        uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                        du[0] = ps2_rd_le16(p + 0u); du[1] = ps2_rd_le16(p + 2u);
+                        du[2] = ps2_rd_le16(p + 4u); du[3] = ps2_rd_le16(p + 6u);
+                    }
+                } else {
+                    for (uint32_t i = 0; i < num; ++i, p += 8u) {
+                        uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
+                        du[0] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 0u);
+                        du[1] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 2u);
+                        du[2] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 4u);
+                        du[3] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 6u);
+                    }
+                }
+                vif->unpacks_executed++;
+                return payload_words;
             }
-            vif->unpacks_executed++;
-            return payload_words;
-        } else if (vl == 0u && vn == 2u) { /* V3-32: 3D vertex positions / normals */
-            const uint8_t *p = in_bytes;
-            for (uint32_t i = 0; i < num; ++i) {
-                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
-                du[0] = ps2_rd_le32(p + 0u);
-                du[1] = ps2_rd_le32(p + 4u);
-                du[2] = ps2_rd_le32(p + 8u);
-                du[3] = 0u;
-                p += 12u;
-                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
+        } else {
+            /* Skipping UNPACK fast loops (WL=1, CL>1 interleaved vertex attributes!) */
+            uint32_t step = (wl == 1u) ? cl : 0u;
+            uint32_t cyc = 0u;
+            if (vl == 0u && vn == 3u) {
+                for (uint32_t i = 0; i < num; ++i, p += 16u) {
+                    uint32_t *du = vdata[out_qw & 0x3FFu].u;
+                    du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                    du[2] = ps2_rd_le32(p + 8u);  du[3] = ps2_rd_le32(p + 12u);
+                    out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 0u && vn == 2u) {
+                for (uint32_t i = 0; i < num; ++i, p += 12u) {
+                    uint32_t *du = vdata[out_qw & 0x3FFu].u;
+                    du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                    du[2] = ps2_rd_le32(p + 8u);  du[3] = 0u;
+                    out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 0u && vn == 1u) {
+                for (uint32_t i = 0; i < num; ++i, p += 8u) {
+                    uint32_t *du = vdata[out_qw & 0x3FFu].u;
+                    du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                    du[2] = 0u;                   du[3] = 0u;
+                    out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 2u && vn == 3u) {
+                for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                    uint32_t *du = vdata[out_qw & 0x3FFu].u;
+                    if (usn) {
+                        du[0] = p[0]; du[1] = p[1]; du[2] = p[2]; du[3] = p[3];
+                    } else {
+                        du[0] = (uint32_t)(int32_t)(int8_t)p[0]; du[1] = (uint32_t)(int32_t)(int8_t)p[1];
+                        du[2] = (uint32_t)(int32_t)(int8_t)p[2]; du[3] = (uint32_t)(int32_t)(int8_t)p[3];
+                    }
+                    out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
+            } else if (vl == 1u && vn == 1u) {
+                for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                    uint32_t *du = vdata[out_qw & 0x3FFu].u;
+                    uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u);
+                    du[0] = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
+                    du[1] = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
+                    du[2] = 0u; du[3] = 0u;
+                    out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
+                }
+                vif->unpacks_executed++;
+                return payload_words;
             }
-            vif->unpacks_executed++;
-            return payload_words;
-        } else if (vl == 0u && vn == 1u) { /* V2-32: float ST UVs */
-            const uint8_t *p = in_bytes;
-            for (uint32_t i = 0; i < num; ++i) {
-                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
-                du[0] = ps2_rd_le32(p + 0u);
-                du[1] = ps2_rd_le32(p + 4u);
-                du[2] = 0u;
-                du[3] = 0u;
-                p += 8u;
-                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
-            }
-            vif->unpacks_executed++;
-            return payload_words;
-        } else if (vl == 2u && vn == 3u && usn) { /* V4-8 unsigned: RGBA vertex colors */
-            const uint8_t *p = in_bytes;
-            for (uint32_t i = 0; i < num; ++i) {
-                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
-                du[0] = p[0]; du[1] = p[1]; du[2] = p[2]; du[3] = p[3];
-                p += 4u;
-                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
-            }
-            vif->unpacks_executed++;
-            return payload_words;
-        } else if (vl == 1u && vn == 1u) { /* V2-16: packed 16-bit UVs */
-            const uint8_t *p = in_bytes;
-            for (uint32_t i = 0; i < num; ++i) {
-                uint32_t *du = vu1->data[out_qw & (PS2_VU1_DATA_QWORDS - 1u)].u;
-                uint16_t u0 = ps2_rd_le16(p + 0u);
-                uint16_t u1 = ps2_rd_le16(p + 2u);
-                du[0] = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
-                du[1] = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
-                du[2] = 0u;
-                du[3] = 0u;
-                p += 4u;
-                out_qw = (out_qw + 1u + ((stride_skip && (++cyc == wl)) ? (cyc = 0u, stride_skip) : 0u)) & 0x3FFu;
-            }
-            vif->unpacks_executed++;
-            return payload_words;
         }
     }
 

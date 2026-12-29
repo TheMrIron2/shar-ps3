@@ -928,43 +928,50 @@ def emit_lower_nonbranch(d: dict, has_fs: bool) -> List[str]:
     return out
 
 
-def q_step_state(q_in: int, d: dict, skip_lower_branch: bool = False) -> int:
-    """Exact PS2 VU1 1-cycle Q-pipeline transfer function on abstract state {-1, 0, 1..12}."""
-    s = q_in
+def q_step_state(q_in: Tuple[Optional[int], int], d: dict, skip_lower_branch: bool = False) -> Tuple[Optional[int], int]:
+    """Exact bounded PS2 VU1 1-cycle Q-pipeline transfer function on (q_exact, q_max)
+    where q_max in 0..12. Whenever q_max decays to 0, q_exact is guaranteed 0!"""
+    ex, mx = q_in
     if d["waitq_pre"]:
-        return 0
+        return (0, 0)
     if not (skip_lower_branch and d["is_branch"]):
         lo = d["lo_op"]
         if lo in ("DIV", "SQRT"):
-            return 5  # set to 6, then decremented by 1 at end of cycle
+            return (5, 5)   # set to 6, then decremented by 1 at end of cycle
         if lo == "RSQRT":
-            return 11  # set to 12, then decremented by 1 at end of cycle
+            return (11, 11) # set to 12, then decremented by 1 at end of cycle
         if lo == "WAITQ":
-            return 0
-    if s > 0:
-        return s - 1
-    return s  # 0 stays 0, -1 stays -1
+            return (0, 0)
+    nmx = mx - 1 if mx > 0 else 0
+    if nmx == 0:
+        return (0, 0)
+    nex = None if ex is None else (ex - 1 if ex > 0 else 0)
+    return (nex, nmx)
 
 
-def q_meet(a: Optional[int], b: int) -> int:
+def q_meet(a: Optional[Tuple[Optional[int], int]], b: Tuple[Optional[int], int]) -> Tuple[Optional[int], int]:
     if a is None:
         return b
-    return a if a == b else -1
+    mx = max(a[1], b[1])
+    if mx == 0:
+        return (0, 0)
+    ex = a[0] if a[0] == b[0] else None
+    return (ex, mx)
 
 
-def emit_single_cycle(d: dict, has_fs: bool, q_in: int, skip_lower_branch: bool = False,
-                      known_i: Optional[int] = None) -> Tuple[List[str], int, Optional[int]]:
-    """Emit exact single-cycle dual-issue semantics with static Q-pipeline elimination."""
+def emit_single_cycle(d: dict, has_fs: bool, q_in: Tuple[Optional[int], int], skip_lower_branch: bool = False,
+                      known_i: Optional[int] = None) -> Tuple[List[str], Tuple[Optional[int], int], Optional[int]]:
+    """Emit exact single-cycle dual-issue semantics with bounded static Q-pipeline elimination."""
     lines: List[str] = []
-    q_cur = q_in
+    ex, mx = q_in
 
     # 0. Pre-upper WAITQ
     if d["waitq_pre"]:
-        if q_cur > 0:
+        if ex is not None and ex > 0:
             lines.append("q = q_pend; qv = vu_splat_f(q);")
-        elif q_cur < 0:
+        elif ex is None and mx > 0:
             lines.append("if (q_delay) { q = q_pend; qv = vu_splat_f(q); q_delay = 0u; }")
-        q_cur = 0
+        ex, mx = 0, 0
 
     up_expr = emit_upper_expr(d, known_i)
     next_i = (d["lo_imm"] & 0xFFFFFFFF) if d["lo_op"] == "LOI" else known_i
@@ -1032,29 +1039,33 @@ def emit_single_cycle(d: dict, has_fs: bool, q_in: int, skip_lower_branch: bool 
                 else:
                     lines.append(f"mac_v = _u; mac_mask = 0x{d['up_dest']:x}u; mac_dirty = 1u;")
 
-    # 4. Advance Q pipeline statically whenever possible (zero branches in 99%+ of code!)
+    # 4. Advance Q pipeline statically whenever possible (zero branches in 98%+ of code!)
     if is_q_start:
-        q_out = 5 if lo_op in ("DIV", "SQRT") else 11
+        q_out: Tuple[Optional[int], int] = (5, 5) if lo_op in ("DIV", "SQRT") else (11, 11)
     elif d["waitq_pre"]:
-        q_out = 0
-    elif q_cur > 1:
-        q_out = q_cur - 1
-    elif q_cur == 1:
-        lines.append("q = q_pend; qv = vu_splat_f(q);")
-        q_out = 0
-    elif q_cur == 0:
-        q_out = 0
+        q_out = (0, 0)
+    elif mx == 0:
+        q_out = (0, 0)
+    elif ex is not None:
+        if ex > 1:
+            q_out = (ex - 1, ex - 1)
+        elif ex == 1:
+            lines.append("q = q_pend; qv = vu_splat_f(q);")
+            q_out = (0, 0)
+        else:
+            q_out = (0, 0)
     else:
         lines.append("if (q_delay) { if (--q_delay == 0u) { q = q_pend; qv = vu_splat_f(q); } }")
-        q_out = -1
+        nmx = mx - 1
+        q_out = (0, 0) if nmx == 0 else (None, nmx)
 
     return lines, q_out, next_i
 
 
-def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dict[int, int]]:
+def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dict[int, Tuple[Optional[int], int]]]:
     """
     Prune labels strictly to real CFG / dispatch targets (~15% of active_count),
-    and compute sound static Q-pipeline entry states q_in[pc] via worklist dataflow.
+    and compute sound bounded static Q-pipeline entry states q_in[pc] = (q_exact, q_max).
     """
     labels: Set[int] = {0}
     for i in range(active_count):
@@ -1068,16 +1079,14 @@ def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dic
         if d["lo_op"] == "IADDIU" and 0 < d["lo_imm"] < active_count:
             labels.add(d["lo_imm"])
 
-    # Worklist dataflow over active instructions for Q-pipeline state {-1, 0, 1..12}.
-    # External MSCAL/MSCNT entry always starts with vu->q_delay == 0 (committed on E-bit).
-    q_in: Dict[int, int] = {lbl: 0 for lbl in labels}
+    q_in: Dict[int, Tuple[Optional[int], int]] = {lbl: (0, 0) for lbl in labels}
     work = list(sorted(labels))
     in_work = set(work)
 
-    def push_state(tgt: int, st: int) -> None:
-        if tgt >= active_count:
+    def push_state(tgt: int, st: Tuple[Optional[int], int]) -> None:
+        if tgt >= active_count or tgt not in q_in:
             return
-        old = q_in.get(tgt)
+        old = q_in[tgt]
         merged = q_meet(old, st)
         if old != merged:
             q_in[tgt] = merged
@@ -1085,7 +1094,7 @@ def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dic
                 work.append(tgt)
                 in_work.add(tgt)
 
-    jr_q_state: Optional[int] = None
+    jr_q_state: Optional[Tuple[Optional[int], int]] = None
 
     while work:
         cur = work.pop(0)
@@ -1103,7 +1112,7 @@ def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dic
                 break
             if d["is_branch"]:
                 st1 = q_step_state(st, d, skip_lower_branch=True)
-                st2 = q_step_state(st1, dec[nxt], skip_lower_branch=True)
+                st2 = q_step_state(st1, dec[nxt], skip_lower_branch=False)
                 if dec[nxt]["e_bit"]:
                     break
                 op = d["lo_op"]
@@ -1111,8 +1120,7 @@ def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dic
                     new_jr = q_meet(jr_q_state, st2)
                     if new_jr != jr_q_state:
                         jr_q_state = new_jr
-                        if jr_q_state != 0:
-                            # Conservatively propagate non-zero JR Q-state to all labels
+                        if jr_q_state[1] > 0:
                             for lbl in labels:
                                 push_state(lbl, jr_q_state)
                     break
@@ -1130,23 +1138,458 @@ def analyze_cfg_and_q(dec: List[dict], active_count: int) -> Tuple[Set[int], Dic
     return labels, q_in
 
 
-def emit_q_sync(q_out: int, target_q_in: int) -> str:
-    """When transitioning from statically-known q_out >= 0 to dynamic target_q_in == -1, sync q_delay."""
-    if q_out >= 0 and target_q_in < 0:
-        return f"q_delay = {q_out}u; "
+def emit_q_sync(q_out: Tuple[Optional[int], int], target_q_in: Tuple[Optional[int], int]) -> str:
+    """When transitioning from statically-known q_out to dynamic target_q_in (ex is None), sync q_delay."""
+    if q_out[0] is not None and target_q_in[0] is None:
+        return f"q_delay = {q_out[0]}u; "
     return ""
 
 
+def find_outlineable_loops(dec: List[dict], active_count: int, labels: Set[int],
+                           q_in_map: Dict[int, Tuple[Optional[int], int]]) -> Dict[int, dict]:
+    """
+    Generic Tarjan SCC detector for natural VU1 hot loops.
+    Returns dict keyed by loop header PC with exact block list, exits, and minimal
+    live VF/VI/special register sets so each loop compiles with ZERO VMX stack spills!
+    """
+    sorted_lbl = sorted(labels)
+    blocks: Dict[int, Tuple[int, List[int], List[int], bool, bool]] = {}
+    preds: Dict[int, Set[int]] = {l: set() for l in sorted_lbl}
+
+    for bi, st in enumerate(sorted_lbl):
+        en = sorted_lbl[bi + 1] if bi + 1 < len(sorted_lbl) else active_count
+        succs: List[int] = []
+        insns: List[int] = []
+        has_e = False
+        has_jr = False
+        pc = st
+        while pc < en:
+            d = dec[pc]
+            insns.append(pc)
+            if d["e_bit"]:
+                insns.append((pc + 1) & 0x7FF)
+                has_e = True
+                break
+            if d["is_branch"]:
+                insns.append((pc + 1) & 0x7FF)
+                if dec[(pc + 1) & 0x7FF]["e_bit"]:
+                    has_e = True
+                    break
+                op = d["lo_op"]
+                if op in ("JR", "JALR"):
+                    has_jr = True
+                elif op in ("B", "BAL"):
+                    succs.append(d["br_target"])
+                else:
+                    succs.append(d["br_target"])
+                    if pc + 2 < active_count:
+                        succs.append(pc + 2)
+                break
+            pc += 1
+        else:
+            if en < active_count:
+                succs.append(en)
+        blocks[st] = (en, insns, succs, has_e, has_jr)
+        for s in succs:
+            if s in preds:
+                preds[s].add(st)
+
+    idx_c = [0]
+    stk: List[int] = []
+    on: Set[int] = set()
+    ind: Dict[int, int] = {}
+    low: Dict[int, int] = {}
+    sccs: List[List[int]] = []
+
+    def strongconnect(v: int) -> None:
+        ind[v] = low[v] = idx_c[0]
+        idx_c[0] += 1
+        stk.append(v)
+        on.add(v)
+        for w in blocks[v][2]:
+            if w not in blocks:
+                continue
+            if w not in ind:
+                strongconnect(w)
+                low[v] = min(low[v], low[w])
+            elif w in on:
+                low[v] = min(low[v], ind[w])
+        if low[v] == ind[v]:
+            comp: List[int] = []
+            while True:
+                w = stk.pop()
+                on.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1 or v in blocks[v][2]:
+                sccs.append(sorted(comp))
+
+    for l in sorted_lbl:
+        if l not in ind:
+            strongconnect(l)
+
+    loops: Dict[int, dict] = {}
+    for comp in sorted(sccs):
+        cset = set(comp)
+        entries = [b for b in comp if any(p not in cset for p in preds[b]) or b == 0]
+        if len(entries) != 1:
+            continue
+        hdr = entries[0]
+        if any(blocks[b][3] or blocks[b][4] for b in comp):
+            continue
+        exits = sorted({s for b in comp for s in blocks[b][2] if s not in cset})
+        if not exits or any(x not in labels for x in exits):
+            continue
+        all_insns: List[int] = []
+        for b in comp:
+            all_insns.extend(blocks[b][1])
+        if len(all_insns) < 4:
+            continue
+
+        # Exact live-register analysis over every instruction (incl. delay slots) in loop
+        vf_r: Set[int] = set()
+        vf_w: Set[int] = set()
+        vi_r: Set[int] = set()
+        vi_w: Set[int] = set()
+        acc_r = acc_w = False
+        q_r = q_w = False
+        i_r = i_w = False
+        p_r = p_w = False
+        r_r = r_w = False
+        clip_r = clip_w = False
+        mac_r = mac_w = False
+        stat_r = stat_w = False
+
+        if q_in_map[hdr][1] > 0:
+            q_r = q_w = True
+
+        for pc in all_insns:
+            d = dec[pc]
+            uop = d["up_op"]
+            if uop != "NOP":
+                if d["up_fs"]:
+                    vf_r.add(d["up_fs"])
+                if uop not in ("ABS", "FTOI", "ITOF") and not uop.endswith("q") and not uop.endswith("i"):
+                    if d["up_ft"]:
+                        vf_r.add(d["up_ft"])
+                if uop.startswith(("MADD", "MSUB")) or uop == "OPMSUB":
+                    acc_r = True
+                if uop.endswith("q"):
+                    q_r = True
+                if uop.endswith("i"):
+                    i_r = True
+                if d["up_kind"] == "VF" and d["up_fd"]:
+                    vf_w.add(d["up_fd"])
+                    if d["up_dest"] != 0xF:
+                        vf_r.add(d["up_fd"])
+                elif d["up_kind"] == "ACC":
+                    acc_w = True
+                    if d["up_dest"] != 0xF:
+                        acc_r = True
+                elif d["up_kind"] == "CLIP":
+                    clip_r = clip_w = True
+                if d["up_mac"]:
+                    mac_w = True
+                    stat_w = True
+
+            lop = d["lo_op"]
+            ls, lt, lid, ld = d["lo_fs"], d["lo_ft"], d["lo_id"], d["lo_dest"]
+            ls_i, lt_i = ls & 15, lt & 15
+            if lop == "LOI":
+                i_w = True
+            elif lop in ("LQ", "LQI", "LQD"):
+                if ls_i:
+                    vi_r.add(ls_i)
+                    if lop != "LQ":
+                        vi_w.add(ls_i)
+                if lt:
+                    vf_w.add(lt)
+                    if ld != 0xF:
+                        vf_r.add(lt)
+            elif lop in ("SQ", "SQI", "SQD"):
+                if lt_i:
+                    vi_r.add(lt_i)
+                    if lop != "SQ":
+                        vi_w.add(lt_i)
+                if ls:
+                    vf_r.add(ls)
+            elif lop in ("ILW", "ILWR"):
+                if ls_i: vi_r.add(ls_i)
+                if lt_i: vi_w.add(lt_i)
+            elif lop in ("ISW", "ISWR"):
+                if ls_i: vi_r.add(ls_i)
+                if lt_i: vi_r.add(lt_i)
+            elif lop in ("MOVE", "MR32"):
+                if ls: vf_r.add(ls)
+                if lt:
+                    vf_w.add(lt)
+                    if ld != 0xF: vf_r.add(lt)
+            elif lop in ("IADDIU", "ISUBIU", "IADDI"):
+                if ls_i: vi_r.add(ls_i)
+                if lt_i: vi_w.add(lt_i)
+            elif lop in ("IADD", "ISUB", "IAND", "IOR"):
+                if ls_i: vi_r.add(ls_i)
+                if lt_i: vi_r.add(lt_i)
+                if lid:  vi_w.add(lid)
+            elif lop in ("DIV", "RSQRT"):
+                if ls: vf_r.add(ls)
+                if lt: vf_r.add(lt)
+                q_w = True
+            elif lop == "SQRT":
+                if lt: vf_r.add(lt)
+                q_w = True
+            elif lop == "WAITQ":
+                q_r = q_w = True
+            elif lop == "MTIR":
+                if ls: vf_r.add(ls)
+                if lt_i: vi_w.add(lt_i)
+            elif lop == "MFIR":
+                if ls_i: vi_r.add(ls_i)
+                if lt:
+                    vf_w.add(lt)
+                    if ld != 0xF: vf_r.add(lt)
+            elif lop in ("FCAND", "FCOR", "FCEQ"):
+                clip_r = True
+                vi_w.add(1)
+            elif lop == "FCSET":
+                clip_w = True
+            elif lop == "FCGET":
+                clip_r = True
+                if lt_i: vi_w.add(lt_i)
+            elif lop in ("FMAND", "FMEQ"):
+                mac_r = stat_w = True
+                if ls_i: vi_r.add(ls_i)
+                if lt_i: vi_w.add(lt_i)
+            elif lop in ("FSEQ", "FSAND", "FSOR"):
+                mac_r = stat_r = stat_w = True
+                if lt_i: vi_w.add(lt_i)
+            elif lop == "FSSET":
+                stat_r = stat_w = True
+            elif lop in ("XTOP", "XITOP"):
+                if lt_i: vi_w.add(lt_i)
+            elif lop == "XGKICK":
+                if ls_i: vi_r.add(ls_i)
+            elif lop == "MFP":
+                p_r = True
+                if lt:
+                    vf_w.add(lt)
+                    if ld != 0xF: vf_r.add(lt)
+            elif lop in ("ERLENG", "ELENG", "ESADD", "ERSADD", "EATANxy", "EATANxz",
+                         "ESUM", "ERCPR", "ESQRT", "ERSQRT", "ESIN", "EATAN", "EEXP"):
+                if ls: vf_r.add(ls)
+                p_w = True
+            elif lop == "RNEXT":
+                r_r = r_w = True
+                if lt:
+                    vf_w.add(lt)
+                    if ld != 0xF: vf_r.add(lt)
+            elif lop == "RGET":
+                r_r = True
+                if lt:
+                    vf_w.add(lt)
+                    if ld != 0xF: vf_r.add(lt)
+            elif lop in ("RINIT", "RXOR"):
+                if ls: vf_r.add(ls)
+                if lop == "RXOR": r_r = True
+                r_w = True
+            elif lop == "BAL":
+                if lt_i: vi_w.add(lt_i)
+            elif lop in ("IBEQ", "IBNE"):
+                if ls_i: vi_r.add(ls_i)
+                if lt_i: vi_r.add(lt_i)
+            elif lop in ("IBLTZ", "IBGTZ", "IBLEZ", "IBGEZ"):
+                if ls_i: vi_r.add(ls_i)
+
+        vf_all = sorted(vf_r | vf_w)
+        if len(vf_all) > 27:
+            continue
+
+        loops[hdr] = {
+            "hdr": hdr,
+            "comp": comp,
+            "cset": cset,
+            "exits": exits,
+            "blocks": {b: blocks[b][0] for b in comp},
+            "vf_r": sorted(vf_r), "vf_w": sorted(vf_w), "vf_all": vf_all,
+            "vi_r": sorted(vi_r), "vi_w": sorted(vi_w), "vi_all": sorted(vi_r | vi_w),
+            "acc_r": acc_r, "acc_w": acc_w,
+            "q_r": q_r, "q_w": q_w,
+            "i_r": i_r, "i_w": i_w,
+            "p_r": p_r, "p_w": p_w,
+            "r_r": r_r, "r_w": r_w,
+            "clip_r": clip_r, "clip_w": clip_w,
+            "mac_r": mac_r, "mac_w": mac_w,
+            "stat_r": stat_r, "stat_w": stat_w,
+        }
+
+    return loops
+
+
+def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
+                     q_in_map: Dict[int, Tuple[Optional[int], int]]) -> str:
+    """Emit a dedicated noinline VMX128 C helper for one natural VU1 hot loop with
+    ONLY its minimal live VF/VI register subset (zero VMX register spills!)."""
+    hdr = loop["hdr"]
+    cset = loop["cset"]
+    fn_name = f"ps2_vu1_loop_{code_hash:016x}_{hdr:03x}"
+    out: List[str] = []
+    out.append(f"static __attribute__((noinline)) uint16_t {fn_name}(ps2_vu1_t *vu, uint32_t *io_insns, uint32_t max_cycles) {{")
+    for r in loop["vf_all"]:
+        if r in loop["vf_r"]:
+            out.append(f"    vu_vf_t vf{r} = vu_load_mem(vu->vf[{r}].f);")
+        else:
+            out.append(f"    vu_vf_t vf{r} = k_vu_zero;")
+    if loop["acc_r"] or loop["acc_w"]:
+        out.append("    vu_vf_t acc = " + ("vu_load_mem(vu->acc);" if loop["acc_r"] else "k_vu_zero;"))
+    if loop["vi_all"]:
+        out.append("    uint16_t " + ", ".join(
+            f"vi{r} = vu->vi[{r}]" if r in loop["vi_r"] else f"vi{r} = 0u" for r in loop["vi_all"]
+        ) + ";")
+    if loop["q_r"] or loop["q_w"]:
+        out.append("    float q = vu->q, q_pend = vu->q_pending;")
+        out.append("    uint32_t q_delay = vu->q_delay;")
+        out.append("    vu_vf_t qv = vu_splat_f(q);")
+        out.append("    (void)q; (void)q_pend; (void)q_delay; (void)qv;")
+    if loop["i_r"] or loop["i_w"]:
+        out.append("    uint32_t i_reg = vu->i_reg;")
+        out.append("    vu_vf_t iv = vu_splat_u(i_reg);")
+        out.append("    (void)i_reg; (void)iv;")
+    if loop["p_r"] or loop["p_w"]:
+        out.append("    float p_reg = vu->p; (void)p_reg;")
+    if loop["r_r"] or loop["r_w"]:
+        out.append("    uint32_t r_reg = vu->r_reg; (void)r_reg;")
+    if loop["clip_r"] or loop["clip_w"]:
+        out.append("    uint32_t clip_flags = vu->clip_flags; (void)clip_flags;")
+    if loop["mac_r"] or loop["mac_w"] or loop["stat_r"] or loop["stat_w"]:
+        out.append("    uint16_t mac_flags = vu->mac_flags, status_flags = vu->status_flags;")
+        out.append("    vu_vf_t mac_v = k_vu_zero; uint8_t mac_mask = 0u, mac_dirty = 0u;")
+        out.append("    (void)mac_flags; (void)status_flags; (void)mac_v; (void)mac_mask; (void)mac_dirty;")
+    out.append("    uint32_t run_insns = *io_insns;")
+    out.append("    uint16_t exit_pc = 0u;")
+    out.append("    typeof(vu->data[0]) * const vdata = vu->data; (void)vdata;")
+    if hdr != loop["comp"][0]:
+        out.append(f"    goto L_{hdr:03x};")
+    out.append("")
+
+    for b in loop["comp"]:
+        en = loop["blocks"][b]
+        out.append(f"L_{b:03x}:")
+        q_cur = q_in_map[b]
+        known_i: Optional[int] = None
+        blk_count = 0
+        idx = b
+        while idx < en:
+            d = dec[idx]
+            nxt = (idx + 1) & 0x7FF
+            nxt2 = (idx + 2) & 0x7FF
+            blk_count += 1
+            if d["is_branch"]:
+                op = d["lo_op"]
+                ls = d["lo_fs"] & 15
+                lt = d["lo_ft"] & 15
+                c0, q1, i1 = emit_single_cycle(d, has_fs, q_cur, skip_lower_branch=True, known_i=known_i)
+                c1, q2, _  = emit_single_cycle(dec[nxt], has_fs, q1, skip_lower_branch=False, known_i=i1)
+                out.append("    {")
+                cond = None
+                if op == "IBEQ":    cond = f"({vi_name(ls)} == {vi_name(lt)})"
+                elif op == "IBNE":  cond = f"({vi_name(ls)} != {vi_name(lt)})"
+                elif op == "IBLTZ": cond = f"((int16_t){vi_name(ls)} < 0)"
+                elif op == "IBGTZ": cond = f"((int16_t){vi_name(ls)} > 0)"
+                elif op == "IBLEZ": cond = f"((int16_t){vi_name(ls)} <= 0)"
+                elif op == "IBGEZ": cond = f"((int16_t){vi_name(ls)} >= 0)"
+                if cond is not None:
+                    out.append(f"        int _tb = {cond};")
+                if op == "BAL" and lt != 0:
+                    out.append(f"        vi{lt} = 0x{nxt2:03x}u;")
+                if c0: out.append("        { " + " ".join(c0) + " }")
+                if c1: out.append("        { " + " ".join(c1) + " }")
+                out.append(f"        run_insns += {blk_count + 1}u;")
+
+                def emit_jump(tgt: int) -> str:
+                    if tgt in cset:
+                        qs = emit_q_sync(q2, q_in_map[tgt])
+                        if tgt <= idx:
+                            tq = f"q_delay = {q2[0]}u; " if (q2[0] is not None and (loop["q_r"] or loop["q_w"])) else ""
+                            return f"if (run_insns >= max_cycles) {{ {tq}exit_pc = 0x{0x8000 | tgt:04x}u; goto L_exit; }} {qs}goto L_{tgt:03x};"
+                        return f"{qs}goto L_{tgt:03x};"
+                    else:
+                        qs = emit_q_sync(q2, q_in_map[tgt]) if (loop["q_r"] or loop["q_w"]) else ""
+                        if q2[0] is not None and q2[0] > 0 and (loop["q_r"] or loop["q_w"]):
+                            qs = f"q_delay = {q2[0]}u; "
+                        elif q2[0] == 0 and (loop["q_r"] or loop["q_w"]):
+                            qs = "q_delay = 0u; "
+                        return f"{qs}exit_pc = 0x{tgt:03x}u; goto L_exit;"
+
+                if cond is None:
+                    out.append(f"        {emit_jump(d['br_target'])}")
+                else:
+                    out.append(f"        if (_tb) {{ {emit_jump(d['br_target'])} }}")
+                    out.append(f"        {emit_jump(nxt2)}")
+                out.append("    }")
+                blk_count = 0
+                break
+            c0, q_cur, known_i = emit_single_cycle(d, has_fs, q_cur, skip_lower_branch=False, known_i=known_i)
+            if c0:
+                out.append("    { " + " ".join(c0) + " }")
+            idx += 1
+        else:
+            if blk_count > 0:
+                out.append(f"    run_insns += {blk_count}u;")
+            if en in cset:
+                qs = emit_q_sync(q_cur, q_in_map[en])
+                out.append(f"    {qs}goto L_{en:03x};")
+            else:
+                qs = f"q_delay = {q_cur[0]}u; " if (q_cur[0] is not None and (loop["q_r"] or loop["q_w"])) else ""
+                out.append(f"    {qs}exit_pc = 0x{en:03x}u; goto L_exit;")
+
+    out.append("")
+    out.append("L_exit:")
+    if loop["mac_w"] or loop["stat_w"]:
+        out.append("    if (mac_dirty) mac_flags = vu_calc_mac(mac_v, mac_mask, &status_flags);")
+        out.append("    vu->mac_flags = mac_flags; vu->status_flags = status_flags;")
+    for r in loop["vf_w"]:
+        out.append(f"    vu_store_mem(vu->vf[{r}].f, vf{r});")
+    if loop["acc_w"]:
+        out.append("    vu_store_mem(vu->acc, acc);")
+    for r in loop["vi_w"]:
+        out.append(f"    vu->vi[{r}] = vi{r};")
+    if loop["q_w"]:
+        out.append("    vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;")
+    if loop["i_w"]:
+        out.append("    vu->i_reg = i_reg;")
+    if loop["p_w"]:
+        out.append("    vu->p = p_reg;")
+    if loop["r_w"]:
+        out.append("    vu->r_reg = r_reg;")
+    if loop["clip_w"]:
+        out.append("    vu->clip_flags = clip_flags;")
+    out.append("    *io_insns = run_insns;")
+    out.append("    return exit_pc;")
+    out.append("}")
+    out.append("")
+    return "\n".join(out)
+
+
 def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str:
-    """Lift a 2048-instruction binary VU1 microprogram into an optimized VMX128 C function."""
+    """Lift a 2048-instruction binary VU1 microprogram into an optimized VMX128 C function
+    with Tarjan-SCC hot-loop outlining for zero-spill Cell PPU execution."""
     dec = [decode_insn(i, insns[i]) for i in range(PS2_VU1_CODE_INSNS)]
     has_fs = any(d["reads_fs"] for d in dec[:active_count])
     labels, q_in_map = analyze_cfg_and_q(dec, active_count)
     sorted_labels = sorted(labels)
-    any_dyn_q = any(q_in_map.get(lbl, 0) < 0 for lbl in sorted_labels)
+    any_dyn_q = any(q_in_map[lbl][0] is None for lbl in sorted_labels)
+
+    loops = find_outlineable_loops(dec, active_count, labels, q_in_map) if active_count >= 256 else {}
+    outlined_blocks: Set[int] = set()
+    for lp in loops.values():
+        outlined_blocks |= lp["cset"]
 
     fn_name = f"ps2_vu1_aot_{code_hash:016x}"
     out: List[str] = []
+    for hdr in sorted(loops):
+        out.append(emit_loop_helper(code_hash, loops[hdr], dec, has_fs, q_in_map))
+
     out.append(f"int {fn_name}(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {{")
     out.append("    /* Load VU1 register file into Cell-PPU AltiVec VMX128 registers (v0..v31) & GPRs */")
     for r in range(1, 32):
@@ -1167,9 +1610,9 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     out.append("    goto L_dispatch;")
     out.append("")
 
-    # Emit straight-line basic blocks (ONLY emit labels for real CFG/dispatch targets!)
+    # Emit straight-line basic blocks (outlined hot loops delegate to zero-spill helpers!)
     blk_count = 0
-    q_cur = 0
+    q_cur: Tuple[Optional[int], int] = (0, 0)
     known_i: Optional[int] = None
     idx = 0
     while idx < active_count:
@@ -1178,6 +1621,59 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                 qs = emit_q_sync(q_cur, q_in_map[idx])
                 out.append(f"    {qs}run_insns += {blk_count}u;")
                 blk_count = 0
+            if idx in outlined_blocks:
+                if idx in loops:
+                    lp = loops[idx]
+                    out.append(f"L_{idx:03x}:")
+                    out.append("    {")
+                    if lp["mac_r"] or lp["stat_r"]:
+                        out.append("        if (mac_dirty) { mac_flags = vu_calc_mac(mac_v, mac_mask, &status_flags); mac_dirty = 0u; }")
+                        out.append("        vu->mac_flags = mac_flags; vu->status_flags = status_flags;")
+                    for r in lp["vf_r"]:
+                        out.append(f"        vu_store_mem(vu->vf[{r}].f, vf{r});")
+                    if lp["acc_r"]:
+                        out.append("        vu_store_mem(vu->acc, acc);")
+                    for r in lp["vi_r"]:
+                        out.append(f"        vu->vi[{r}] = vi{r};")
+                    if lp["q_r"]:
+                        if q_in_map[idx][0] is not None:
+                            out.append(f"        vu->q = q; vu->q_pending = q_pend; vu->q_delay = {q_in_map[idx][0]}u;")
+                        else:
+                            out.append("        vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;")
+                    if lp["i_r"]:    out.append("        vu->i_reg = i_reg;")
+                    if lp["p_r"]:    out.append("        vu->p = p_reg;")
+                    if lp["r_r"]:    out.append("        vu->r_reg = r_reg;")
+                    if lp["clip_r"]: out.append("        vu->clip_flags = clip_flags;")
+                    out.append(f"        uint16_t _epc = ps2_vu1_loop_{code_hash:016x}_{idx:03x}(vu, &run_insns, max_cycles);")
+                    for r in lp["vf_w"]:
+                        out.append(f"        vf{r} = vu_load_mem(vu->vf[{r}].f);")
+                    if lp["acc_w"]:
+                        out.append("        acc = vu_load_mem(vu->acc);")
+                    for r in lp["vi_w"]:
+                        out.append(f"        vi{r} = vu->vi[{r}];")
+                    if lp["q_w"]:
+                        out.append("        q = vu->q; q_pend = vu->q_pending; q_delay = vu->q_delay; qv = vu_splat_f(q);")
+                    if lp["i_w"]:    out.append("        i_reg = vu->i_reg; iv = vu_splat_u(i_reg);")
+                    if lp["p_w"]:    out.append("        p_reg = vu->p;")
+                    if lp["r_w"]:    out.append("        r_reg = vu->r_reg;")
+                    if lp["clip_w"]: out.append("        clip_flags = vu->clip_flags;")
+                    if lp["mac_w"] or lp["stat_w"]:
+                        out.append("        mac_flags = vu->mac_flags; status_flags = vu->status_flags; mac_dirty = 0u;")
+                    out.append("        if (_epc & 0x8000u) { pc = _epc & 0x7FFu; goto L_timeout; }")
+                    if len(lp["exits"]) == 1:
+                        out.append(f"        goto L_{lp['exits'][0]:03x};")
+                    else:
+                        out.append("        switch (_epc) {")
+                        for ex_pc in lp["exits"]:
+                            out.append(f"            case 0x{ex_pc:03x}u: goto L_{ex_pc:03x};")
+                        out.append("            default: pc = _epc; goto L_dispatch;")
+                        out.append("        }")
+                    out.append("    }")
+                # Skip all instructions belonging to this outlined block
+                bi = sorted_labels.index(idx)
+                idx = sorted_labels[bi + 1] if bi + 1 < len(sorted_labels) else active_count
+                known_i = None
+                continue
             out.append(f"L_{idx:03x}:")
             q_cur = q_in_map[idx]
             known_i = None
@@ -1189,16 +1685,16 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
 
         if d["e_bit"]:
             c0, q1, i1 = emit_single_cycle(d, has_fs, q_cur, skip_lower_branch=True, known_i=known_i)
-            c1, q2, _  = emit_single_cycle(dec[nxt], has_fs, q1, skip_lower_branch=True, known_i=i1)
+            c1, q2, _  = emit_single_cycle(dec[nxt], has_fs, q1, skip_lower_branch=False, known_i=i1)
             if c0:
                 out.append("    { " + " ".join(c0) + " }")
             if c1:
                 out.append("    { " + " ".join(c1) + " }")
-            q_fin = "q = q_pend; q_delay = 0u; " if q2 > 0 else ("if (q_delay) { q = q_pend; q_delay = 0u; } " if q2 < 0 else "")
+            q_fin = ("q = q_pend; q_delay = 0u; " if (q2[0] is not None and q2[0] > 0)
+                     else ("if (q_delay) { q = q_pend; q_delay = 0u; } " if (q2[0] is None and q2[1] > 0) else ""))
             out.append(f"    {q_fin}run_insns += {blk_count + 1}u; pc = 0x{nxt2:03x}u; goto L_done;")
             blk_count = 0
             known_i = None
-            # Skip delay slot nxt unless something jumps directly to nxt
             idx += 1 if (nxt in labels) else 2
             continue
 
@@ -1208,7 +1704,7 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
             lt = d["lo_ft"] & 15
             d_delay = dec[nxt]
             c0, q1, i1 = emit_single_cycle(d, has_fs, q_cur, skip_lower_branch=True, known_i=known_i)
-            c1, q2, _  = emit_single_cycle(d_delay, has_fs, q1, skip_lower_branch=True, known_i=i1)
+            c1, q2, _  = emit_single_cycle(d_delay, has_fs, q1, skip_lower_branch=False, known_i=i1)
 
             out.append("    {")
             if op in ("B", "BAL"):
@@ -1243,16 +1739,17 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                 out.append("        { " + " ".join(c1) + " }")
             out.append(f"        run_insns += {blk_count + 1}u;")
             if d_delay["e_bit"]:
-                q_fin = "q = q_pend; q_delay = 0u; " if q2 > 0 else ("if (q_delay) { q = q_pend; q_delay = 0u; } " if q2 < 0 else "")
+                q_fin = ("q = q_pend; q_delay = 0u; " if (q2[0] is not None and q2[0] > 0)
+                         else ("if (q_delay) { q = q_pend; q_delay = 0u; } " if (q2[0] is None and q2[1] > 0) else ""))
                 out.append(f"        {q_fin}pc = 0x{(nxt2 + 1) & 0x7FF:03x}u; goto L_done;")
             elif cond is None:
                 if op in ("JR", "JALR"):
-                    qs = f"q_delay = {q2}u; " if (q2 > 0 or (q2 == 0 and any_dyn_q)) else ""
+                    qs = f"q_delay = {q2[0]}u; " if (q2[0] is not None and (q2[0] > 0 or any_dyn_q)) else ""
                     out.append(f"        {qs}pc = {tgt_expr}; if (run_insns >= max_cycles) goto L_timeout; goto L_dispatch;")
                 else:
                     tgt = d["br_target"]
-                    qs = emit_q_sync(q2, q_in_map.get(tgt, 0))
-                    tmo_q = f"q_delay = {q2}u; " if q2 >= 0 else ""
+                    qs = emit_q_sync(q2, q_in_map.get(tgt, (0, 0)))
+                    tmo_q = f"q_delay = {q2[0]}u; " if q2[0] is not None else ""
                     if tgt <= idx:
                         out.append(f"        if (run_insns >= max_cycles) {{ {tmo_q}pc = 0x{tgt:03x}u; goto L_timeout; }}")
                     if tgt in labels:
@@ -1261,9 +1758,9 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                         out.append(f"        {tmo_q}pc = 0x{tgt:03x}u; goto L_fallback;")
             else:
                 tgt = d["br_target"]
-                qs_t = emit_q_sync(q2, q_in_map.get(tgt, 0))
-                qs_f = emit_q_sync(q2, q_in_map.get(nxt2, 0))
-                tmo_q = f"q_delay = {q2}u; " if q2 >= 0 else ""
+                qs_t = emit_q_sync(q2, q_in_map.get(tgt, (0, 0)))
+                qs_f = emit_q_sync(q2, q_in_map.get(nxt2, (0, 0)))
+                tmo_q = f"q_delay = {q2[0]}u; " if q2[0] is not None else ""
                 t_check = f"if (run_insns >= max_cycles) {{ {tmo_q}pc = 0x{tgt:03x}u; goto L_timeout; }} " if tgt <= idx else ""
                 t_jump = f"{qs_t}goto L_{tgt:03x};" if tgt in labels else f"{tmo_q}pc = 0x{tgt:03x}u; goto L_fallback;"
                 out.append(f"        if (_tb) {{ {t_check}{t_jump} }}")
@@ -1289,6 +1786,8 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     out.append("L_dispatch:")
     out.append("    switch (pc) {")
     for lbl in sorted_labels:
+        if lbl in outlined_blocks and lbl not in loops:
+            continue
         out.append(f"        case 0x{lbl:03x}u: goto L_{lbl:03x};")
     out.append("        default: goto L_fallback;")
     out.append("    }")
