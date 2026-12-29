@@ -31,6 +31,9 @@ typedef struct ps2_gs   ps2_gs_t;
 /* Callback invoked when VU1 executes XGKICK (address in VU1 data quadwords). */
 typedef void (*ps2_xgkick_fn)(ps2_vu1_t *vu, uint32_t qword_addr, void *user);
 
+/* Generic clean-room AOT-lifted VU1 microprogram function (keyed by 64-bit code hash). */
+typedef int (*ps2_vu1_aot_fn)(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles);
+
 /* Normalized vertex emitted by GIF/GS primitive assembly to RSX or host test sink. */
 typedef struct ps2_gs_vertex {
     float   x, y, z;         /* Screen-space coordinates (12.4 decoded to float) */
@@ -101,6 +104,9 @@ struct ps2_vu1 {
     uint16_t itop;       /* XITOP register (set by VIF1 ITOP) */
     uint8_t  code_dirty; /* Set if raw vu->code[] was modified via MMIO outside load_code */
     uint8_t  has_fs_read;/* Nonzero if loaded VU1 microcode reads status_flags (FSEQ/FSAND/FSOR) */
+    uint8_t  aot_checked;/* Nonzero if code_hash / aot_fn is synced with current code[] */
+    uint64_t code_hash;  /* 64-bit FNV-1a hash of active 16 KB VU1 microcode */
+    ps2_vu1_aot_fn aot_fn;
 
     uint64_t insns_executed;
     uint32_t xgkicks_issued;
@@ -145,7 +151,9 @@ struct ps2_vif1 {
 };
 
 /* ---------------- GIF Parser & GS Virtual State ---------------- */
-#define PS2_GS_BATCH_MAX_VERTS 1024u
+/* MUST be a multiple of 6 (divisible by 1, 2, 3, and 6) so flushing a full batch
+ * NEVER splits a LINE (2), TRIANGLE (3), or SPRITE (6) primitive mid-primitive! */
+#define PS2_GS_BATCH_MAX_VERTS 1536u
 
 struct ps2_gs {
     uint8_t *vram;       /* 4 MB Virtual GS VRAM (128-byte aligned, heap < 4 GiB) */
@@ -216,9 +224,12 @@ struct ps2_gs {
 /* ---------------- Lifecycle & Execution APIs ---------------- */
 
 /* VU1 */
-void ps2_vu1_init(ps2_vu1_t *vu, ps2_xgkick_fn xgkick_cb, void *user);
-void ps2_vu1_load_code(ps2_vu1_t *vu, uint32_t addr_insns, const void *le_bytes, uint32_t insn_count);
-int  ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles);
+void     ps2_vu1_init(ps2_vu1_t *vu, ps2_xgkick_fn xgkick_cb, void *user);
+void     ps2_vu1_load_code(ps2_vu1_t *vu, uint32_t addr_insns, const void *le_bytes, uint32_t insn_count);
+uint64_t ps2_vu1_hash_code(const uint64_t code[PS2_VU1_CODE_INSNS]);
+int      ps2_vu1_register_aot(uint64_t code_hash, ps2_vu1_aot_fn fn);
+int      ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles);
+int      ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles);
 
 /* VIF1 & DMAC */
 void ps2_vif1_init(ps2_vif1_t *vif, ps2_vu1_t *vu1, ps2_gs_t *gs);

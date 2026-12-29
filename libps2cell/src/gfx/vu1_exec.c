@@ -18,6 +18,9 @@
 
 #include <math.h>
 #include <string.h>
+#if !defined(PS2CELL_PS3) && !defined(__SPU__)
+#include <stdlib.h>
+#endif
 
 /* ---------------- Pre-Decoded Opcode Enums ---------------- */
 
@@ -324,6 +327,53 @@ static void vu_decode_one(ps2_vu1_t *vu, uint32_t idx) {
     d->flags = flags;
 }
 
+/* ---------------- Generic AOT VU1 Microprogram Registry ---------------- */
+
+#define PS2_VU1_MAX_AOT 16u
+
+typedef struct ps2_vu1_aot_entry {
+    uint64_t       hash;
+    ps2_vu1_aot_fn fn;
+} ps2_vu1_aot_entry_t;
+
+static ps2_vu1_aot_entry_t g_vu1_aot_table[PS2_VU1_MAX_AOT];
+static uint32_t            g_vu1_aot_count = 0u;
+
+uint64_t ps2_vu1_hash_code(const uint64_t code[PS2_VU1_CODE_INSNS]) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    if (!code) return h;
+    for (uint32_t i = 0; i < PS2_VU1_CODE_INSNS; ++i) {
+        uint64_t v = code[i];
+        h ^= v;
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+int ps2_vu1_register_aot(uint64_t code_hash, ps2_vu1_aot_fn fn) {
+    if (!fn || code_hash == 0ULL) return -1;
+    for (uint32_t i = 0; i < g_vu1_aot_count; ++i) {
+        if (g_vu1_aot_table[i].hash == code_hash) {
+            g_vu1_aot_table[i].fn = fn;
+            return 0;
+        }
+    }
+    if (g_vu1_aot_count >= PS2_VU1_MAX_AOT) return -1;
+    g_vu1_aot_table[g_vu1_aot_count].hash = code_hash;
+    g_vu1_aot_table[g_vu1_aot_count].fn   = fn;
+    g_vu1_aot_count++;
+    return 0;
+}
+
+static ps2_vu1_aot_fn vu1_lookup_aot(uint64_t code_hash) {
+    for (uint32_t i = 0; i < g_vu1_aot_count; ++i) {
+        if (g_vu1_aot_table[i].hash == code_hash) {
+            return g_vu1_aot_table[i].fn;
+        }
+    }
+    return NULL;
+}
+
 /* ---------------- Public Init & Code Upload ---------------- */
 
 void ps2_vu1_init(ps2_vu1_t *vu, ps2_xgkick_fn xgkick_cb, void *user) {
@@ -350,6 +400,8 @@ void ps2_vu1_load_code(ps2_vu1_t *vu, uint32_t addr_insns, const void *le_bytes,
         vu->code[idx] = ((uint64_t)hi << 32) | (uint64_t)lo;
         vu_decode_one(vu, idx);
     }
+    vu->aot_checked = 0u;
+    vu->aot_fn      = NULL;
 }
 
 /* ---------------- Main High-Speed VU1 Dual-Issue Run Loop ---------------- */
@@ -357,6 +409,32 @@ void ps2_vu1_load_code(ps2_vu1_t *vu, uint32_t addr_insns, const void *le_bytes,
 int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     if (!vu) return -1;
 
+    if (vu->code_dirty) {
+        vu->has_fs_read = 0u;
+        for (uint32_t k = 0; k < PS2_VU1_CODE_INSNS; ++k) {
+            vu_decode_one(vu, k);
+        }
+        vu->code_dirty  = 0u;
+        vu->aot_checked = 0u;
+        vu->aot_fn      = NULL;
+    }
+
+    if (!vu->aot_checked && g_vu1_aot_count > 0u) {
+        vu->code_hash   = ps2_vu1_hash_code(vu->code);
+        vu->aot_fn      = vu1_lookup_aot(vu->code_hash);
+#if !defined(PS2CELL_PS3) && !defined(__SPU__)
+        if (getenv("PS2CELL_NO_VU1_AOT")) vu->aot_fn = NULL;
+#endif
+        vu->aot_checked = 1u;
+    }
+    if (vu->aot_fn) {
+        return vu->aot_fn(vu, start_pc, max_cycles);
+    }
+    return ps2_vu1_run_interp(vu, start_pc, max_cycles);
+}
+
+int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
+    if (!vu) return -1;
     if (vu->code_dirty) {
         vu->has_fs_read = 0u;
         for (uint32_t k = 0; k < PS2_VU1_CODE_INSNS; ++k) {

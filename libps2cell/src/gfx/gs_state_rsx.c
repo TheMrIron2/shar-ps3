@@ -88,6 +88,11 @@ void ps2_gs_translate_blend(uint64_t prim, uint64_t alpha_reg, ps2_rsx_blend_sta
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
         out->src_rgb = PS2_RSX_ONE;
         out->dst_rgb = gs_c_to_src_factor(c);
+    } else if (a == 0u && b == 2u && d == 2u) {
+        /* Cs * C (e.g. fixed-factor or source-alpha scaling with zero dest) */
+        out->eq_rgb  = PS2_RSX_FUNC_ADD;
+        out->src_rgb = gs_c_to_src_factor(c);
+        out->dst_rgb = PS2_RSX_ZERO;
     } else if (a == b && d == 1u) {
         /* Pure Cd (no-op write) */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;

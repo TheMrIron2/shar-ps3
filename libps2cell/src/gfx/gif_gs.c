@@ -259,10 +259,13 @@ void ps2_gs_flush_batch(ps2_gs_t *gs) {
     gs->batch_count = 0u;
 }
 
-static void gs_push_vertex(ps2_gs_t *gs, const ps2_gs_vertex_t *v) {
-    if (gs->batch_count >= PS2_GS_BATCH_MAX_VERTS) {
+static inline void gs_reserve_batch(ps2_gs_t *gs, uint32_t needed) {
+    if (gs->batch_count + needed > PS2_GS_BATCH_MAX_VERTS) {
         ps2_gs_flush_batch(gs);
     }
+}
+
+static inline void gs_push_vertex(ps2_gs_t *gs, const ps2_gs_vertex_t *v) {
     gs->batch[gs->batch_count++] = *v;
 }
 
@@ -336,6 +339,7 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
     switch (prim_type) {
         case 0: /* POINT */
             if (!no_draw) {
+                gs_reserve_batch(gs, 1u);
                 gs_push_vertex(gs, &v);
                 gs->prims_drawn++;
             }
@@ -344,6 +348,7 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
         case 1: /* LINE */
             if (gs->vq_count >= 2u) {
                 if (!no_draw) {
+                    gs_reserve_batch(gs, 2u);
                     gs_push_vertex(gs, &gs->vq[0]);
                     gs_push_vertex(gs, &gs->vq[1]);
                     gs->prims_drawn++;
@@ -353,6 +358,7 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
             break;
         case 2: /* LINESTRIP */
             if (!no_draw && gs->vq_count >= 2u) {
+                gs_reserve_batch(gs, 2u);
                 gs_push_vertex(gs, &gs->vq[gs->vq_count - 2u]);
                 gs_push_vertex(gs, &gs->vq[gs->vq_count - 1u]);
                 gs->prims_drawn++;
@@ -361,6 +367,7 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
         case 3: /* TRIANGLE */
             if (gs->vq_count >= 3u) {
                 if (!no_draw) {
+                    gs_reserve_batch(gs, 3u);
                     gs_push_vertex(gs, &gs->vq[0]);
                     gs_push_vertex(gs, &gs->vq[1]);
                     gs_push_vertex(gs, &gs->vq[2]);
@@ -372,6 +379,7 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
         case 4: /* TRISTRIP */
         case 5: /* TRIFAN */
             if (!no_draw && gs->vq_count >= 3u) {
+                gs_reserve_batch(gs, 3u);
                 gs_push_vertex(gs, &gs->vq[0]);
                 gs_push_vertex(gs, &gs->vq[1]);
                 gs_push_vertex(gs, &gs->vq[2]);
@@ -386,6 +394,7 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
                     a.r = b.r; a.g = b.g; a.b = b.b; a.a = b.a; a.z = b.z;
                     ps2_gs_vertex_t tr = b; tr.y = a.y; tr.t = a.t;
                     ps2_gs_vertex_t bl = b; bl.x = a.x; bl.s = a.s;
+                    gs_reserve_batch(gs, 6u);
                     gs_push_vertex(gs, &a);  gs_push_vertex(gs, &tr); gs_push_vertex(gs, &b);
                     gs_push_vertex(gs, &a);  gs_push_vertex(gs, &b);  gs_push_vertex(gs, &bl);
                     gs->prims_drawn++;

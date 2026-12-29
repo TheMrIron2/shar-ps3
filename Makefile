@@ -124,13 +124,22 @@ RECOMP_CHUNKS := 32
 recomp-gen:
 	python3 tools/ps2recomp_cell/ps2recomp.py --iso "$(RECOMP_ISO)" --elf "$(RECOMP_ELF)" --out "$(RECOMP_DIR)" --chunks $(RECOMP_CHUNKS)
 
-RECOMP_SRCS       := $(wildcard $(RECOMP_DIR)/recomp_chunk_*.c) $(RECOMP_DIR)/recomp_table.c
+RECOMP_SRCS       := $(wildcard $(RECOMP_DIR)/recomp_chunk_*.c) $(RECOMP_DIR)/recomp_table.c $(RECOMP_DIR)/recomp_vu1.c
 RECOMP_HOST_OBJS  := $(patsubst %.c,$(HOST_DIR)/%.o,$(RECOMP_SRCS))
 RECOMP_PS3_OBJS   := $(patsubst %.c,$(PS3_DIR)/%.o,$(RECOMP_SRCS))
 RECOMP_CFLAGS     := -O1 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR) -DPS2CELL_RECOMP_REV_MEM=$(REV_MEM)
+RECOMP_VU1_CFLAGS := -O2 -std=gnu11 -fno-strict-aliasing -Wno-unused-variable -Wno-unused-label -Wno-unused-parameter $(LIB_INC) -I$(RECOMP_DIR) -maltivec -mabi=altivec
 
 SHAR_APPID        := SHAR00001
 SHAR_CONTENT      := UP0001-$(SHAR_APPID)_00-0000000000000000
+
+$(HOST_DIR)/$(RECOMP_DIR)/recomp_vu1.o: $(RECOMP_DIR)/recomp_vu1.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -mcpu=970 $(RECOMP_VU1_CFLAGS) -DPS2CELL_HOST=1 -c $< -o $@
+
+$(PS3_DIR)/$(RECOMP_DIR)/recomp_vu1.o: $(RECOMP_DIR)/recomp_vu1.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(PPU_CC) -mcpu=cell -mhard-float -ffunction-sections -fdata-sections $(RECOMP_VU1_CFLAGS) -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -c $< -o $@
 
 $(HOST_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)

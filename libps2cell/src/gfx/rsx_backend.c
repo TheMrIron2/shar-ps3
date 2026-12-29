@@ -28,8 +28,10 @@ extern const uint8_t gs_base_fpo[];
 
 #define RSX_CMD_SIZE          (4u * 1024u * 1024u)
 #define RSX_MAIN_POOL_SIZE    (64u * 1024u * 1024u)
-#define RSX_VTX_RING_SIZE     (8u * 1024u * 1024u - 128u)
-#define RSX_DUMMY_TEX_OFS     (8u * 1024u * 1024u - 128u)
+/* 16 MB vertex ring holds ~524k expanded vertices (>5 full Level-1 3D frames in flight,
+ * preventing triple-buffered RSX from ever reading overwritten ring memory!) */
+#define RSX_VTX_RING_SIZE     (16u * 1024u * 1024u - 128u)
+#define RSX_DUMMY_TEX_OFS     (16u * 1024u * 1024u - 128u)
 #define RSX_NUM_BUFFERS       3u
 #define RSX_TEX_CACHE_SLOTS   512u
 #define RSX_CONTENT_SETS      512u
@@ -301,7 +303,9 @@ static uint64_t compute_gs_tex_content_hash(const uint8_t *vram, uint64_t tex0,
 }
 
 static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex0) {
-    uint64_t key     = tex0 & 0x000FFFFFFFFFFFFFULL;
+    /* Include TBP0, TBW, PSM, TW, TH, TCC, TFX, CBP, CPSM, CSM, and CSA (bits [60:0]);
+     * exclude only CLD (bits [63:61]) so 4-bit PSMT4 sub-palettes never collide! */
+    uint64_t key     = tex0 & 0x1FFFFFFFFFFFFFFFULL;
     uint32_t tbp_pg  = (uint32_t)((tex0 & 0x3FFFu) >> 5) & 511u;
     uint32_t cbp_pg  = (uint32_t)(((tex0 >> 37) & 0x3FFFu) >> 5) & 511u;
     uint32_t tbp_gen = gs->vram_page_gen[tbp_pg];
@@ -465,6 +469,17 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     ps2_rsx_depth_state_t dstate;
     ps2_gs_translate_blend(active_prim, gs->alpha[ctxt], &bstate);
     ps2_gs_translate_depth(gs->test[ctxt], gs->zbuf[ctxt], &dstate);
+
+    /* PS2 GS TEST.ATE=1 with ATST=0 (NEVER):
+     *   AFAIL=0 (KEEP)    -> all pixels fail & write nothing (skip draw)
+     *   AFAIL=1 (FB_ONLY) -> write RGB color only, suppress Z write (used by SHAR overlays!) */
+    bool ate_pre       = (gs->test[ctxt] & 1u) != 0u;
+    uint32_t atst_pre  = (uint32_t)((gs->test[ctxt] >> 1) & 7u);
+    uint32_t afail_pre = (uint32_t)((gs->test[ctxt] >> 12) & 3u);
+    if (ate_pre && atst_pre == 0u) {
+        if (afail_pre == 0u) return;
+        if (afail_pre == 1u) dstate.depth_write_enable = false;
+    }
 
     /* Blend state (with solid-draw blend elision & per-frame state-diff caching!) */
     if (!g_bound_blend_valid || memcmp(&g_bound_blend, &bstate, sizeof(bstate)) != 0) {

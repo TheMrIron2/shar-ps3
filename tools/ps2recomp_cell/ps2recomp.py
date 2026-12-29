@@ -1321,7 +1321,8 @@ def main() -> int:
         hf.write(f"#define PS2_RECOMP_TEXT_SIZE 0x{elf.text_sz:08x}U\n\n")
         for st, _ in funcs:
             hf.write(f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem);\n")
-        hf.write("\nvoid ps2_recomp_register_all(void);\n")
+        hf.write("\nvoid ps2_recomp_register_vu1_aot(void);\n")
+        hf.write("void ps2_recomp_register_all(void);\n")
         hf.write("#endif\n")
 
     # Emit chunked C files
@@ -1337,6 +1338,10 @@ def main() -> int:
                 cf.write(lift_function(elf, st, en, fn_starts, stats, sdk_hooks))
                 cf.write("\n\n")
 
+    # Auto-discover & lift embedded binary VU1 microprograms (MPG bundles) -> VMX128 C
+    from vu1_lift import generate_vu1_c
+    generate_vu1_c(data, os.path.join(args.out, "recomp_vu1.c"))
+
     # Emit registration table
     with open(os.path.join(args.out, "recomp_table.c"), "w", encoding="utf-8", newline="\n") as tf:
         tf.write('#include "recomp_decls.h"\n\n')
@@ -1346,6 +1351,7 @@ def main() -> int:
         tf.write("};\n\n")
         tf.write("void ps2_recomp_register_all(void) {\n")
         tf.write("    ps2cell_recomp_register_table(g_entries, sizeof(g_entries) / sizeof(g_entries[0]));\n")
+        tf.write("    ps2_recomp_register_vu1_aot();\n")
         tf.write("}\n")
 
     pct = 100.0 * (stats.total_insns - stats.unknown_insns) / max(1, stats.total_insns)

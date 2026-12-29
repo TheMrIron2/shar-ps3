@@ -339,6 +339,25 @@ static void emit_vu1_insn(uint32_t *out_le, uint32_t up, uint32_t lo) {
     ps2_wr_le32(&out_le[1], up);
 }
 
+static uint32_t g_batch_mod3_bad = 0;
+static uint32_t g_batch_total_verts = 0;
+static void batch_align_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
+                           uint32_t count, uint8_t prim_type, void *user) {
+    (void)gs; (void)verts; (void)prim_type; (void)user;
+    if ((count % 3u) != 0u) g_batch_mod3_bad++;
+    g_batch_total_verts += count;
+}
+
+static uint32_t g_vu1_aot_hits = 0;
+static int dummy_vu1_aot_fn(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
+    (void)max_cycles;
+    g_vu1_aot_hits++;
+    vu->vi[1] = (uint16_t)(start_pc + 7u);
+    vu->pc = (uint16_t)(start_pc + 2u);
+    vu->insns_executed += 2u;
+    return 0;
+}
+
 static void test_ps2_gfx_pipeline(void) {
     CHECK(ps2cell_gfx_init() == 0, "ps2cell_gfx_init allocates 4 MB GS VRAM & binds VU1/VIF1/GS");
     ps2_vif1_t *vif = ps2cell_get_vif1();
@@ -634,6 +653,57 @@ static void test_ps2_gfx_pipeline(void) {
     CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_ADD &&
           bs.src_rgb == PS2_RSX_SRC_ALPHA && bs.dst_rgb == PS2_RSX_ONE,
           "GS ALPHA 0x48 translates to additive RSX blend");
+    /* Fixed-scale output: ABE=1, A=Cs(0), B=0(2), C=FIX(2), D=0(2), FIX=0x40 -> Cs * FIX */
+    ps2_gs_translate_blend(1ULL << 6, 0xA8ULL | (0x40ULL << 32), &bs);
+    CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_ADD &&
+          bs.src_rgb == PS2_RSX_CONST_COLOR && bs.dst_rgb == PS2_RSX_ZERO,
+          "GS ALPHA 0xA8 (Cs*FIX+0) translates to RSX CONST_COLOR / ZERO");
+
+    /* 4b. GS batch overflow alignment (must NEVER split a triangle mid-primitive!) */
+    ps2_gs_flush_batch(gs);
+    gs->draw_cb = batch_align_cb;
+    g_batch_mod3_bad = 0;
+    g_batch_total_verts = 0;
+    {
+        /* Emit 700 TRIANGLES = 2100 verts (> PS2_GS_BATCH_MAX_VERTS=1536) in one stream */
+        uint8_t big_pkt[16u * (1u + 2100u)];
+        /* PACKED GIFtag: NLOOP=2100, EOP=1, PRE=1, PRIM=3(TRIANGLE), FLG=0, NREG=1 (XYZ2=5) */
+        ps2_wr_le64(big_pkt + 0u, (2100ULL) | (1ULL << 15) | (1ULL << 46) | (3ULL << 47) | (1ULL << 60));
+        ps2_wr_le64(big_pkt + 8u, 0x5ULL);
+        for (uint32_t k = 0; k < 2100u; ++k) {
+            uint8_t *q = big_pkt + 16u * (1u + k);
+            ps2_wr_le32(q + 0u, (100u + (k % 10u)) << 4);
+            ps2_wr_le32(q + 4u, (100u + (k % 7u)) << 4);
+            ps2_wr_le32(q + 8u, 1000u);
+            ps2_wr_le32(q + 12u, 0u);
+        }
+        ps2_gs_feed_gif(gs, big_pkt, 2101u);
+        ps2_gs_flush_batch(gs);
+    }
+    gs->draw_cb = test_gs_draw_cb;
+    CHECK(g_batch_mod3_bad == 0u && g_batch_total_verts == 2100u,
+          "GS batch overflow flushes whole triangles only (2100 verts, 0 split triangles)");
+
+    /* 4c. Generic VU1 AOT hash-keyed dispatch & invalidation on code reload */
+    {
+        ps2_vu1_t aot_vu;
+        ps2_vu1_init(&aot_vu, NULL, NULL);
+        uint32_t tiny_le[4];
+        emit_vu1_insn(&tiny_le[0], (1u << 30) | VU_UP_NOP, VU_LO_NOP);
+        emit_vu1_insn(&tiny_le[2], VU_UP_NOP, VU_LO_NOP);
+        ps2_vu1_load_code(&aot_vu, 0u, tiny_le, 2u);
+        uint64_t h = ps2_vu1_hash_code(aot_vu.code);
+        g_vu1_aot_hits = 0u;
+        CHECK(ps2_vu1_register_aot(h, dummy_vu1_aot_fn) == 0,
+              "ps2_vu1_register_aot registers handler by 64-bit code hash");
+        CHECK(ps2_vu1_run(&aot_vu, 0x10u, 100u) == 0 && g_vu1_aot_hits == 1u && aot_vu.vi[1] == 0x17u,
+              "ps2_vu1_run dispatches registered AOT handler on matching VU1 code hash");
+        /* Modify code -> AOT cache invalidates and falls back cleanly to interpreter */
+        emit_vu1_insn(&tiny_le[0], (1u << 30) | VU_UP_NOP, (0x08u << 25) | (1u << 16) | 42u); /* IADDIU vi1, vi0, 42 */
+        ps2_vu1_load_code(&aot_vu, 0u, tiny_le, 2u);
+        CHECK(ps2_vu1_run(&aot_vu, 0u, 100u) == 0 && g_vu1_aot_hits == 1u && aot_vu.vi[1] == 42u,
+              "ps2_vu1_load_code invalidates AOT cache and falls back to interpreter");
+    }
     /* Reversed-Z depth test: ZTE=1, ZTST=GEQUAL(2), ZMSK=0 */
     ps2_gs_translate_depth((1ULL << 16) | (2ULL << 17), 0ULL, &ds);
     CHECK(ds.depth_test_enable && ds.depth_write_enable && ds.depth_func == PS2_RSX_GEQUAL,
