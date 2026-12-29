@@ -19,6 +19,9 @@
 
 #include <math.h>
 #include <string.h>
+#if !defined(__SPU__)
+#include <stdio.h>
+#endif
 #if !defined(PS2CELL_PS3) && !defined(__SPU__)
 #include <stdlib.h>
 #endif
@@ -440,6 +443,35 @@ void ps2_vu1_load_code(ps2_vu1_t *vu, uint32_t addr_insns, const void *le_bytes,
 
 /* ---------------- Main High-Speed VU1 Dual-Issue Run Loop ---------------- */
 
+#if !defined(__SPU__)
+typedef struct {
+    uint16_t pc;
+    uint32_t calls;
+    uint64_t insns;
+    uint64_t us;
+} vu1_pc_prof_t;
+static vu1_pc_prof_t g_vu1_pc_prof[16];
+static uint32_t      g_vu1_pc_prof_cnt = 0u;
+
+void ps2_vu1_prof_dump_and_reset(uint32_t frame_num, int do_print) {
+    if (do_print && g_vu1_pc_prof_cnt > 0u) {
+        char buf[384];
+        int pos = 0;
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "  [VU1 PC PROF #%u]", frame_num);
+        for (uint32_t i = 0; i < g_vu1_pc_prof_cnt && pos < (int)sizeof(buf) - 48; ++i) {
+            const vu1_pc_prof_t *p = &g_vu1_pc_prof[i];
+            uint32_t ms_x10 = (uint32_t)((p->us * 10ULL) / (60ULL * 1000ULL));
+            if (ms_x10 == 0u) continue;
+            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " 0x%03x:%u.%ums(%uc/%lluk)",
+                            (unsigned)p->pc, ms_x10 / 10u, ms_x10 % 10u,
+                            (unsigned)(p->calls / 60u), (unsigned long long)(p->insns / 60000ULL));
+        }
+        ps2cell_log("%s\n", buf);
+    }
+    g_vu1_pc_prof_cnt = 0u;
+}
+#endif
+
 int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     if (!vu) return -1;
 
@@ -476,8 +508,33 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
         }
 #endif
     }
+
     if (vu->aot_fn) {
+#if !defined(__SPU__)
+        uint64_t t0 = ps2cell_time_us();
+        uint64_t i0 = vu->insns_executed;
+        int r = vu->aot_fn(vu, start_pc, max_cycles);
+        uint64_t dt = ps2cell_time_us() - t0;
+        uint64_t di = vu->insns_executed - i0;
+        uint16_t spc = start_pc & 0x7FFu;
+        uint32_t idx = 0u;
+        while (idx < g_vu1_pc_prof_cnt && g_vu1_pc_prof[idx].pc != spc) idx++;
+        if (idx == g_vu1_pc_prof_cnt && g_vu1_pc_prof_cnt < 16u) {
+            g_vu1_pc_prof[idx].pc = spc;
+            g_vu1_pc_prof[idx].calls = 0u;
+            g_vu1_pc_prof[idx].insns = 0ULL;
+            g_vu1_pc_prof[idx].us = 0ULL;
+            g_vu1_pc_prof_cnt++;
+        }
+        if (idx < g_vu1_pc_prof_cnt) {
+            g_vu1_pc_prof[idx].calls++;
+            g_vu1_pc_prof[idx].insns += di;
+            g_vu1_pc_prof[idx].us += dt;
+        }
+        return r;
+#else
         return vu->aot_fn(vu, start_pc, max_cycles);
+#endif
     }
     return ps2_vu1_run_interp(vu, start_pc, max_cycles);
 }

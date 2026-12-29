@@ -13,6 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#endif
 #if defined(PS2CELL_PS3)
 #include <sys/mutex.h>
 static sys_mutex_t g_isr_lock;
@@ -208,14 +214,33 @@ void ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *src, s
         if (len > avail) len = avail;
         uint8_t *dst_top = mem - off;
         size_t i = 0;
-        while (i + 8u <= len) {
-            uint64_t v;
-            memcpy(&v, s + i, 8u);
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-            v = __builtin_bswap64(v);
+#if defined(__ALTIVEC__)
+        if (len >= 16u && (((uintptr_t)dst_top | (uintptr_t)s) & 15u) == 0u) {
+            static const __vector unsigned char k_rev16 = {
+                15,14,13,12, 11,10,9,8, 7,6,5,4, 3,2,1,0
+            };
+            while (i + 64u <= len) {
+                __vector unsigned char v0 = vec_ld(0,  s + i);
+                __vector unsigned char v1 = vec_ld(16, s + i);
+                __vector unsigned char v2 = vec_ld(32, s + i);
+                __vector unsigned char v3 = vec_ld(48, s + i);
+                vec_st(vec_perm(v0, v0, k_rev16), 0, dst_top - i - 16u);
+                vec_st(vec_perm(v1, v1, k_rev16), 0, dst_top - i - 32u);
+                vec_st(vec_perm(v2, v2, k_rev16), 0, dst_top - i - 48u);
+                vec_st(vec_perm(v3, v3, k_rev16), 0, dst_top - i - 64u);
+                i += 64u;
+            }
+            while (i + 16u <= len) {
+                __vector unsigned char v0 = vec_ld(0, s + i);
+                vec_st(vec_perm(v0, v0, k_rev16), 0, dst_top - i - 16u);
+                i += 16u;
+            }
+        }
 #endif
-            memcpy(dst_top - i - 8u, &v, 8u);
-            i += 8u;
+        while (i + 4u <= len) {
+            uint32_t w = ps2_rd_le32(s + i);
+            memcpy(dst_top - i - 4u, &w, 4u);
+            i += 4u;
         }
         while (i < len) {
             dst_top[-(ptrdiff_t)i - 1] = s[i];
@@ -250,14 +275,33 @@ void ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, si
         if (len > avail) len = avail;
         const uint8_t *src_top = mem - off;
         size_t i = 0;
-        while (i + 8u <= len) {
-            uint64_t v;
-            memcpy(&v, src_top - i - 8u, 8u);
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-            v = __builtin_bswap64(v);
+#if defined(__ALTIVEC__)
+        if (len >= 16u && (((uintptr_t)src_top | (uintptr_t)d) & 15u) == 0u) {
+            static const __vector unsigned char k_rev16 = {
+                15,14,13,12, 11,10,9,8, 7,6,5,4, 3,2,1,0
+            };
+            while (i + 64u <= len) {
+                __vector unsigned char v0 = vec_ld(0, src_top - i - 16u);
+                __vector unsigned char v1 = vec_ld(0, src_top - i - 32u);
+                __vector unsigned char v2 = vec_ld(0, src_top - i - 48u);
+                __vector unsigned char v3 = vec_ld(0, src_top - i - 64u);
+                vec_st(vec_perm(v0, v0, k_rev16), 0,  d + i);
+                vec_st(vec_perm(v1, v1, k_rev16), 16, d + i);
+                vec_st(vec_perm(v2, v2, k_rev16), 32, d + i);
+                vec_st(vec_perm(v3, v3, k_rev16), 48, d + i);
+                i += 64u;
+            }
+            while (i + 16u <= len) {
+                __vector unsigned char v0 = vec_ld(0, src_top - i - 16u);
+                vec_st(vec_perm(v0, v0, k_rev16), 0, d + i);
+                i += 16u;
+            }
+        }
 #endif
-            memcpy(d + i, &v, 8u);
-            i += 8u;
+        while (i + 4u <= len) {
+            uint32_t w = ps2_rd_le32(src_top - i - 4u);
+            memcpy(d + i, &w, 4u);
+            i += 4u;
         }
         while (i < len) {
             d[i] = src_top[-(ptrdiff_t)i - 1];

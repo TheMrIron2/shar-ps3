@@ -46,7 +46,10 @@ static inline int dmac_is_mfifo_chan(int ch) {
     return 0;
 }
 
+static uint64_t g_prof_dmac_copy_us = 0ULL;
+
 static inline void dmac_read_bus(const uint8_t *mem, uint32_t bus_addr, void *dst, uint32_t len) {
+    uint64_t tc0 = (len >= 64u) ? ps2cell_time_us() : 0ULL;
     if ((bus_addr & 0x80000000u) != 0u || (bus_addr & 0xF0000000u) == 0x70000000u) {
         const uint8_t *spr = ps2cell_scratchpad_base();
         uint32_t off = bus_addr & 0x3FFFu;
@@ -58,13 +61,16 @@ static inline void dmac_read_bus(const uint8_t *mem, uint32_t bus_addr, void *ds
     } else {
         ps2cell_recomp_mem_read(mem, bus_addr & 0x1FFFFFFFu, dst, len);
     }
+    if (tc0) g_prof_dmac_copy_us += (ps2cell_time_us() - tc0);
 }
 
 static inline void dmac_read_mfifo_ring(const uint8_t *mem, uint32_t ring_addr, void *dst, uint32_t len) {
+    uint64_t tc0 = (len >= 64u) ? ps2cell_time_us() : 0ULL;
     uint8_t *out = (uint8_t *)dst;
     uint32_t ring_size = g_dmac_rbsr + 16u;
     if (ring_size == 0u || (ring_size & (ring_size - 1u)) != 0u) {
         ps2cell_recomp_mem_read(mem, ring_addr, out, len);
+        if (tc0) g_prof_dmac_copy_us += (ps2cell_time_us() - tc0);
         return;
     }
     uint32_t cur = mfifo_wrap(ring_addr);
@@ -77,6 +83,7 @@ static inline void dmac_read_mfifo_ring(const uint8_t *mem, uint32_t ring_addr, 
         len -= chunk;
         cur = mfifo_wrap(cur + chunk);
     }
+    if (tc0) g_prof_dmac_copy_us += (ps2cell_time_us() - tc0);
 }
 
 static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
@@ -688,16 +695,28 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                 uint32_t vu1_ms_x10 = 0;
                 uint32_t xg_ms_x10 = 0;
                 uint32_t img_ms_x10 = 0;
+                uint32_t cpy_ms_x10 = 0;
+                uint32_t unp_ms_x10 = 0;
+                uint32_t dir_ms_x10 = 0;
+                uint32_t slow_cnt = 0;
                 extern uint64_t g_prof_vu1_us;
                 extern uint64_t g_prof_xgkick_us;
                 extern uint64_t g_prof_gif_img_us;
+                extern uint64_t g_prof_gif_feed_us;
+                extern uint64_t g_prof_vif_unpack_us;
+                extern uint32_t g_prof_vif_slow_cnt;
                 if (g_frame_flips >= 60u && g_last_fps_us != 0ULL && now_us > g_last_fps_us) {
                     fps_x10 = (uint32_t)((60ULL * 10000000ULL) / (now_us - g_last_fps_us));
                     uint64_t pure_vu1 = (g_prof_vu1_us > g_prof_xgkick_us) ? (g_prof_vu1_us - g_prof_xgkick_us) : 0ULL;
+                    uint64_t pure_dir = (g_prof_gif_feed_us > g_prof_gif_img_us) ? (g_prof_gif_feed_us - g_prof_gif_img_us) : 0ULL;
                     dmac_ms_x10 = (uint32_t)((g_prof_dmac_us * 10ULL) / (60ULL * 1000ULL));
                     vu1_ms_x10  = (uint32_t)((pure_vu1 * 10ULL) / (60ULL * 1000ULL));
                     xg_ms_x10   = (uint32_t)((g_prof_xgkick_us * 10ULL) / (60ULL * 1000ULL));
                     img_ms_x10  = (uint32_t)((g_prof_gif_img_us * 10ULL) / (60ULL * 1000ULL));
+                    cpy_ms_x10  = (uint32_t)((g_prof_dmac_copy_us * 10ULL) / (60ULL * 1000ULL));
+                    unp_ms_x10  = (uint32_t)((g_prof_vif_unpack_us * 10ULL) / (60ULL * 1000ULL));
+                    dir_ms_x10  = (uint32_t)((pure_dir * 10ULL) / (60ULL * 1000ULL));
+                    slow_cnt    = g_prof_vif_slow_cnt;
                 }
                 if (g_frame_flips == 1u || (g_frame_flips % 60u) == 0u) {
                     g_last_fps_us = now_us;
@@ -705,18 +724,29 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                     g_prof_vu1_us = 0ULL;
                     g_prof_xgkick_us = 0ULL;
                     g_prof_gif_img_us = 0ULL;
+                    g_prof_gif_feed_us = 0ULL;
+                    g_prof_dmac_copy_us = 0ULL;
+                    g_prof_vif_unpack_us = 0ULL;
+                    g_prof_vif_slow_cnt = 0u;
                 }
-                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (vu1=%u.%u xg=%u.%u img=%u.%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
+                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (vu1=%u.%u xg=%u.%u img=%u.%u cpy=%u.%u unp=%u.%u dir=%u.%u slow=%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
                             g_frame_flips, fps_x10 / 10u, fps_x10 % 10u,
                             dmac_ms_x10 / 10u, dmac_ms_x10 % 10u,
                             vu1_ms_x10 / 10u, vu1_ms_x10 % 10u,
                             xg_ms_x10 / 10u, xg_ms_x10 % 10u,
                             img_ms_x10 / 10u, img_ms_x10 % 10u,
+                            cpy_ms_x10 / 10u, cpy_ms_x10 % 10u,
+                            unp_ms_x10 / 10u, unp_ms_x10 % 10u,
+                            dir_ms_x10 / 10u, dir_ms_x10 % 10u, slow_cnt,
                             gs ? (unsigned long long)gs->giftags_parsed : 0ULL,
                             gs ? (unsigned long long)gs->verts_kicked : 0ULL,
                             gs ? (unsigned long long)gs->prims_drawn : 0ULL,
                             gs ? (unsigned long long)gs->vram_bytes_uploaded : 0ULL,
                             vu1 ? (unsigned long long)vu1->insns_executed : 0ULL);
+                if (g_frame_flips >= 60u && (g_frame_flips % 60u) == 0u) {
+                    extern void ps2_vu1_prof_dump_and_reset(uint32_t frame_num, int do_print);
+                    ps2_vu1_prof_dump_and_reset(g_frame_flips, vu1_ms_x10 >= 50u);
+                }
             }
             if (gs) {
                 gs->disp_fbp = (uint32_t)(val & 0x1FFu);

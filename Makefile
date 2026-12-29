@@ -315,6 +315,14 @@ spu: $(SPU2_ELF) $(VIF_SPU_ELF)
 # ---------------------------------------------------------------------------
 # PS3 PPU static library (libps2cell.a) + P2 PS3 showcase SELF & PKG
 # ---------------------------------------------------------------------------
+$(PS3_DIR)/libps2cell/src/recomp/recomp_runtime.o: libps2cell/src/recomp/recomp_runtime.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(PPU_CC) $(PPU_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
+
+$(HOST_DIR)/libps2cell/src/recomp/recomp_runtime.o: libps2cell/src/recomp/recomp_runtime.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -mcpu=970 $(HOST_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
+
 $(PS3_DIR)/%.o: %.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) $(PPU_CFLAGS) -c $< -o $@

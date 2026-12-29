@@ -52,7 +52,8 @@ uint64_t ps2cell_timebase_hz(void) {
 }
 
 uint64_t ps2cell_time_us(void) {
-    return (ps2cell_ticks() * 1000000ULL) / CELL_TB_HZ;
+    /* Reciprocal multiply of 1e6 / 79.8e6: compiles to 1 mulhdu (~4 cyc) instead of 70-cyc divdu. */
+    return (uint64_t)(((__uint128_t)ps2cell_ticks() * 231162164621011346ULL) >> 64);
 }
 
 static void udp_init(const char *host, uint16_t port) {
