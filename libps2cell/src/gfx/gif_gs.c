@@ -1154,8 +1154,12 @@ static void gs_feed_vu1_xgkick(ps2_gs_t *gs, const ps2_vu1_t *vu, uint32_t qword
     }
 }
 
+uint64_t g_prof_xgkick_us = 0ULL;
+
 static void global_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
+    uint64_t tx0 = ps2cell_time_us();
     gs_feed_vu1_xgkick((ps2_gs_t *)user, vu, qword_addr);
+    g_prof_xgkick_us += (ps2cell_time_us() - tx0);
 }
 
 int ps2cell_gfx_init(void) {

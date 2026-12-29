@@ -79,6 +79,7 @@ static uint32_t        g_vtx_cursor = 0;
 static uint32_t        g_tex_alloc_cursor = RSX_TEX_POOL_START;
 static uint32_t        g_draws_this_frame = 0u;
 static uint32_t        g_last_fmv_fbp     = 0xFFFFFFFFu;
+static uint32_t        g_seen_fb_tbp[2]   = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 
 static uint32_t        g_fb_w = 1280u;
 static uint32_t        g_fb_h = 720u;
@@ -453,33 +454,27 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     uint64_t tex0 = gs->tex0[ctxt];
 
     /* Skip PS2 backbuffer->frontbuffer VRAM self-blit / SwapBuffers / blur copy passes:
-     * RSX renders straight into the native display surface, so sampling the unrendered
-     * 4 MB virtual GS VRAM framebuffer (either buffer 0 at tbp=0 or buffer 1) would
-     * blend an empty virtual buffer over the live RSX scene! */
-    static uint32_t s_seen_fb_tbp[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+     * RSX renders straight into the native display surface (and rsx_present_direct_vram_fb
+     * handles fresh TRXDIR FMV uploads in < 1 ms without hashing/decoding a 2 MB 1024x512
+     * PSMCT32 copy quad through get_or_upload_gs_texture!). */
     if (gs->frame[0] != 0ULL) {
         uint32_t fb0_tbp = (uint32_t)((gs->frame[0] & 0x1FFu) << 5);
-        if (s_seen_fb_tbp[0] == 0xFFFFFFFFu) {
-            s_seen_fb_tbp[0] = fb0_tbp;
-        } else if (fb0_tbp != s_seen_fb_tbp[0] && s_seen_fb_tbp[1] == 0xFFFFFFFFu) {
-            s_seen_fb_tbp[1] = fb0_tbp;
-        } else if (fb0_tbp != s_seen_fb_tbp[0] && fb0_tbp != s_seen_fb_tbp[1]) {
-            s_seen_fb_tbp[1] = s_seen_fb_tbp[0];
-            s_seen_fb_tbp[0] = fb0_tbp;
+        if (g_seen_fb_tbp[0] == 0xFFFFFFFFu) {
+            g_seen_fb_tbp[0] = fb0_tbp;
+        } else if (fb0_tbp != g_seen_fb_tbp[0] && g_seen_fb_tbp[1] == 0xFFFFFFFFu) {
+            g_seen_fb_tbp[1] = fb0_tbp;
+        } else if (fb0_tbp != g_seen_fb_tbp[0] && fb0_tbp != g_seen_fb_tbp[1]) {
+            g_seen_fb_tbp[1] = g_seen_fb_tbp[0];
+            g_seen_fb_tbp[0] = fb0_tbp;
         }
     }
     uint32_t tex_tbp = (uint32_t)(tex0 & 0x3FFFu);
-    uint32_t tex_pg  = (tex_tbp >> 5) & 511u;
     uint32_t tex_psm = (uint32_t)((tex0 >> 20) & 0x3Fu);
     uint32_t tex_tw  = 1u << ((tex0 >> 26) & 0xFu);
     uint32_t tex_th  = 1u << ((tex0 >> 30) & 0xFu);
-    /* Only allow sampling a known framebuffer slot if TRXDIR actually uploaded fresh
-     * image data (e.g. an FMV frame) to that page DURING THIS FRAME; otherwise it is a
-     * PS2 SwapBuffers / blur copy referencing stale virtual GS VRAM! */
     if (tme && (tex_psm == 0u || tex_psm == 1u || tex_psm == 2u || tex_psm == 10u) &&
         tex_tw >= 512u && tex_th >= 512u &&
-        gs->vram_page_gen[tex_pg] == g_vram_gen_at_flip[tex_pg] &&
-        (tex_tbp == s_seen_fb_tbp[0] || tex_tbp == s_seen_fb_tbp[1])) {
+        (tex_tbp == g_seen_fb_tbp[0] || tex_tbp == g_seen_fb_tbp[1])) {
         return;
     }
 
@@ -926,18 +921,31 @@ void ps2cell_rsx_shutdown(void) {
     g_rsx_inited = false;
 }
 
-/* Present a direct-VRAM Host->Local (TRXDIR) framebuffer blit (e.g. PS2 IPU FMVs or
- * 2D software framebuffer writes straight into DISPFB2 without issuing 3D GS quads). */
-static void rsx_present_direct_vram_fb(void) {
-    if (!g_rsx_inited || !g_attached_gs || !g_attached_gs->vram || !g_vp || !g_fp) return;
-    uint32_t fb_pg = g_attached_gs->disp_fbp & 511u;
+static bool rsx_fb_slot_has_fresh_trxdir(const ps2_gs_t *gs, uint32_t fb_pg) {
     uint32_t changed = 0u;
     for (uint32_t k = 0u; k < 4u; ++k) {
         uint32_t pg = (fb_pg + k * 35u) & 511u;
-        if (g_attached_gs->vram_page_gen[pg] != g_vram_gen_at_flip[pg]) changed++;
+        if (gs->vram_page_gen[pg] != g_vram_gen_at_flip[pg]) changed++;
     }
-    bool fresh_blit = (changed >= 3u);
-    bool hold_blit  = (!fresh_blit && g_draws_this_frame == 0u && g_last_fmv_fbp == fb_pg);
+    return changed >= 3u;
+}
+
+/* Present a direct-VRAM Host->Local (TRXDIR) framebuffer blit (e.g. PS2 IPU FMVs or
+ * 2D software framebuffer writes straight into DISPFB2 / backbuffer without slow 1024x512 copy). */
+static void rsx_present_direct_vram_fb(void) {
+    if (!g_rsx_inited || !g_attached_gs || !g_attached_gs->vram || !g_vp || !g_fp) return;
+    uint32_t fb_pg = g_attached_gs->disp_fbp & 511u;
+    bool fresh_blit = rsx_fb_slot_has_fresh_trxdir(g_attached_gs, fb_pg);
+    if (!fresh_blit && g_seen_fb_tbp[0] != 0xFFFFFFFFu &&
+        rsx_fb_slot_has_fresh_trxdir(g_attached_gs, (g_seen_fb_tbp[0] >> 5) & 511u)) {
+        fb_pg = (g_seen_fb_tbp[0] >> 5) & 511u;
+        fresh_blit = true;
+    } else if (!fresh_blit && g_seen_fb_tbp[1] != 0xFFFFFFFFu &&
+        rsx_fb_slot_has_fresh_trxdir(g_attached_gs, (g_seen_fb_tbp[1] >> 5) & 511u)) {
+        fb_pg = (g_seen_fb_tbp[1] >> 5) & 511u;
+        fresh_blit = true;
+    }
+    bool hold_blit = (!fresh_blit && g_draws_this_frame == 0u && g_last_fmv_fbp == fb_pg);
     if (!fresh_blit && !hold_blit) {
         if (g_draws_this_frame > 0u) g_last_fmv_fbp = 0xFFFFFFFFu;
         return;

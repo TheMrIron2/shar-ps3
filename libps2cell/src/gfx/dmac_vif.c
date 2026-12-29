@@ -246,13 +246,105 @@ static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
         }
     }
 
+    /* Fast path for masked normal-mode UNPACKs (e.g. STMASK filling W=ROW/COL on V4-32/V3-32/V4-8/V2-16) */
+    if (use_mask && vif->mode == 0u && (wl == 0u || cl >= wl) && vif->vu1 &&
+        (uint64_t)num * elem_bytes <= (uint64_t)payload_words * 4u &&
+        ((vl == 0u && vn >= 1u) || (vl == 1u && (vn == 1u || vn == 3u)) || (vl == 2u && vn == 3u)))
+    {
+        ps2_vu1_qword_t * const vdata = vif->vu1->data;
+        const uint32_t stride_skip = (wl > 0u && cl > wl) ? (cl - wl) : 0u;
+        const uint32_t mask = vif->mask;
+        const uint32_t r0 = vif->row[0], r1 = vif->row[1], r2 = vif->row[2], r3 = vif->row[3];
+        const uint32_t * const cols = vif->col;
+        const uint8_t *p = in_bytes;
+        uint32_t cyc = 0u;
+
+        for (uint32_t i = 0u; i < num; ++i) {
+            uint32_t *du = vdata[out_qw & 0x3FFu].u;
+            uint32_t cc  = (cyc > 3u) ? 3u : cyc;
+            uint32_t mc  = (mask >> (cc << 3)) & 0xFFu;
+            uint32_t v0, v1, v2, v3;
+
+            if (vl == 0u) {
+                if (vn == 3u) {
+                    if (mc == 0u) {
+                        du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
+                        du[2] = ps2_rd_le32(p + 8u);  du[3] = ps2_rd_le32(p + 12u);
+                        p += 16u;
+                        goto next_masked_qw;
+                    }
+                    uint32_t col_c = cols[cc];
+                    uint32_t m0 = mc & 3u, m1 = (mc >> 2) & 3u, m2 = (mc >> 4) & 3u, m3 = (mc >> 6) & 3u;
+                    if (m0 == 0u) du[0] = ps2_rd_le32(p + 0u);  else if (m0 != 3u) du[0] = (m0 == 1u) ? r0 : col_c;
+                    if (m1 == 0u) du[1] = ps2_rd_le32(p + 4u);  else if (m1 != 3u) du[1] = (m1 == 1u) ? r1 : col_c;
+                    if (m2 == 0u) du[2] = ps2_rd_le32(p + 8u);  else if (m2 != 3u) du[2] = (m2 == 1u) ? r2 : col_c;
+                    if (m3 == 0u) du[3] = ps2_rd_le32(p + 12u); else if (m3 != 3u) du[3] = (m3 == 1u) ? r3 : col_c;
+                    p += 16u;
+                    goto next_masked_qw;
+                } else if (vn == 2u) {
+                    v0 = ps2_rd_le32(p + 0u); v1 = ps2_rd_le32(p + 4u); v2 = ps2_rd_le32(p + 8u); v3 = 0u;
+                    p += 12u;
+                } else {
+                    v0 = ps2_rd_le32(p + 0u); v1 = ps2_rd_le32(p + 4u); v2 = 0u; v3 = 0u;
+                    p += 8u;
+                }
+            } else if (vl == 2u) { /* V4-8 */
+                if (usn) { v0 = p[0]; v1 = p[1]; v2 = p[2]; v3 = p[3]; }
+                else {
+                    v0 = (uint32_t)(int32_t)(int8_t)p[0]; v1 = (uint32_t)(int32_t)(int8_t)p[1];
+                    v2 = (uint32_t)(int32_t)(int8_t)p[2]; v3 = (uint32_t)(int32_t)(int8_t)p[3];
+                }
+                p += 4u;
+            } else if (vn == 1u) { /* V2-16 */
+                uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u);
+                v0 = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
+                v1 = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
+                v2 = 0u; v3 = 0u;
+                p += 4u;
+            } else { /* V4-16 */
+                uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u);
+                uint16_t u2 = ps2_rd_le16(p + 4u), u3 = ps2_rd_le16(p + 6u);
+                v0 = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
+                v1 = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
+                v2 = usn ? (uint32_t)u2 : (uint32_t)(int32_t)(int16_t)u2;
+                v3 = usn ? (uint32_t)u3 : (uint32_t)(int32_t)(int16_t)u3;
+                p += 8u;
+            }
+
+            if (mc == 0u) {
+                du[0] = v0; du[1] = v1; du[2] = v2; du[3] = v3;
+            } else {
+                uint32_t col_c = cols[cc];
+                uint32_t m0 = mc & 3u, m1 = (mc >> 2) & 3u, m2 = (mc >> 4) & 3u, m3 = (mc >> 6) & 3u;
+                if (m0 == 0u) du[0] = v0; else if (m0 != 3u) du[0] = (m0 == 1u) ? r0 : col_c;
+                if (m1 == 0u) du[1] = v1; else if (m1 != 3u) du[1] = (m1 == 1u) ? r1 : col_c;
+                if (m2 == 0u) du[2] = v2; else if (m2 != 3u) du[2] = (m2 == 1u) ? r2 : col_c;
+                if (m3 == 0u) du[3] = v3; else if (m3 != 3u) du[3] = (m3 == 1u) ? r3 : col_c;
+            }
+
+        next_masked_qw:
+            if (wl > 0u) {
+                if (++cyc == wl) {
+                    cyc = 0u;
+                    out_qw = (out_qw + 1u + stride_skip) & 0x3FFu;
+                } else {
+                    out_qw = (out_qw + 1u) & 0x3FFu;
+                }
+            } else {
+                out_qw = (out_qw + 1u) & 0x3FFu;
+            }
+        }
+        vif->unpacks_executed++;
+        return payload_words;
+    }
+
     uint32_t saved_mask = vif->mask;
     if (!use_mask) {
         vif->mask = 0u;
     }
 
+    uint32_t cycle = 0u;
     for (uint32_t i = 0; i < num; ++i) {
-        uint32_t cycle = (wl > 0u) ? (i % wl) : 0u;
         uint32_t vec[4] = { 0, 0, 0, 0 };
 
         bool is_filling_extra = (wl > cl && cycle >= cl);
@@ -305,6 +397,9 @@ static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
             } else {
                 out_qw = (out_qw + 1u) & 0x3FFu;
             }
+        }
+        if (wl > 0u && ++cycle == wl) {
+            cycle = 0u;
         }
     }
 
@@ -402,12 +497,21 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
                     }
                 }
             } else if (vif->stream_mode == 3u) { /* UNPACK */
-                for (uint32_t k = 0; k < take; ++k) {
-                    if (vif->stream_pos < 2048u) {
-                        vif->stream_buf[vif->stream_pos++] = words_le[i];
-                    }
-                    i++;
+                if (vif->stream_pos == 0u && take == vif->stream_rem_words) {
+                    /* Zero-copy fast path: entire UNPACK payload arrived in one DMA tag after TTE header! */
+                    vif1_unpack(vif, vif->stream_code, &words_le[i], take);
+                    i += take;
+                    vif->stream_rem_words = 0u;
+                    vif->stream_mode      = 0u;
+                    continue;
                 }
+                uint32_t room = (vif->stream_pos < 2048u) ? (2048u - vif->stream_pos) : 0u;
+                uint32_t copy_w = (take < room) ? take : room;
+                if (copy_w > 0u) {
+                    memcpy(&vif->stream_buf[vif->stream_pos], &words_le[i], (size_t)copy_w * 4u);
+                    vif->stream_pos += copy_w;
+                }
+                i += take;
             } else if (vif->stream_mode == 4u) { /* STMASK */
                 vif->mask = read_u32_le(words_le, i++);
                 take = 1u;

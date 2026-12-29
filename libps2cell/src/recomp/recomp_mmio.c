@@ -686,25 +686,31 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                 uint32_t fps_x10 = 0;
                 uint32_t dmac_ms_x10 = 0;
                 uint32_t vu1_ms_x10 = 0;
+                uint32_t xg_ms_x10 = 0;
                 uint32_t img_ms_x10 = 0;
                 extern uint64_t g_prof_vu1_us;
+                extern uint64_t g_prof_xgkick_us;
                 extern uint64_t g_prof_gif_img_us;
                 if (g_frame_flips >= 60u && g_last_fps_us != 0ULL && now_us > g_last_fps_us) {
                     fps_x10 = (uint32_t)((60ULL * 10000000ULL) / (now_us - g_last_fps_us));
+                    uint64_t pure_vu1 = (g_prof_vu1_us > g_prof_xgkick_us) ? (g_prof_vu1_us - g_prof_xgkick_us) : 0ULL;
                     dmac_ms_x10 = (uint32_t)((g_prof_dmac_us * 10ULL) / (60ULL * 1000ULL));
-                    vu1_ms_x10  = (uint32_t)((g_prof_vu1_us * 10ULL) / (60ULL * 1000ULL));
+                    vu1_ms_x10  = (uint32_t)((pure_vu1 * 10ULL) / (60ULL * 1000ULL));
+                    xg_ms_x10   = (uint32_t)((g_prof_xgkick_us * 10ULL) / (60ULL * 1000ULL));
                     img_ms_x10  = (uint32_t)((g_prof_gif_img_us * 10ULL) / (60ULL * 1000ULL));
                 }
                 if (g_frame_flips == 1u || (g_frame_flips % 60u) == 0u) {
                     g_last_fps_us = now_us;
                     g_prof_dmac_us = 0ULL;
                     g_prof_vu1_us = 0ULL;
+                    g_prof_xgkick_us = 0ULL;
                     g_prof_gif_img_us = 0ULL;
                 }
-                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (vu1=%u.%u img=%u.%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
+                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (vu1=%u.%u xg=%u.%u img=%u.%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
                             g_frame_flips, fps_x10 / 10u, fps_x10 % 10u,
                             dmac_ms_x10 / 10u, dmac_ms_x10 % 10u,
                             vu1_ms_x10 / 10u, vu1_ms_x10 % 10u,
+                            xg_ms_x10 / 10u, xg_ms_x10 % 10u,
                             img_ms_x10 / 10u, img_ms_x10 % 10u,
                             gs ? (unsigned long long)gs->giftags_parsed : 0ULL,
                             gs ? (unsigned long long)gs->verts_kicked : 0ULL,
