@@ -26,6 +26,7 @@ Checked against: **PSL1GHT `4c139d963` (2026-12-22)**, **ps3toolchain `nightly-2
 | 6 | `PSL1GHT` (`librsx` / `gcm_sys.h`) | `gcmGetFlipStatus()` Doxygen is inverted (says `0` = no flip occurred, when `0` actually means flip completed and `gcmResetFlipStatus()` sets it to `1` pending) | **Tested on real PS3 & RPCS3** | [gcm-flip-status-doc.patch](../upstream/psl1ght/gcm-flip-status-doc.patch) |
 | 7 | `PSL1GHT` (`sprxlinker` / `ppu_rules`) | Unlinked `.elf` (without `sprxlinker`) leaves `OS/ABI=0` and zeroed `.opd+16` OPD32 slots; running `sprxlinker` on `.elf` before `ppu-strip` keeps both `.elf` and `.self` bootable | **Tested on RPCS3 & real PS3** | Documented in `Makefile`; candidate `ppu_rules` note |
 | 8 | `ps3toolchain` (newlib 1.20.0 `sys/reent.h`) | `struct __sFILE` declares 32-bit `int _offset;` despite 64-bit `_off_t`/`_fpos_t`, causing `fseeko()`/`fread()` to silently corrupt seeks past **2 GiB (`0x80000000`)** | **Tested on real PS3 & RPCS3** + `__sseek`/`_fseek_r` disassembly | [newlib-sfile-64bit-offset.patch](../upstream/ps3toolchain/newlib-sfile-64bit-offset.patch) |
+| 9 | `ps3toolchain` (GCC 13.2 PPU `-mcpu=cell`) | `vec_splat(vector float, 1..3)` lowers to `stvx` → `lwz` → `stw` → `lvewx` → `vspltw 0` (**two 40-cycle Cell LHS stalls**) instead of a single 2-cycle `vspltw` | **Tested on real PS3** (`vu1`: `272.6 ms` → `28.7 ms`, **10.3 FPS** living room) + `ppu-objdump` | Candidate `rs6000` / `<altivec.h>` fix (`upstream/ps3toolchain/`) |
 
 *(Also tracking all 20 upstream `PSL1GHT`/`ps3toolchain` issues previously identified in `fzgx-ps3/docs/PSL1GHT-fixes.md`, including `rsxSetVertexProgramConstants`, `rsxSetupContextData` 4× end bug, `rsxSetUserCallback` OPD32 bug, newlib 32-bit `setjmp`, `sin_len`, post-flip state reset, and `rsxHeap` uncached VRAM free-list degradation.)*
 
@@ -100,6 +101,22 @@ branch. Submit it once.
 - **Observed Failure (Real PS3 & RPCS3)**: Reading a PS2 DVD ISO (`SLUS_206.24`) via `fopen`/`fseeko`/`fread` succeeded for every sector below 2 GiB (`lsn <= 833,052`), then on the very first read past 2 GiB (`CDVD_READ #220`, `lsn = 1,050,269`, offset `0x80366800`), `__sseek` truncated `fp->_offset` and the next 11 `fseeko()` calls (`#221..#231`, up to `0x80629000`) failed to invoke `sys_fs_lseek` (confirmed via RPCS3 syscall counter staying stuck at `sys_fs_lseek = 218`), delivering corrupted bytes into the movie audio header and crashing/hanging both real PS3 and RPCS3 while Host Linux (`glibc`) ran cleanly.
 - **Workaround in `libps2cell`**: `libps2cell/src/cdvd/iso9660.c` uses unbuffered POSIX `open()`/`lseek()`/`read()` (`lseek()` → `_lseek_r` → `__librt_lseek_r` → LV2 syscall 818 is verified 100% 64-bit clean), supporting full 4.7 GB / 8.5 GB DVD ISOs.
 - **Upstream Patch (`ps3toolchain` / `newlib`)**: [upstream/ps3toolchain/newlib-sfile-64bit-offset.patch](../upstream/ps3toolchain/newlib-sfile-64bit-offset.patch) changes `int _offset;` to `_off_t _offset;` in `struct __sFILE`.
+
+### 9. GCC 13.2 PPU (`-mcpu=cell -maltivec`): `vec_splat(vector float, lane)` Emits Double-LHS Stack Spill
+- **Symptom**: Calling standard AltiVec `vec_splat(v, lane)` on `__vector float` with `lane` in `{1, 2, 3}` under `ppu-gcc -O2 -mcpu=cell -maltivec -mabi=altivec` fails to emit `vspltw vD, vA, lane` and instead routes the scalar element through the stack twice:
+  ```asm
+  stvx   v2, r1, r9       # spill vector to stack
+  lwz    r7, 4(r1)        # 40-cycle Cell LHS stall!
+  stw    r7, 32(r1)       # store scalar back to stack
+  lvewx  v12, r1, r10     # SECOND 40-cycle Cell LHS stall!
+  vspltw v12, v12, 0      # splat lane 0
+  ```
+  In VU1 AOT vertex-transform and lighting inner loops (`MULAbc`/`MADDAbc`), this injected ~80+ stall cycles per broadcast (over 1,000 stall cycles per vertex), inflating real-PS3 VU1 time to **272.6 ms/frame** (~198 PPU cycles/VU1 insn).
+- **Disassembly & Real-PS3 Proof** (`ppu-objdump -d build/ps3/build/recomp/shar/recomp_vu1.o` + real PS3 `ps2cell.log`):
+  - Replacing `vec_splat((v), (l))` with inline `__asm__("vspltw %0, %1, %2" : "=v"(_vr) : "v"(v), "i"(l))` (plus `vcmpbfp.` `CLIP` and VMX128 `Q`) dropped `recomp_vu1.o` `stvx` count from **3,236 → 1,633** and `lvewx` to **63**, emitting a single 2-cycle `vspltw` per broadcast with zero stack traffic in the hot inner loop (`.ps2_vu1_loop_ceda09958d64f7a9_0a8`).
+  - On real PS3 hardware (SHAR 3D living room), pure VU1 time dropped from **272.6 ms → 28.7 ms** (**~9.5× faster**, jumping overall 3D framerate to **10.3 FPS**, with all recompiled MIPS game logic taking only **2.6 ms/frame**).
+- **Workaround in `tools/ps2recomp_cell/vu1_lift.py`**: `VU_SPLAT_LANE(v, l)` uses direct `vspltw` inline assembly under `#if defined(__ALTIVEC__)`.
+- **Upstream opportunity (`ps3toolchain` / `gcc-PS3`)**: Ensure `vec_splat` on `V4SFmode` matches the `altivec_vspltw` pattern directly on `-mcpu=cell` instead of extracting via `vec_extract` + `vec_splats` through memory.
 
 **PR draft: Clarify the GCM flip status flag**
 

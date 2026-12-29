@@ -15,6 +15,7 @@
 
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/mem.h"
+#include "ps2cell/ps2cell.h"
 
 #include <math.h>
 #include <string.h>
@@ -459,6 +460,21 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
         if (getenv("PS2CELL_NO_VU1_AOT")) vu->aot_fn = NULL;
 #endif
         vu->aot_checked = 1u;
+#if !defined(__SPU__)
+        static uint64_t s_logged_hashes[16];
+        static uint32_t s_logged_cnt = 0u;
+        int seen = 0;
+        for (uint32_t i = 0; i < s_logged_cnt; ++i) {
+            if (s_logged_hashes[i] == vu->code_hash) { seen = 1; break; }
+        }
+        if (!seen && s_logged_cnt < 16u) {
+            s_logged_hashes[s_logged_cnt++] = vu->code_hash;
+            ps2cell_log("ps2_vu1: active microcode hash=0x%016llx -> %s (start_pc=0x%03x)\n",
+                        (unsigned long long)vu->code_hash,
+                        vu->aot_fn ? "AOT-VMX128" : "INTERP-FALLBACK",
+                        (unsigned)start_pc);
+        }
+#endif
     }
     if (vu->aot_fn) {
         return vu->aot_fn(vu, start_pc, max_cycles);

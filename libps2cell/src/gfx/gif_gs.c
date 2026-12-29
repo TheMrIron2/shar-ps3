@@ -692,18 +692,20 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
                 uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu) >> 5;
                 uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
                 uint32_t dpsm = (uint32_t)((gs->bitbltbuf >> 56) & 0x3Fu);
+                uint32_t dsax = (uint32_t)((gs->trxpos >> 32) & 0x7FFu);
+                uint32_t dsay = (uint32_t)((gs->trxpos >> 48) & 0x7FFu);
                 uint32_t rrw  = (uint32_t)(gs->trxreg & 0xFFFu);
                 uint32_t rrh  = (uint32_t)((gs->trxreg >> 32) & 0xFFFu);
                 uint32_t pw   = (dpsm == 0x13u || dpsm == 0x14u) ? 128u : 64u;
                 uint32_t ph   = (dpsm == 0x14u) ? 128u : ((dpsm == 0x13u) ? 64u : 32u);
-                uint32_t px_w = (rrw + pw - 1u) / pw;
-                uint32_t px_h = (rrh + ph - 1u) / ph;
+                uint32_t px0  = dsax / pw;
+                uint32_t py0  = dsay / ph;
+                uint32_t px1  = (rrw > 0u) ? ((dsax + rrw - 1u) / pw) : px0;
+                uint32_t py1  = (rrh > 0u) ? ((dsay + rrh - 1u) / ph) : py0;
                 uint32_t stride_p = (dpsm == 0x13u || dpsm == 0x14u) ? ((dbw + 1u) >> 1) : dbw;
                 if (stride_p == 0u) stride_p = 1u;
-                if (px_w == 0u) px_w = 1u;
-                if (px_h == 0u) px_h = 1u;
-                for (uint32_t py = 0; py < px_h && py < 32u; ++py) {
-                    for (uint32_t px = 0; px < px_w && px < 32u; ++px) {
+                for (uint32_t py = py0; py <= py1 && (py - py0) < 32u; ++py) {
+                    for (uint32_t px = px0; px <= px1 && (px - px0) < 32u; ++px) {
                         gs->vram_page_gen[(dbp + py * stride_p + px) & 511u]++;
                     }
                 }

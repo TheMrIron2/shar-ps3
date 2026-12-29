@@ -57,7 +57,18 @@ SYS_PROCESS_PARAM(1001, 0x100000);
 #endif
 
 int main(int argc, char **argv) {
-    const char *iso_path = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : PS2_RECOMP_DEFAULT_ISO;
+    const char *iso_path = PS2_RECOMP_DEFAULT_ISO;
+    if (argc > 1 && argv[1] && argv[1][0]) {
+#if defined(PS2CELL_PS3)
+        /* PS3loadX passes the launched SELF filename as argv[1]; only treat
+         * argv[1] as an ISO path on PS3 if it is an explicit /dev_* path. */
+        if (strncmp(argv[1], "/dev_", 5) == 0) {
+            iso_path = argv[1];
+        }
+#else
+        iso_path = argv[1];
+#endif
+    }
 
     ps2cell_config_t cfg = {
         .mode           = PS2CELL_MODE_TIER1_UNIVERSAL,

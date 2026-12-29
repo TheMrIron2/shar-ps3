@@ -429,6 +429,10 @@ typedef union vu_cast {
 
 static const vu_vf_t k_vu_zero  = { 0.0f, 0.0f, 0.0f, 0.0f };
 static const vu_vf_t k_vu_neg0  = { -0.0f, -0.0f, -0.0f, -0.0f };
+static const vu_vf_t k_vu_one   = { 1.0f, 1.0f, 1.0f, 1.0f };
+static const vu_vf_t k_vu_half  = { 0.5f, 0.5f, 0.5f, 0.5f };
+static const vu_vf_t k_vu_maxf  = { 3.4e38f, 3.4e38f, 3.4e38f, 3.4e38f };
+static const vu_vf_t k_vu_nmaxf = { -3.4e38f, -3.4e38f, -3.4e38f, -3.4e38f };
 static const vu_vf_t k_vu_vf0   = { 0.0f, 0.0f, 0.0f, 1.0f };
 static const vu_vu_t k_vu_mask[16] = {
     { 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u },
@@ -477,12 +481,45 @@ static inline void    vu_store_mem(float *p, vu_vf_t v) { vec_st(v, 0, p); }
 #define VU_MAX(a, b)              vec_max((a), (b))
 #define VU_MIN(a, b)              vec_min((a), (b))
 #define VU_ABS(a)                 vec_abs((a))
-#define VU_SPLAT_LANE(v, l)       vec_splat((v), (l))
+/* Workaround for GCC 13.2 -mcpu=cell bug where vec_splat(vf, 1..3) lowers to
+ * stvx -> lwz (40-cycle LHS) -> stw -> lvewx (40-cycle LHS) -> vspltw 0. */
+#define VU_SPLAT_LANE(v, l)       __extension__ ({ \
+    vu_vf_t _vr; \
+    __asm__("vspltw %0, %1, %2" : "=v"(_vr) : "v"(v), "i"(l)); \
+    _vr; \
+})
 #define VU_FTOI(a, sh)            ((vu_vf_t)vec_cts((a), (sh)))
 #define VU_ITOF(a, sh)            vec_ctf((vu_vs_t)(a), (sh))
 #define VU_OPMULA(a, b)           vec_madd(vec_perm((a), (a), k_perm_yzxw), vec_perm((b), (b), k_perm_zxyw), k_vu_neg0)
 #define VU_OPMSUB(a, b, acc)      vec_nmsub(vec_perm((a), (a), k_perm_yzxw), vec_perm((b), (b), k_perm_zxyw), (acc))
 #define VU_MR32(a)                vec_perm((a), (a), k_perm_yzwx)
+
+static inline vu_vf_t vu_div_splat(vu_vf_t ns, vu_vf_t ds) {
+    vu_vf_t r0  = vec_re(ds);
+    vu_vf_t err = vec_nmsub(ds, r0, k_vu_one);
+    vu_vf_t r1  = vec_madd(err, r0, r0);
+    vu_vf_t q   = vec_madd(ns, r1, k_vu_neg0);
+    vu_vf_t sat = vec_sel(k_vu_maxf, k_vu_nmaxf, vec_cmplt(ns, k_vu_zero));
+    return vec_sel(q, sat, vec_cmpeq(ds, k_vu_zero));
+}
+static inline vu_vf_t vu_sqrt_splat(vu_vf_t ds) {
+    vu_vf_t ad  = vec_abs(ds);
+    vu_vf_t y0  = vec_rsqrte(ad);
+    vu_vf_t y02 = vec_madd(y0, y0, k_vu_neg0);
+    vu_vf_t err = vec_nmsub(ad, y02, k_vu_one);
+    vu_vf_t y1  = vec_madd(vec_madd(y0, k_vu_half, k_vu_neg0), err, y0);
+    vu_vf_t q   = vec_madd(ad, y1, k_vu_neg0);
+    return vec_sel(q, k_vu_zero, vec_cmpeq(ad, k_vu_zero));
+}
+static inline vu_vf_t vu_rsqrt_splat(vu_vf_t ns, vu_vf_t ds) {
+    vu_vf_t ad  = vec_abs(ds);
+    vu_vf_t y0  = vec_rsqrte(ad);
+    vu_vf_t y02 = vec_madd(y0, y0, k_vu_neg0);
+    vu_vf_t err = vec_nmsub(ad, y02, k_vu_one);
+    vu_vf_t y1  = vec_madd(vec_madd(y0, k_vu_half, k_vu_neg0), err, y0);
+    vu_vf_t q   = vec_madd(ns, y1, k_vu_neg0);
+    return vec_sel(q, k_vu_maxf, vec_cmpeq(ad, k_vu_zero));
+}
 
 static inline vu_vf_t VU_ADD_RTZ(vu_vf_t a, vu_vf_t b) {
     vu_cast_t ca, cb, cr; ca.v = a; cb.v = b;
@@ -506,6 +543,11 @@ static inline vu_vf_t VU_MSUB_RTZ(vu_vf_t a, vu_vf_t b, vu_vf_t acc) {
 }
 
 static inline uint32_t vu_clip_step(vu_vf_t vfs, vu_vf_t vft, uint32_t prev) {
+    vu_vf_t xyz = vec_sel(k_vu_zero, vfs, k_vu_mask[0xEu]);
+    vu_vf_t aw  = vec_abs(VU_SPLAT_LANE(vft, 3));
+    if (__builtin_expect(vec_all_in(xyz, aw), 1)) {
+        return (prev << 6) & 0x00FFFFFFu;
+    }
     vu_cast_t cs, ct;
     cs.v = vfs; ct.v = vft;
     float w = fabsf(ct.f[3]);
@@ -565,6 +607,17 @@ static inline vu_vf_t VU_MAX(vu_vf_t a, vu_vf_t b) { vu_vf_t r = {{ a.f[0]>b.f[0
 static inline vu_vf_t VU_MIN(vu_vf_t a, vu_vf_t b) { vu_vf_t r = {{ a.f[0]<b.f[0]?a.f[0]:b.f[0], a.f[1]<b.f[1]?a.f[1]:b.f[1], a.f[2]<b.f[2]?a.f[2]:b.f[2], a.f[3]<b.f[3]?a.f[3]:b.f[3] }}; return r; }
 static inline vu_vf_t VU_ABS(vu_vf_t a) { vu_vf_t r = {{ fabsf(a.f[0]), fabsf(a.f[1]), fabsf(a.f[2]), fabsf(a.f[3]) }}; return r; }
 static inline vu_vf_t VU_SPLAT_LANE(vu_vf_t v, int l) { return vu_splat_f(v.f[l]); }
+static inline vu_vf_t vu_div_splat(vu_vf_t ns, vu_vf_t ds) {
+    float n = ns.f[0], d = ds.f[0];
+    return vu_splat_f((d == 0.0f) ? ((n < 0.0f) ? -3.4e38f : 3.4e38f) : (n / d));
+}
+static inline vu_vf_t vu_sqrt_splat(vu_vf_t ds) {
+    return vu_splat_f(sqrtf(fabsf(ds.f[0])));
+}
+static inline vu_vf_t vu_rsqrt_splat(vu_vf_t ns, vu_vf_t ds) {
+    float d = sqrtf(fabsf(ds.f[0]));
+    return vu_splat_f((d == 0.0f) ? 3.4e38f : (ns.f[0] / d));
+}
 static inline int32_t vu_ftoi_s(float v, float sc) {
     float s = v * sc;
     if (s >= 2147483647.0f) return 0x7FFFFFFF;
@@ -809,18 +862,16 @@ def emit_lower_nonbranch(d: dict, has_fs: bool) -> List[str]:
     elif op == "DIV":
         l_num = ld & 3
         l_den = (ld >> 2) & 3
-        out.append(f"{{ float _n = vu_get_f({vf_name(ls)}, {l_num}), _d = vu_get_f({vf_name(lt)}, {l_den}); "
-                   f"q_pend = (_d == 0.0f) ? ((_n < 0.0f) ? -3.4e38f : 3.4e38f) : (_n / _d); q_delay = 6u; }}")
+        out.append(f"qv_pend = vu_div_splat(VU_SPLAT_LANE({vf_name(ls)}, {l_num}), VU_SPLAT_LANE({vf_name(lt)}, {l_den})); q_delay = 6u;")
     elif op == "SQRT":
         l_den = (ld >> 2) & 3
-        out.append(f"q_pend = sqrtf(fabsf(vu_get_f({vf_name(lt)}, {l_den}))); q_delay = 6u;")
+        out.append(f"qv_pend = vu_sqrt_splat(VU_SPLAT_LANE({vf_name(lt)}, {l_den})); q_delay = 6u;")
     elif op == "RSQRT":
         l_num = ld & 3
         l_den = (ld >> 2) & 3
-        out.append(f"{{ float _d = sqrtf(fabsf(vu_get_f({vf_name(lt)}, {l_den}))); "
-                   f"q_pend = (_d == 0.0f) ? 3.4e38f : (vu_get_f({vf_name(ls)}, {l_num}) / _d); q_delay = 12u; }}")
+        out.append(f"qv_pend = vu_rsqrt_splat(VU_SPLAT_LANE({vf_name(ls)}, {l_num}), VU_SPLAT_LANE({vf_name(lt)}, {l_den})); q_delay = 12u;")
     elif op == "WAITQ":
-        out.append("if (q_delay) { q = q_pend; qv = vu_splat_f(q); q_delay = 0u; }")
+        out.append("if (q_delay) { qv = qv_pend; q_delay = 0u; }")
     elif op == "MTIR":
         it_r = lt & 15
         if it_r != 0:
@@ -968,9 +1019,9 @@ def emit_single_cycle(d: dict, has_fs: bool, q_in: Tuple[Optional[int], int], sk
     # 0. Pre-upper WAITQ
     if d["waitq_pre"]:
         if ex is not None and ex > 0:
-            lines.append("q = q_pend; qv = vu_splat_f(q);")
+            lines.append("qv = qv_pend;")
         elif ex is None and mx > 0:
-            lines.append("if (q_delay) { q = q_pend; qv = vu_splat_f(q); q_delay = 0u; }")
+            lines.append("if (q_delay) { qv = qv_pend; q_delay = 0u; }")
         ex, mx = 0, 0
 
     up_expr = emit_upper_expr(d, known_i)
@@ -983,18 +1034,16 @@ def emit_single_cycle(d: dict, has_fs: bool, q_in: Tuple[Optional[int], int], sk
             if lo_op == "DIV":
                 l_num = d["lo_dest"] & 3
                 l_den = (d["lo_dest"] >> 2) & 3
-                lo_stmts = [f"{{ float _n = vu_get_f({vf_name(d['lo_fs'])}, {l_num}), _d = vu_get_f({vf_name(d['lo_ft'])}, {l_den}); "
-                            f"q_pend = (_d == 0.0f) ? ((_n < 0.0f) ? -3.4e38f : 3.4e38f) : (_n / _d); }}"]
+                lo_stmts = [f"qv_pend = vu_div_splat(VU_SPLAT_LANE({vf_name(d['lo_fs'])}, {l_num}), VU_SPLAT_LANE({vf_name(d['lo_ft'])}, {l_den}));"]
                 is_q_start = True
             elif lo_op == "SQRT":
                 l_den = (d["lo_dest"] >> 2) & 3
-                lo_stmts = [f"q_pend = sqrtf(fabsf(vu_get_f({vf_name(d['lo_ft'])}, {l_den})));"]
+                lo_stmts = [f"qv_pend = vu_sqrt_splat(VU_SPLAT_LANE({vf_name(d['lo_ft'])}, {l_den}));"]
                 is_q_start = True
             elif lo_op == "RSQRT":
                 l_num = d["lo_dest"] & 3
                 l_den = (d["lo_dest"] >> 2) & 3
-                lo_stmts = [f"{{ float _d = sqrtf(fabsf(vu_get_f({vf_name(d['lo_ft'])}, {l_den}))); "
-                            f"q_pend = (_d == 0.0f) ? 3.4e38f : (vu_get_f({vf_name(d['lo_fs'])}, {l_num}) / _d); }}"]
+                lo_stmts = [f"qv_pend = vu_rsqrt_splat(VU_SPLAT_LANE({vf_name(d['lo_fs'])}, {l_num}), VU_SPLAT_LANE({vf_name(d['lo_ft'])}, {l_den}));"]
                 is_q_start = True
             elif lo_op == "WAITQ":
                 lo_stmts = []  # already handled in pre-upper WAITQ!
@@ -1050,12 +1099,12 @@ def emit_single_cycle(d: dict, has_fs: bool, q_in: Tuple[Optional[int], int], sk
         if ex > 1:
             q_out = (ex - 1, ex - 1)
         elif ex == 1:
-            lines.append("q = q_pend; qv = vu_splat_f(q);")
+            lines.append("qv = qv_pend;")
             q_out = (0, 0)
         else:
             q_out = (0, 0)
     else:
-        lines.append("if (q_delay) { if (--q_delay == 0u) { q = q_pend; qv = vu_splat_f(q); } }")
+        lines.append("if (q_delay) { if (--q_delay == 0u) { qv = qv_pend; } }")
         nmx = mx - 1
         q_out = (0, 0) if nmx == 0 else (None, nmx)
 
@@ -1447,10 +1496,9 @@ def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
             f"vi{r} = vu->vi[{r}]" if r in loop["vi_r"] else f"vi{r} = 0u" for r in loop["vi_all"]
         ) + ";")
     if loop["q_r"] or loop["q_w"]:
-        out.append("    float q = vu->q, q_pend = vu->q_pending;")
+        out.append("    vu_vf_t qv = vu_splat_f(vu->q), qv_pend = vu_splat_f(vu->q_pending);")
         out.append("    uint32_t q_delay = vu->q_delay;")
-        out.append("    vu_vf_t qv = vu_splat_f(q);")
-        out.append("    (void)q; (void)q_pend; (void)q_delay; (void)qv;")
+        out.append("    (void)qv; (void)qv_pend; (void)q_delay;")
     if loop["i_r"] or loop["i_w"]:
         out.append("    uint32_t i_reg = vu->i_reg;")
         out.append("    vu_vf_t iv = vu_splat_u(i_reg);")
@@ -1555,7 +1603,7 @@ def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
     for r in loop["vi_w"]:
         out.append(f"    vu->vi[{r}] = vi{r};")
     if loop["q_w"]:
-        out.append("    vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;")
+        out.append("    vu->q = vu_get_f(qv, 0); vu->q_pending = vu_get_f(qv_pend, 0); vu->q_delay = q_delay;")
     if loop["i_w"]:
         out.append("    vu->i_reg = i_reg;")
     if loop["p_w"]:
@@ -1596,15 +1644,15 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
         out.append(f"    vu_vf_t vf{r} = vu_load_mem(vu->vf[{r}].f);")
     out.append("    vu_vf_t acc = vu_load_mem(vu->acc);")
     out.append("    uint16_t " + ", ".join(f"vi{r} = vu->vi[{r}]" for r in range(1, 16)) + ";")
-    out.append("    float q = vu->q, q_pend = vu->q_pending, p_reg = vu->p;")
+    out.append("    float p_reg = vu->p;")
     out.append("    uint32_t q_delay = vu->q_delay, i_reg = vu->i_reg, r_reg = vu->r_reg, clip_flags = vu->clip_flags;")
-    out.append("    vu_vf_t qv = vu_splat_f(q), iv = vu_splat_u(i_reg);")
+    out.append("    vu_vf_t qv = vu_splat_f(vu->q), qv_pend = vu_splat_f(vu->q_pending), iv = vu_splat_u(i_reg);")
     out.append("    uint16_t mac_flags = vu->mac_flags, status_flags = vu->status_flags;")
     out.append("    vu_vf_t mac_v = k_vu_zero; uint8_t mac_mask = 0u, mac_dirty = 0u;")
     out.append("    uint32_t run_insns = 0u;")
     out.append("    uint16_t pc = start_pc & 0x7FFu;")
     out.append("    typeof(vu->data[0]) * const vdata = vu->data;")
-    out.append("    (void)q; (void)q_pend; (void)q_delay; (void)qv; (void)iv; (void)p_reg; (void)r_reg;")
+    out.append("    (void)qv; (void)qv_pend; (void)q_delay; (void)iv; (void)p_reg; (void)r_reg;")
     out.append("    (void)clip_flags; (void)mac_flags; (void)status_flags; (void)mac_v; (void)mac_mask; (void)mac_dirty;")
     out.append("    if (q_delay != 0u) goto L_fallback;")
     out.append("    goto L_dispatch;")
@@ -1637,9 +1685,9 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                         out.append(f"        vu->vi[{r}] = vi{r};")
                     if lp["q_r"]:
                         if q_in_map[idx][0] is not None:
-                            out.append(f"        vu->q = q; vu->q_pending = q_pend; vu->q_delay = {q_in_map[idx][0]}u;")
+                            out.append(f"        vu->q = vu_get_f(qv, 0); vu->q_pending = vu_get_f(qv_pend, 0); vu->q_delay = {q_in_map[idx][0]}u;")
                         else:
-                            out.append("        vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;")
+                            out.append("        vu->q = vu_get_f(qv, 0); vu->q_pending = vu_get_f(qv_pend, 0); vu->q_delay = q_delay;")
                     if lp["i_r"]:    out.append("        vu->i_reg = i_reg;")
                     if lp["p_r"]:    out.append("        vu->p = p_reg;")
                     if lp["r_r"]:    out.append("        vu->r_reg = r_reg;")
@@ -1652,7 +1700,7 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                     for r in lp["vi_w"]:
                         out.append(f"        vi{r} = vu->vi[{r}];")
                     if lp["q_w"]:
-                        out.append("        q = vu->q; q_pend = vu->q_pending; q_delay = vu->q_delay; qv = vu_splat_f(q);")
+                        out.append("        qv = vu_splat_f(vu->q); qv_pend = vu_splat_f(vu->q_pending); q_delay = vu->q_delay;")
                     if lp["i_w"]:    out.append("        i_reg = vu->i_reg; iv = vu_splat_u(i_reg);")
                     if lp["p_w"]:    out.append("        p_reg = vu->p;")
                     if lp["r_w"]:    out.append("        r_reg = vu->r_reg;")
@@ -1690,8 +1738,8 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                 out.append("    { " + " ".join(c0) + " }")
             if c1:
                 out.append("    { " + " ".join(c1) + " }")
-            q_fin = ("q = q_pend; q_delay = 0u; " if (q2[0] is not None and q2[0] > 0)
-                     else ("if (q_delay) { q = q_pend; q_delay = 0u; } " if (q2[0] is None and q2[1] > 0) else ""))
+            q_fin = ("qv = qv_pend; q_delay = 0u; " if (q2[0] is not None and q2[0] > 0)
+                     else ("if (q_delay) { qv = qv_pend; q_delay = 0u; } " if (q2[0] is None and q2[1] > 0) else ""))
             out.append(f"    {q_fin}run_insns += {blk_count + 1}u; pc = 0x{nxt2:03x}u; goto L_done;")
             blk_count = 0
             known_i = None
@@ -1739,8 +1787,8 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
                 out.append("        { " + " ".join(c1) + " }")
             out.append(f"        run_insns += {blk_count + 1}u;")
             if d_delay["e_bit"]:
-                q_fin = ("q = q_pend; q_delay = 0u; " if (q2[0] is not None and q2[0] > 0)
-                         else ("if (q_delay) { q = q_pend; q_delay = 0u; } " if (q2[0] is None and q2[1] > 0) else ""))
+                q_fin = ("qv = qv_pend; q_delay = 0u; " if (q2[0] is not None and q2[0] > 0)
+                         else ("if (q_delay) { qv = qv_pend; q_delay = 0u; } " if (q2[0] is None and q2[1] > 0) else ""))
                 out.append(f"        {q_fin}pc = 0x{(nxt2 + 1) & 0x7FF:03x}u; goto L_done;")
             elif cond is None:
                 if op in ("JR", "JALR"):
@@ -1799,7 +1847,7 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     out.append("    vu_store_mem(vu->acc, acc);")
     for r in range(1, 16):
         out.append(f"    vu->vi[{r}] = vi{r};")
-    out.append("    vu->q = q; vu->q_pending = q_pend; vu->q_delay = 0u;")
+    out.append("    vu->q = vu_get_f(qv, 0); vu->q_pending = vu_get_f(qv_pend, 0); vu->q_delay = 0u;")
     out.append("    vu->p = p_reg; vu->i_reg = i_reg; vu->r_reg = r_reg;")
     out.append("    vu->clip_flags = clip_flags; vu->mac_flags = mac_flags; vu->status_flags = status_flags;")
     out.append("    vu->pc = pc; vu->insns_executed += run_insns;")
@@ -1812,7 +1860,7 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     out.append("    vu_store_mem(vu->acc, acc);")
     for r in range(1, 16):
         out.append(f"    vu->vi[{r}] = vi{r};")
-    out.append("    vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;")
+    out.append("    vu->q = vu_get_f(qv, 0); vu->q_pending = vu_get_f(qv_pend, 0); vu->q_delay = q_delay;")
     out.append("    vu->p = p_reg; vu->i_reg = i_reg; vu->r_reg = r_reg;")
     out.append("    vu->clip_flags = clip_flags; vu->mac_flags = mac_flags; vu->status_flags = status_flags;")
     out.append("    vu->pc = pc; vu->insns_executed += run_insns;")
@@ -1825,7 +1873,7 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     out.append("    vu_store_mem(vu->acc, acc);")
     for r in range(1, 16):
         out.append(f"    vu->vi[{r}] = vi{r};")
-    out.append("    vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;")
+    out.append("    vu->q = vu_get_f(qv, 0); vu->q_pending = vu_get_f(qv_pend, 0); vu->q_delay = q_delay;")
     out.append("    vu->p = p_reg; vu->i_reg = i_reg; vu->r_reg = r_reg;")
     out.append("    vu->clip_flags = clip_flags; vu->mac_flags = mac_flags; vu->status_flags = status_flags;")
     out.append("    vu->pc = pc; vu->insns_executed += run_insns;")
