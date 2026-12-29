@@ -432,25 +432,63 @@ void ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, si
         const uint8_t *src_top = mem - off;
         size_t i = 0;
 #if defined(__ALTIVEC__)
-        if (len >= 16u && (((uintptr_t)src_top | (uintptr_t)d) & 15u) == 0u) {
+        if (len >= 32u) {
             static const __vector unsigned char k_rev16 = {
                 15,14,13,12, 11,10,9,8, 7,6,5,4, 3,2,1,0
             };
-            while (i + 64u <= len) {
-                __vector unsigned char v0 = vec_ld(0, src_top - i - 16u);
-                __vector unsigned char v1 = vec_ld(0, src_top - i - 32u);
-                __vector unsigned char v2 = vec_ld(0, src_top - i - 48u);
-                __vector unsigned char v3 = vec_ld(0, src_top - i - 64u);
-                vec_st(vec_perm(v0, v0, k_rev16), 0,  d + i);
-                vec_st(vec_perm(v1, v1, k_rev16), 16, d + i);
-                vec_st(vec_perm(v2, v2, k_rev16), 32, d + i);
-                vec_st(vec_perm(v3, v3, k_rev16), 48, d + i);
-                i += 64u;
+            /* Peel leading bytes until destination `d + i` is 16-byte aligned */
+            while ((((uintptr_t)(d + i)) & 15u) != 0u && i < len) {
+                d[i] = src_top[-(ptrdiff_t)i - 1];
+                ++i;
             }
-            while (i + 16u <= len) {
-                __vector unsigned char v0 = vec_ld(0, src_top - i - 16u);
-                vec_st(vec_perm(v0, v0, k_rev16), 0, d + i);
-                i += 16u;
+            const uint8_t *p = src_top - i;
+            uint32_t rem = (uint32_t)((uintptr_t)p & 15u);
+            if (rem == 0u) {
+                while (i + 64u <= len) {
+                    __vector unsigned char v0 = vec_ld(0, src_top - i - 16u);
+                    __vector unsigned char v1 = vec_ld(0, src_top - i - 32u);
+                    __vector unsigned char v2 = vec_ld(0, src_top - i - 48u);
+                    __vector unsigned char v3 = vec_ld(0, src_top - i - 64u);
+                    vec_st(vec_perm(v0, v0, k_rev16), 0,  d + i);
+                    vec_st(vec_perm(v1, v1, k_rev16), 16, d + i);
+                    vec_st(vec_perm(v2, v2, k_rev16), 32, d + i);
+                    vec_st(vec_perm(v3, v3, k_rev16), 48, d + i);
+                    i += 64u;
+                }
+                while (i + 16u <= len) {
+                    __vector unsigned char v0 = vec_ld(0, src_top - i - 16u);
+                    vec_st(vec_perm(v0, v0, k_rev16), 0, d + i);
+                    i += 16u;
+                }
+            } else if (i + 16u <= len) {
+                /* Arbitrary source offset (e.g. 8-byte TTE misalignment): 1 vec_ld + 1 vec_perm + 1 vec_st / 16 B! */
+                uint8_t perm_arr[16] __attribute__((aligned(16)));
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    perm_arr[k] = (uint8_t)((k < rem) ? (16u + (rem - 1u - k)) : (15u + rem - k));
+                }
+                __vector unsigned char vperm = vec_ld(0, perm_arr);
+                const uint8_t *p_al = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+                __vector unsigned char vhi = vec_ld(0, p_al);
+                while (i + 64u <= len) {
+                    __vector unsigned char v0 = vec_ld(0, p_al - 16u);
+                    __vector unsigned char v1 = vec_ld(0, p_al - 32u);
+                    __vector unsigned char v2 = vec_ld(0, p_al - 48u);
+                    __vector unsigned char v3 = vec_ld(0, p_al - 64u);
+                    vec_st(vec_perm(v0, vhi, vperm), 0,  d + i);
+                    vec_st(vec_perm(v1, v0,  vperm), 16, d + i);
+                    vec_st(vec_perm(v2, v1,  vperm), 32, d + i);
+                    vec_st(vec_perm(v3, v2,  vperm), 48, d + i);
+                    vhi   = v3;
+                    p_al -= 64u;
+                    i    += 64u;
+                }
+                while (i + 16u <= len) {
+                    __vector unsigned char vlo = vec_ld(0, p_al - 16u);
+                    vec_st(vec_perm(vlo, vhi, vperm), 0, d + i);
+                    vhi   = vlo;
+                    p_al -= 16u;
+                    i    += 16u;
+                }
             }
         }
 #endif

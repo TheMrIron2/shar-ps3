@@ -35,6 +35,8 @@ static int               g_spu_active = 0;
 
 static uint32_t          g_local_in_head  = 0u;
 static uint32_t          g_local_out_tail = 0u;
+static uint32_t          g_ppu_vif_mark   = 0u;
+static int               g_in_drain       = 0;
 
 int ps2cell_vif_spu_init(const void *spu_elf_image) {
     if (g_spu_active) return 0;
@@ -55,6 +57,8 @@ int ps2cell_vif_spu_init(const void *spu_elf_image) {
     g_sh->gs_prmodecont = 1u;
     g_local_in_head     = 0u;
     g_local_out_tail    = 0u;
+    g_ppu_vif_mark      = 0u;
+    g_in_drain          = 0;
     __asm__ volatile("sync" ::: "memory");
 
     const void *elf = spu_elf_image ? spu_elf_image : (const void *)vif_vu1_spu_elf;
@@ -112,8 +116,12 @@ int ps2cell_vif_spu_active(void) {
     return g_spu_active;
 }
 
+int ps2cell_vif_spu_in_drain(void) {
+    return g_in_drain != 0;
+}
+
 void ps2cell_vif_spu_drain_available(void) {
-    if (!g_spu_active) return;
+    if (!g_spu_active || g_in_drain) return;
 
     uint32_t head = g_sh->out_head;
     if (head == g_local_out_tail) return;
@@ -128,6 +136,12 @@ void ps2cell_vif_spu_drain_available(void) {
         const ps2_vif_out_hdr_t *h = (const ps2_vif_out_hdr_t *)(g_out_ring + ofs);
         uint32_t rec_sz = h->size;
         if (rec_sz == 0u || (rec_sz & 15u) != 0u) {
+            static uint32_t s_bad_rec = 0u;
+            if (s_bad_rec < 4u) {
+                s_bad_rec++;
+                ps2cell_log("ps2cell_vif_spu: BAD out_ring rec at tail=0x%x ofs=0x%x head=0x%x type=%u size=%u p0=%u p1=%u\n",
+                            tail, ofs, head, h->type, h->size, h->param0, h->param1);
+            }
             break;
         }
         if ((uint32_t)(head - tail) < rec_sz) {
@@ -157,9 +171,29 @@ void ps2cell_vif_spu_drain_available(void) {
                     gs->vq_count = 0u;
                 }
                 break;
-            case PS2_VIF_OUT_IRQ:
-                ps2cell_intc_raise(INTC_VIF1);
+            case PS2_VIF_OUT_MARK:
+                g_ppu_vif_mark = h->param0 & 0xFFFFu;
                 break;
+            case PS2_VIF_OUT_IRQ:
+                /* Commit prior draws and advance out_tail BEFORE invoking the guest
+                 * INTC_VIF1 handler! Guest ISRs commonly read/write VIF1_MARK and kick
+                 * PATH3 GIF texture uploads right at this exact stream point — advancing
+                 * tail + guarding with g_in_drain guarantees exact causal ordering and
+                 * prevents re-entrant recursion! */
+                if (gs && gs->batch_count > 0u) {
+                    ps2_gs_flush_batch(gs);
+                }
+                g_ppu_vif_mark = h->param0 & 0xFFFFu;
+                tail += rec_sz;
+                g_local_out_tail = tail;
+                __asm__ volatile("lwsync" ::: "memory");
+                g_sh->out_tail = tail;
+                g_in_drain = 1;
+                ps2cell_intc_raise(INTC_VIF1);
+                g_in_drain = 0;
+                head = g_sh->out_head;
+                __asm__ volatile("lwsync" ::: "memory");
+                continue;
             case PS2_VIF_OUT_WRAP:
             default:
                 break;
@@ -186,8 +220,18 @@ uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) {
     uint32_t want   = (bytes < to_end) ? bytes : to_end;
 
     /* Wait while input ring is full; drain output ring simultaneously to prevent deadlock! */
+    uint64_t t_wait0 = 0ULL;
     while ((g_local_in_head + want - g_sh->in_tail) > (isize - 128u)) {
         ps2cell_vif_spu_drain_available();
+        if (t_wait0 == 0ULL) t_wait0 = ps2cell_time_us();
+        else if (ps2cell_time_us() - t_wait0 > 2000000ULL) {
+            ps2cell_log("ps2cell_vif_spu: RESERVE_IN STALL >2s in_head=%u in_tail=%u out_head=%u out_tail=%u xg=%u vu1=%llu busy=%llu mark=0x%x\n",
+                        g_local_in_head, g_sh->in_tail, g_sh->out_head, g_local_out_tail,
+                        g_sh->xgkicks_done, (unsigned long long)g_sh->vu1_insns,
+                        (unsigned long long)g_sh->spu_busy_ticks, g_sh->vif_mark);
+            t_wait0 = ps2cell_time_us();
+            if (!ps2cell_poll_system()) break;
+        }
     }
     if (out_contig) *out_contig = want;
     return g_in_ring + ofs;
@@ -219,12 +263,27 @@ void ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) {
 }
 
 void ps2cell_vif_spu_sync(void) {
-    if (!g_spu_active) return;
+    if (!g_spu_active || g_in_drain) return;
     /* Publish latest head and drain output ring until SPE 1 finishes every input word */
     __asm__ volatile("lwsync" ::: "memory");
     g_sh->in_head = g_local_in_head;
+    uint64_t t_wait0 = 0ULL;
     while (g_sh->in_tail != g_local_in_head || g_sh->out_head != g_local_out_tail) {
         ps2cell_vif_spu_drain_available();
+        if (g_sh->in_tail != g_local_in_head || g_sh->out_head != g_local_out_tail) {
+            if (t_wait0 == 0ULL) t_wait0 = ps2cell_time_us();
+            else if (ps2cell_time_us() - t_wait0 > 2000000ULL) {
+                uint32_t ofs = g_local_out_tail & (PS2_VIF_OUT_RING_BYTES - 1u);
+                const ps2_vif_out_hdr_t *h = (const ps2_vif_out_hdr_t *)(g_out_ring + ofs);
+                ps2cell_log("ps2cell_vif_spu: SYNC STALL >2s in_head=%u in_tail=%u out_head=%u out_tail=%u xg=%u vu1=%llu busy=%llu mark=0x%x next_hdr=(%u,%u,%u,%u)\n",
+                            g_local_in_head, g_sh->in_tail, g_sh->out_head, g_local_out_tail,
+                            g_sh->xgkicks_done, (unsigned long long)g_sh->vu1_insns,
+                            (unsigned long long)g_sh->spu_busy_ticks, g_sh->vif_mark,
+                            h->type, h->size, h->param0, h->param1);
+                t_wait0 = ps2cell_time_us();
+                if (!ps2cell_poll_system()) break;
+            }
+        }
     }
 }
 
@@ -242,8 +301,14 @@ void ps2cell_vif_spu_sync_gs_state(const ps2_gs_t *gs) {
 
 uint32_t ps2cell_vif_spu_get_mark(void) {
     if (!g_spu_active) return 0u;
-    ps2cell_vif_spu_sync();
-    return g_sh->vif_mark;
+    if (!g_in_drain) {
+        ps2cell_vif_spu_sync();
+    }
+    return g_ppu_vif_mark;
+}
+
+void ps2cell_vif_spu_set_mark(uint32_t mark) {
+    g_ppu_vif_mark = mark & 0xFFFFu;
 }
 
 void ps2cell_vif_spu_get_stats(uint64_t *vu1_insns, uint32_t *xgkicks, uint64_t *spu_busy_us) {
@@ -259,11 +324,26 @@ void ps2cell_vif_spu_get_stats(uint64_t *vu1_insns, uint32_t *xgkicks, uint64_t 
     if (spu_busy_us) *spu_busy_us = g_sh->spu_busy_ticks / 80ULL;
 }
 
+void ps2cell_vif_spu_get_prof_us(uint64_t *vu1_us, uint64_t *unp_us, uint64_t *xg_us, uint64_t *wait_us) {
+    if (!g_spu_active) {
+        if (vu1_us)  *vu1_us  = 0ULL;
+        if (unp_us)  *unp_us  = 0ULL;
+        if (xg_us)   *xg_us   = 0ULL;
+        if (wait_us) *wait_us = 0ULL;
+        return;
+    }
+    if (vu1_us)  *vu1_us  = g_sh->spu_vu1_ticks  / 80ULL;
+    if (unp_us)  *unp_us  = g_sh->spu_unp_ticks  / 80ULL;
+    if (xg_us)   *xg_us   = g_sh->spu_xg_ticks   / 80ULL;
+    if (wait_us) *wait_us = g_sh->spu_wait_ticks / 80ULL;
+}
+
 #else /* Host PPC64 QEMU fallback: keep synchronous PPU path */
 
 int      ps2cell_vif_spu_init(const void *spu_elf_image) { (void)spu_elf_image; return 0; }
 void     ps2cell_vif_spu_shutdown(void) {}
 int      ps2cell_vif_spu_active(void) { return 0; }
+int      ps2cell_vif_spu_in_drain(void) { return 0; }
 void     ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) { (void)le_words; (void)word_count; }
 uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) { (void)bytes; if (out_contig) *out_contig = 0u; return NULL; }
 void     ps2cell_vif_spu_commit_in(uint32_t bytes) { (void)bytes; }
@@ -271,10 +351,17 @@ void     ps2cell_vif_spu_drain_available(void) {}
 void     ps2cell_vif_spu_sync(void) {}
 void     ps2cell_vif_spu_sync_gs_state(const ps2_gs_t *gs) { (void)gs; }
 uint32_t ps2cell_vif_spu_get_mark(void) { return 0u; }
+void     ps2cell_vif_spu_set_mark(uint32_t mark) { (void)mark; }
 void     ps2cell_vif_spu_get_stats(uint64_t *vu1_insns, uint32_t *xgkicks, uint64_t *spu_busy_us) {
     if (vu1_insns) *vu1_insns = 0ULL;
     if (xgkicks) *xgkicks = 0u;
     if (spu_busy_us) *spu_busy_us = 0ULL;
+}
+void ps2cell_vif_spu_get_prof_us(uint64_t *vu1_us, uint64_t *unp_us, uint64_t *xg_us, uint64_t *wait_us) {
+    if (vu1_us)  *vu1_us  = 0ULL;
+    if (unp_us)  *unp_us  = 0ULL;
+    if (xg_us)   *xg_us   = 0ULL;
+    if (wait_us) *wait_us = 0ULL;
 }
 
 #endif

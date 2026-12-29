@@ -755,7 +755,7 @@ static void test_ps2_gfx_pipeline(void) {
           "GS ZBUF.ZMSK=1 cleanly disables RSX depth writes");
 
     /* 5. SPE 1 VIF1/VU1 shared ABI + SPE 0 SPU2 host init/upload/keyon */
-    CHECK(sizeof(ps2_vif_shared_t) == 128u, "ps2_vif_shared_t == 128 bytes (PPU LP64 / SPE ILP32 ABI)");
+    CHECK(sizeof(ps2_vif_shared_t) == 256u, "ps2_vif_shared_t == 256 bytes (2x 128B cache-line split PPU/SPE ABI)");
     CHECK(ps2cell_spu2_init() == 0 && ps2cell_spu2_ram_base() != NULL,
           "ps2cell_spu2_init allocates 2 MB virtual SPU2 RAM & shared block");
     uint8_t dummy_vag[16] = { 0x00, 0x01 };
@@ -855,6 +855,29 @@ static void test_tier1b_recomp_layer(void) {
           br.checksum_local_le == br.checksum_local_rev &&
           br.checksum_ctx_le != 0u,
           "Tier 1B PPU microbench (ctx-LE / local-LE / local-REV) produces bit-exact checksums");
+
+    /* 4b. Exhaustive 16x16 alignment verification of VMX128 reversed-RAM bulk read */
+    {
+        uint8_t pat[384], dst_buf[416];
+        for (uint32_t k = 0; k < sizeof(pat); ++k) pat[k] = (uint8_t)((k * 73u + 19u) & 0xFFu);
+        ps2cell_recomp_mem_write(mem, 0x00070000u, pat, sizeof(pat));
+        bool all_ok = true;
+        for (uint32_t sa = 0u; sa < 16u && all_ok; ++sa) {
+            for (uint32_t da = 0u; da < 16u && all_ok; ++da) {
+                static const uint32_t lens[] = { 17u, 32u, 64u, 96u, 143u, 256u };
+                for (uint32_t li = 0u; li < 6u; ++li) {
+                    uint32_t ln = lens[li];
+                    memset(dst_buf, 0xA5, sizeof(dst_buf));
+                    ps2cell_recomp_mem_read(mem, 0x00070000u + sa, dst_buf + da, ln);
+                    if (memcmp(dst_buf + da, pat + sa, ln) != 0) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(all_ok, "VMX128 reversed-RAM bulk read passes all 16x16 src/dst alignments (17..256 B)");
+    }
 
     /* 5. Load retail SLUS_206.24 ELF directly from ISO into EE RAM (if present) */
     const char *iso = "reference/Simpsons, The - Hit & Run (USA).iso";

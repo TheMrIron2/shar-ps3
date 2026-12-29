@@ -242,29 +242,46 @@ static int hle_rpc_cdvd_ncmd(uint32_t sid, uint32_t fno, void *send_buf, int sen
                     (send_buf && send_size >= 12) ? ps2_rd_le32((const uint8_t *)send_buf + 8) : 0u);
     }
 #endif
-    if (fno == 0x01u && send_buf && send_size >= 20) {
-        /* Standard CDVD N-command Read: [0]=lsn, [4]=sectors, [8]=ee_dst_ea */
+    if ((fno == 0x01u || fno == 0x0Du) && send_buf && send_size >= 16) {
+        /* Standard CDVD N-command Read:
+         *   fno 0x01 (sceCdRead)     -> EE RAM destination
+         *   fno 0x0D (sceCdReadIOPm) -> IOP RAM destination (streaming VAG music/audio!)
+         * Packet: [0]=lsn, [4]=sectors, [8]=dst_addr */
         uint32_t lsn     = ps2_rd_le32((const uint8_t *)send_buf + 0);
         uint32_t sectors = ps2_rd_le32((const uint8_t *)send_buf + 4);
         uint32_t dst_ea  = ps2_rd_le32((const uint8_t *)send_buf + 8);
         uint32_t bytes   = sectors * PS2_CDVD_SECTOR_SIZE;
-        uint8_t *tmp = (uint8_t *)malloc(bytes);
-        if (tmp) {
-            int got = ps2cell_cdvd_read_sectors(lsn, sectors, tmp);
-            if (got > 0) {
-                uint8_t *mem = ps2cell_ee_ram_base();
-#if PS2CELL_RECOMP_REV_MEM
-                mem += ps2cell_ee_ram_size();
-#endif
-                ps2cell_recomp_mem_write(mem, dst_ea, tmp, (size_t)got * PS2_CDVD_SECTOR_SIZE);
+        if (fno == 0x0Du) {
+            uint8_t *iop_ram = ps2cell_iop_ram_base();
+            uint32_t iop_off = dst_ea & (PS2_IOP_RAM_SIZE - 1u);
+            if (iop_ram && bytes > 0u && iop_off + bytes <= PS2_IOP_RAM_SIZE) {
+                ps2cell_cdvd_read_sectors(lsn, sectors, iop_ram + iop_off);
             }
-            free(tmp);
-        }
-        static uint32_t cd_read_count = 0;
-        cd_read_count++;
-        if (cd_read_count <= 20u || (cd_read_count % 50u) == 0u) {
-            ps2cell_log("ps2cell_sif_hle: CDVD_READ #%u lsn=%u sectors=%u (%u KB) -> ee=0x%08x\n",
-                        cd_read_count, lsn, sectors, (sectors * 2u), dst_ea);
+            static uint32_t cd_iop_count = 0;
+            cd_iop_count++;
+            if (cd_iop_count <= 10u || (cd_iop_count % 50u) == 0u) {
+                ps2cell_log("ps2cell_sif_hle: CDVD_READ_IOP #%u lsn=%u sectors=%u (%u KB) -> iop=0x%08x\n",
+                            cd_iop_count, lsn, sectors, (sectors * 2u), dst_ea);
+            }
+        } else {
+            uint8_t *tmp = (uint8_t *)malloc(bytes);
+            if (tmp) {
+                int got = ps2cell_cdvd_read_sectors(lsn, sectors, tmp);
+                if (got > 0) {
+                    uint8_t *mem = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+                    mem += ps2cell_ee_ram_size();
+#endif
+                    ps2cell_recomp_mem_write(mem, dst_ea, tmp, (size_t)got * PS2_CDVD_SECTOR_SIZE);
+                }
+                free(tmp);
+            }
+            static uint32_t cd_read_count = 0;
+            cd_read_count++;
+            if (cd_read_count <= 20u || (cd_read_count % 50u) == 0u) {
+                ps2cell_log("ps2cell_sif_hle: CDVD_READ #%u lsn=%u sectors=%u (%u KB) -> ee=0x%08x\n",
+                            cd_read_count, lsn, sectors, (sectors * 2u), dst_ea);
+            }
         }
     }
     if (recv_buf && recv_size >= 4) ps2_wr_le32(recv_buf, 1u);

@@ -611,12 +611,21 @@ int iRotateThreadReadyQueue(int prio) {
     return RotateThreadReadyQueue(prio);
 }
 
+extern int  ps2cell_vif_spu_active(void);
+extern int  ps2cell_vif_spu_in_drain(void);
+extern void ps2cell_vif_spu_sync(void);
+
 int SleepThread(void) {
     ensure_kernel_init();
     int tid = GetThreadId();
     if (tid <= 0 || tid >= MAX_EE_THREADS) return -1;
     ee_thread_t *t = &g_threads[tid];
     os_mutex_lock(&t->lock);
+    if (t->wakeup_count <= 0 && tid == 1 && ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain()) {
+        os_mutex_unlock(&t->lock);
+        ps2cell_vif_spu_sync();
+        os_mutex_lock(&t->lock);
+    }
     while (t->wakeup_count <= 0) {
         t->status = THS_WAIT;
         os_cond_wait(&t->wake_cv, &t->lock);
@@ -761,9 +770,19 @@ int WaitSema(int sid) {
         os_mutex_unlock(&s->lock);
         return sid;
     }
+    int tid = GetThreadId();
+    if (tid == 1 && ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain()) {
+        os_mutex_unlock(&s->lock);
+        ps2cell_vif_spu_sync();
+        os_mutex_lock(&s->lock);
+        if (s->count > 0 && s->waiters == 0) {
+            s->count--;
+            os_mutex_unlock(&s->lock);
+            return sid;
+        }
+    }
     uint32_t my_ticket = s->next_ticket++;
     s->waiters++;
-    int tid = GetThreadId();
     if (tid > 0 && tid < MAX_EE_THREADS) g_threads[tid].wait_sid = sid;
     while (s->used && (int32_t)(s->grant_ticket - my_ticket) <= 0) {
         os_cond_wait(&s->cv, &s->lock);

@@ -259,6 +259,7 @@ void ps2_gs_submit_spu_verts(ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
 int      ps2cell_vif_spu_init(const void *spu_elf_image);
 void     ps2cell_vif_spu_shutdown(void);
 int      ps2cell_vif_spu_active(void);
+int      ps2cell_vif_spu_in_drain(void);
 void     ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count);
 uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig);
 void     ps2cell_vif_spu_commit_in(uint32_t bytes);
@@ -266,7 +267,9 @@ void     ps2cell_vif_spu_drain_available(void);
 void     ps2cell_vif_spu_sync(void);
 void     ps2cell_vif_spu_sync_gs_state(const ps2_gs_t *gs);
 uint32_t ps2cell_vif_spu_get_mark(void);
+void     ps2cell_vif_spu_set_mark(uint32_t mark);
 void     ps2cell_vif_spu_get_stats(uint64_t *vu1_insns, uint32_t *xgkicks, uint64_t *spu_busy_us);
+void     ps2cell_vif_spu_get_prof_us(uint64_t *vu1_us, uint64_t *unp_us, uint64_t *xg_us, uint64_t *wait_us);
 
 /* Exact PS2 GS VRAM Swizzle & CSM1 CLUT Texture Decoders */
 uint32_t ps2_gs_addr_psmct32(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw);

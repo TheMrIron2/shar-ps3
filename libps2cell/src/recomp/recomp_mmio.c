@@ -316,7 +316,7 @@ static void dmac_kick_channel(int ch) {
     uint64_t t_dmac0 = ps2cell_time_us();
     if (ch == SCE_DMA_VIF0 || ch == SCE_DMA_VIF1 || ch == SCE_DMA_GIF) {
         const int use_spu = (ch == SCE_DMA_VIF1 && ps2cell_vif_spu_active());
-        if (ch == SCE_DMA_GIF && ps2cell_vif_spu_active()) {
+        if (ch == SCE_DMA_GIF && ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain()) {
             /* Strict PATH1/2 -> PATH3 ordering before GIF DMA overwrites textures/state */
             ps2cell_vif_spu_sync();
         }
@@ -399,7 +399,7 @@ static void dmac_kick_channel(int ch) {
             r->tadr = cur;
             r->qwc  = 0u;
         }
-        if (ch == SCE_DMA_GIF && ps2cell_vif_spu_active()) {
+        if (ch == SCE_DMA_GIF && ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain()) {
             ps2cell_vif_spu_sync_gs_state(ps2cell_get_gs());
         }
     } else if (ch == SCE_DMA_fromSPR || ch == SCE_DMA_toSPR) {
@@ -543,8 +543,12 @@ uint32_t ps2cell_mmio_rd32(uint32_t addr) {
         case 0x1000F230u: return g_sif_smflg;
         case 0x1000F240u: return g_sif_ctrl;
         /* VIF1 / GIF status & MARK register */
-        case 0x10003020u: return 0u; /* GIF_STAT */
-        case 0x10003C00u: return 0u; /* VIF1_STAT */
+        case 0x10003020u: /* GIF_STAT */
+        case 0x10003C00u: /* VIF1_STAT */
+            if (ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain()) {
+                ps2cell_vif_spu_sync();
+            }
+            return 0u;
         case 0x10003C30u: {
             if (ps2cell_vif_spu_active()) return ps2cell_vif_spu_get_mark();
             ps2_vif1_t *vif = ps2cell_get_vif1();
@@ -695,6 +699,7 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
         case 0x1000F000u: g_intc_stat &= ~val; return;
         case 0x1000F010u: g_intc_mask ^=  val; return;
         case 0x10003C30u: {
+            if (ps2cell_vif_spu_active()) ps2cell_vif_spu_set_mark(val & 0xFFFFu);
             ps2_vif1_t *vif = ps2cell_get_vif1();
             if (vif) vif->mark = val & 0xFFFFu;
             return;
@@ -747,6 +752,7 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
             static uint32_t g_frame_flips = 0;
             static uint64_t g_last_fps_us = 0;
             static uint64_t g_last_spu_busy_us = 0;
+            static uint64_t g_last_spu_vu1_us = 0, g_last_spu_unp_us = 0, g_last_spu_xg_us = 0, g_last_spu_wait_us = 0;
             g_frame_flips++;
             ps2_gs_t *gs = ps2cell_get_gs();
             ps2_vu1_t *vu1 = ps2cell_get_vu1();
@@ -759,16 +765,16 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
             if (g_frame_flips <= 10u || (g_frame_flips % 60u) == 0u) {
                 uint64_t now_us = ps2cell_time_us();
                 uint64_t spu_insns = 0ULL, spu_busy_total = 0ULL;
+                uint64_t spu_vu1_tot = 0ULL, spu_unp_tot = 0ULL, spu_xg_tot = 0ULL, spu_wait_tot = 0ULL;
                 uint32_t spu_xg = 0u;
                 ps2cell_vif_spu_get_stats(&spu_insns, &spu_xg, &spu_busy_total);
-                uint32_t spu_ms_x10 = 0;
+                ps2cell_vif_spu_get_prof_us(&spu_vu1_tot, &spu_unp_tot, &spu_xg_tot, &spu_wait_tot);
+                uint32_t spu_ms_x10 = 0, spu_v_x10 = 0, spu_u_x10 = 0, spu_x_x10 = 0, spu_w_x10 = 0;
                 uint32_t fps_x10 = 0;
                 uint32_t dmac_ms_x10 = 0;
                 uint32_t vu1_ms_x10 = 0;
-                uint32_t xg_ms_x10 = 0;
                 uint32_t img_ms_x10 = 0;
                 uint32_t cpy_ms_x10 = 0;
-                uint32_t unp_ms_x10 = 0;
                 uint32_t dir_ms_x10 = 0;
                 uint32_t flip_ms_x10 = 0;
                 uint32_t sys_ms_x10 = 0;
@@ -790,23 +796,33 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                     uint64_t pure_dir = (g_prof_gif_feed_us > g_prof_gif_img_us) ? (g_prof_gif_feed_us - g_prof_gif_img_us) : 0ULL;
                     uint64_t non_dmac = (total_us > g_prof_dmac_us) ? (total_us - g_prof_dmac_us) : 0ULL;
                     uint64_t spu_delta = (spu_busy_total > g_last_spu_busy_us) ? (spu_busy_total - g_last_spu_busy_us) : 0ULL;
+                    uint64_t spu_v_d = (spu_vu1_tot > g_last_spu_vu1_us) ? (spu_vu1_tot - g_last_spu_vu1_us) : 0ULL;
+                    uint64_t spu_u_d = (spu_unp_tot > g_last_spu_unp_us) ? (spu_unp_tot - g_last_spu_unp_us) : 0ULL;
+                    uint64_t spu_x_d = (spu_xg_tot  > g_last_spu_xg_us)  ? (spu_xg_tot  - g_last_spu_xg_us)  : 0ULL;
+                    uint64_t spu_w_d = (spu_wait_tot > g_last_spu_wait_us) ? (spu_wait_tot - g_last_spu_wait_us) : 0ULL;
                     dmac_ms_x10 = (uint32_t)((g_prof_dmac_us * 10ULL) / (60ULL * 1000ULL));
                     vu1_ms_x10  = (uint32_t)((pure_vu1 * 10ULL) / (60ULL * 1000ULL));
-                    xg_ms_x10   = (uint32_t)((g_prof_xgkick_us * 10ULL) / (60ULL * 1000ULL));
                     img_ms_x10  = (uint32_t)((g_prof_gif_img_us * 10ULL) / (60ULL * 1000ULL));
                     cpy_ms_x10  = (uint32_t)((g_prof_dmac_copy_us * 10ULL) / (60ULL * 1000ULL));
-                    unp_ms_x10  = (uint32_t)((g_prof_vif_unpack_us * 10ULL) / (60ULL * 1000ULL));
                     dir_ms_x10  = (uint32_t)((pure_dir * 10ULL) / (60ULL * 1000ULL));
                     cpu_ms_x10  = (uint32_t)((non_dmac * 10ULL) / (60ULL * 1000ULL));
                     flip_ms_x10 = (uint32_t)((g_prof_flip_us * 10ULL) / (60ULL * 1000ULL));
                     sys_ms_x10  = (uint32_t)((g_prof_sys_us * 10ULL) / (60ULL * 1000ULL));
                     sif_ms_x10  = (uint32_t)((g_prof_sif_us * 10ULL) / (60ULL * 1000ULL));
                     spu_ms_x10  = (uint32_t)((spu_delta * 10ULL) / (60ULL * 1000ULL));
+                    spu_v_x10   = (uint32_t)((spu_v_d * 10ULL) / (60ULL * 1000ULL));
+                    spu_u_x10   = (uint32_t)((spu_u_d * 10ULL) / (60ULL * 1000ULL));
+                    spu_x_x10   = (uint32_t)((spu_x_d * 10ULL) / (60ULL * 1000ULL));
+                    spu_w_x10   = (uint32_t)((spu_w_d * 10ULL) / (60ULL * 1000ULL));
                     slow_cnt    = g_prof_vif_slow_cnt;
                 }
                 if (g_frame_flips == 1u || (g_frame_flips % 60u) == 0u) {
                     g_last_fps_us = now_us;
                     g_last_spu_busy_us = spu_busy_total;
+                    g_last_spu_vu1_us  = spu_vu1_tot;
+                    g_last_spu_unp_us  = spu_unp_tot;
+                    g_last_spu_xg_us   = spu_xg_tot;
+                    g_last_spu_wait_us = spu_wait_tot;
                     g_prof_dmac_us = 0ULL;
                     g_prof_vu1_us = 0ULL;
                     g_prof_xgkick_us = 0ULL;
@@ -820,15 +836,16 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                     g_prof_sif_us = 0ULL;
                 }
                 uint64_t total_vu1_insns = (vu1 ? vu1->insns_executed : 0ULL) + spu_insns;
-                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (spu=%u.%u vu1=%u.%u xg=%u.%u img=%u.%u cpy=%u.%u unp=%u.%u dir=%u.%u slow=%u) cpu=%u.%ums (flip=%u.%u sys=%u.%u sif=%u.%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
+                ps2cell_log("  [GS FRAME FLIP #%u] fps=%u.%u dmac=%u.%ums (spu=%u.%u[v=%u.%u u=%u.%u x=%u.%u w=%u.%u] img=%u.%u cpy=%u.%u dir=%u.%u slow=%u) cpu=%u.%ums (flip=%u.%u sys=%u.%u sif=%u.%u) (giftags=%llu verts=%llu prims=%llu vram_up=%llu B vu1_insns=%llu)\n",
                             g_frame_flips, fps_x10 / 10u, fps_x10 % 10u,
                             dmac_ms_x10 / 10u, dmac_ms_x10 % 10u,
                             spu_ms_x10 / 10u, spu_ms_x10 % 10u,
-                            vu1_ms_x10 / 10u, vu1_ms_x10 % 10u,
-                            xg_ms_x10 / 10u, xg_ms_x10 % 10u,
+                            spu_v_x10 / 10u, spu_v_x10 % 10u,
+                            spu_u_x10 / 10u, spu_u_x10 % 10u,
+                            spu_x_x10 / 10u, spu_x_x10 % 10u,
+                            spu_w_x10 / 10u, spu_w_x10 % 10u,
                             img_ms_x10 / 10u, img_ms_x10 % 10u,
                             cpy_ms_x10 / 10u, cpy_ms_x10 % 10u,
-                            unp_ms_x10 / 10u, unp_ms_x10 % 10u,
                             dir_ms_x10 / 10u, dir_ms_x10 % 10u, slow_cnt,
                             cpu_ms_x10 / 10u, cpu_ms_x10 % 10u,
                             flip_ms_x10 / 10u, flip_ms_x10 % 10u,
@@ -904,11 +921,12 @@ void ps2cell_mmio_wr128(uint32_t addr, uint64_t lo, uint64_t hi) {
         }
     } else if (addr >= 0x10006000u && addr < 0x10007000u) {
         /* Direct GIF FIFO write (PATH3) */
-        if (ps2cell_vif_spu_active()) ps2cell_vif_spu_sync();
+        const int sync_spu = ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain();
+        if (sync_spu) ps2cell_vif_spu_sync();
         ps2_gs_t *gs = ps2cell_get_gs();
         if (gs) {
             ps2_gs_feed_gif(gs, qw_le, 1u);
-            if (ps2cell_vif_spu_active()) ps2cell_vif_spu_sync_gs_state(gs);
+            if (sync_spu) ps2cell_vif_spu_sync_gs_state(gs);
         }
     } else if (addr >= 0x11000000u && addr < 0x11010000u) {
         ps2cell_mmio_wr32(addr + 0u,  (uint32_t)(lo & 0xFFFFFFFFu));

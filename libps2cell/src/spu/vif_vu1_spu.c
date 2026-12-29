@@ -36,7 +36,7 @@
 #define OUT_MAX_GIF_QWS   1023u /* 1023 * 16 + 16 = 16384 */
 
 _Static_assert(sizeof(ps2_gs_vertex_t) == 32u, "ps2_gs_vertex_t must be 32 B");
-_Static_assert(offsetof(ps2_vif_shared_t, in_tail) == 96u, "SPE-owned tail must sit at +96");
+_Static_assert(offsetof(ps2_vif_shared_t, in_tail) == 128u, "SPE-owned cache line must sit at +128");
 
 /* Weak hook overridden by game-specific SPU-AOT VU1 objects (e.g. recomp_vu1_spu.o) */
 __attribute__((weak)) void ps2_spu_vu1_register_aot(void) {}
@@ -61,6 +61,10 @@ static uint32_t g_consumed_in_tail  = 0u;
 static uint32_t g_last_gs_sync_seq  = 0u;
 static uint32_t g_xgkicks_done      = 0u;
 static uint64_t g_spu_busy_ticks    = 0ULL;
+uint64_t        g_spu_vu1_ticks     = 0ULL;
+uint64_t        g_spu_unp_ticks     = 0ULL;
+static uint64_t g_spu_xg_ticks      = 0ULL;
+static uint64_t g_spu_wait_ticks    = 0ULL;
 
 /* Minimal GS state shadow on SPE 1 (kept synced with PATH2 DIRECT & PATH3) */
 typedef struct spu_gs_shadow {
@@ -95,8 +99,8 @@ static inline void spu_wait_ticks(uint32_t ticks) {
 }
 
 static void spu_refresh_ppu_hdr(void) {
-    /* Read ONLY PPU-owned bytes 0..95 so we never overwrite local SPE counters */
-    mfc_get(&g_sh, g_shared_ea, 96u, DMA_TAG_CTRL, 0, 0);
+    /* Read ONLY PPU-owned cache line (bytes 0..127) */
+    mfc_get(&g_sh, g_shared_ea, 128u, DMA_TAG_CTRL, 0, 0);
     mfc_wait_tag(DMA_TAG_CTRL);
 }
 
@@ -107,8 +111,12 @@ static void spu_publish_status(void) {
     g_sh.xgkicks_done   = g_xgkicks_done;
     g_sh.vu1_insns      = g_vu1.insns_executed;
     g_sh.spu_busy_ticks = g_spu_busy_ticks;
-    /* Write ONLY SPE-owned 32 bytes at offset +96 (16-byte aligned!) */
-    mfc_put((uint8_t *)&g_sh + 96u, g_shared_ea + 96ULL, 32u, DMA_TAG_CTRL, 0, 0);
+    g_sh.spu_vu1_ticks  = (g_spu_vu1_ticks > g_spu_xg_ticks) ? (g_spu_vu1_ticks - g_spu_xg_ticks) : 0ULL;
+    g_sh.spu_unp_ticks  = g_spu_unp_ticks;
+    g_sh.spu_xg_ticks   = g_spu_xg_ticks;
+    g_sh.spu_wait_ticks = g_spu_wait_ticks;
+    /* Write ONLY SPE-owned cache line (bytes 128..255) — zero false sharing! */
+    mfc_put((uint8_t *)&g_sh + 128u, g_shared_ea + 128ULL, 128u, DMA_TAG_CTRL, 0, 0);
     mfc_wait_tag(DMA_TAG_CTRL);
 }
 
@@ -135,6 +143,7 @@ static void spu_out_flush(int publish_now) {
     uint32_t osize = g_sh.out_ring_size;
     uint32_t omask = osize - 1u;
 
+    uint32_t tw0 = spu_read_decrementer();
     /* Complete prior in-flight buffer first -> preserves strict FIFO out_head ordering
      * while overlapping XDR DMA of `other` with SPE filling `cur`! */
     if (g_out_inflight_mask & (1u << other)) {
@@ -169,6 +178,7 @@ static void spu_out_flush(int publish_now) {
         spu_refresh_ppu_hdr();
         if (g_sh.shutdown_req) return;
     }
+    g_spu_wait_ticks += (uint64_t)(tw0 - spu_read_decrementer());
 
     mfc_put(g_out_buf[cur], g_sh.out_ring_ea + ring_ofs, g_out_pos, DMA_TAG_OUT0 + cur, 0, 0);
     g_local_out_head += g_out_pos;
@@ -201,11 +211,19 @@ static void spu_out_emit_set_prim(uint64_t prim) {
     h->param1 = (uint32_t)(prim >> 32);
 }
 
-void spu_vif_raise_irq(void) {
+void spu_vif_set_mark(uint32_t mark) {
+    ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)spu_out_alloc(16u);
+    h->type   = PS2_VIF_OUT_MARK;
+    h->size   = 16u;
+    h->param0 = mark & 0xFFFFu;
+    h->param1 = 0u;
+}
+
+void spu_vif_raise_irq(uint32_t mark) {
     ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)spu_out_alloc(16u);
     h->type   = PS2_VIF_OUT_IRQ;
     h->size   = 16u;
-    h->param0 = 0u;
+    h->param0 = mark & 0xFFFFu;
     h->param1 = 0u;
 }
 
@@ -349,6 +367,7 @@ static void spu_emit_fallback_xgkick_tag(const ps2_vu1_qword_t *vdata, uint32_t 
 
 static void spu_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
     (void)user;
+    uint32_t tx0 = spu_read_decrementer();
     g_xgkicks_done++;
 
     const ps2_vu1_qword_t * const vdata = vu->data;
@@ -560,6 +579,7 @@ static void spu_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
 
         if (eop) break;
     }
+    g_spu_xg_ticks += (uint64_t)(tx0 - spu_read_decrementer());
 }
 
 /* ---------------- Double-Buffered Input DMA + Main SPE 1 Loop ---------------- */
@@ -592,6 +612,8 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
     ps2_vif1_init(&g_vif1, &g_vu1, NULL);
     memset(&g_sgs, 0, sizeof(g_sgs));
     g_sgs.prmodecont = 1u;
+    g_spu_busy_ticks = 1ULL; /* Boot heartbeat visible to PPU diagnostics */
+    spu_publish_status();
 
     for (;;) {
         spu_refresh_ppu_hdr();
@@ -636,12 +658,14 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
                 spu_refresh_ppu_hdr();
                 head = g_sh.in_head;
             }
-            if (head > fetched && (head - fetched) >= 4u) {
+            if ((uint32_t)(head - fetched) >= 4u) {
                 nxt_len = spu_kick_in_dma(nxt_slot, fetched, head - fetched, &nxt_off);
                 fetched += nxt_len;
             }
 
+            uint32_t tm0 = spu_read_decrementer();
             mfc_wait_tag(DMA_TAG_IN0 + cur_slot);
+            g_spu_wait_ticks += (uint64_t)(tm0 - spu_read_decrementer());
             ps2_vif1_feed(&g_vif1, (const uint32_t *)(g_in_buf[cur_slot] + cur_off), cur_len >> 2);
             g_consumed_in_tail += cur_len;
 
