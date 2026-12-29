@@ -3,35 +3,63 @@
 
 #include <stdint.h>
 
-/* Shared PPU (LP64) <-> SPE 1 (ILP32) control block for Tier 1 VIF1 + Binary VU1 offload.
- * SPE 1 pins all 16 KB VU1 Code Mem + 16 KB VU1 Data Mem permanently inside its 256 KB LS
- * (just like Sony's ps2_netemu SPU2!), pulls VIF1 packets from `in_ring_ea`, runs binary
- * VU1 microcode, and DMA-pushes XGKICK GIF packets into `out_gif_ea`. */
+/* Shared PPU (LP64) <-> SPE 1 (ILP32) control block for Tier 1 Async VIF1 +
+ * SPU-AOT VU1 + SPU-SIMD XGKICK offload.
+ *
+ * Cache-line ownership split (ZERO false clobbering!):
+ *   Bytes   0..95 : PPU-owned (SPE 1 reads via mfc_get, never writes)
+ *   Bytes  96..127: SPE 1-owned (SPE 1 publishes via 32-byte mfc_put, PPU reads) */
 
-#define PS2_VIF_RING_BYTES     (256u * 1024u)
-#define PS2_GIF_OUT_RING_BYTES (512u * 1024u)
+#define PS2_VIF_IN_RING_BYTES   (4u * 1024u * 1024u) /* 4 MB VIF1 input ring (power of 2) */
+#define PS2_VIF_OUT_RING_BYTES  (8u * 1024u * 1024u) /* 8 MB GS output ring (power of 2) */
+
+/* Output ring record types emitted by SPE 1 -> consumed by PPU/RSX */
+enum {
+    PS2_VIF_OUT_DIRECT_GIF = 1u, /* payload = param0 * 16 B raw LE GIF qwords */
+    PS2_VIF_OUT_DRAW_VERTS = 2u, /* payload = param0 * 32 B ps2_gs_vertex_t; param1 = prim_type */
+    PS2_VIF_OUT_IRQ        = 3u, /* VIF1 IRQ bit set */
+    PS2_VIF_OUT_WRAP       = 4u, /* Ring wrap marker: advance out_tail by `size` to offset 0 */
+    PS2_VIF_OUT_SET_PRIM   = 5u  /* Update gs->prim = param0, reset gs->vq_count = 0 */
+};
+
+typedef struct __attribute__((aligned(16))) ps2_vif_out_hdr {
+    uint32_t type;
+    uint32_t size;   /* Total record bytes including this 16 B header (multiple of 16) */
+    uint32_t param0;
+    uint32_t param1;
+} ps2_vif_out_hdr_t;
 
 typedef struct __attribute__((aligned(128))) ps2_vif_shared {
-    uint64_t in_ring_ea;        /* 128-byte aligned VIF1 input ring (< 4 GiB) */
-    uint64_t out_gif_ea;        /* 128-byte aligned XGKICK GIF output ring (< 4 GiB) */
-    uint32_t in_ring_size;
-    uint32_t out_gif_size;
+    /* ---- Bytes 0..95: PPU-owned (read-only on SPE 1) ---- */
+    uint64_t in_ring_ea;          /* 128-byte aligned VIF1 LE word ring (< 4 GiB) */
+    uint64_t out_ring_ea;         /* 128-byte aligned GS output record ring (< 4 GiB) */
+    uint32_t in_ring_size;        /* Power-of-2 bytes */
+    uint32_t out_ring_size;       /* Power-of-2 bytes */
 
-    volatile uint32_t in_head;  /* Written by PPU (bytes) */
-    volatile uint32_t in_tail;  /* Written by SPE 1 (bytes) */
-    volatile uint32_t out_head; /* Written by SPE 1 (bytes) */
-    volatile uint32_t out_tail; /* Written by PPU/SPE 2 (bytes) */
-
+    volatile uint32_t in_head;    /* Written by PPU (monotonic bytes, multiple of 4) */
+    volatile uint32_t out_tail;   /* Written by PPU (monotonic bytes, multiple of 16) */
     volatile uint32_t shutdown_req;
-    volatile uint32_t packets_done;
-    volatile uint32_t xgkicks_done;
-    volatile uint32_t vu1_insns_lo;
-    volatile uint32_t vu1_insns_hi;
-    uint32_t          _pad[15];
+    volatile uint32_t gs_sync_seq;/* Bumped by PPU after PATH3 updates gs_* below */
+
+    volatile uint32_t gs_prmodecont;
+    volatile uint32_t gs_fog;
+    volatile uint64_t gs_prim;
+    volatile uint64_t gs_prmode;
+    volatile uint64_t gs_xyoffset[2];
+    uint32_t          _ppu_pad[4];
+
+    /* ---- Bytes 96..127: SPE 1-owned (32 B, 16-byte aligned, read-only on PPU) ---- */
+    volatile uint32_t in_tail;        /* Written by SPE 1 (monotonic bytes) */
+    volatile uint32_t out_head;       /* Written by SPE 1 (monotonic bytes, multiple of 16) */
+    volatile uint32_t vif_mark;       /* Latest VIF1 MARK value */
+    volatile uint32_t xgkicks_done;   /* Total XGKICKs executed on SPE 1 */
+    volatile uint64_t vu1_insns;      /* Total VU1 instructions executed on SPE 1 */
+    volatile uint64_t spu_busy_ticks; /* SPU decrementer ticks spent active (79.8 MHz) */
 } ps2_vif_shared_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(ps2_vif_shared_t) == 128, "ps2_vif_shared_t must be exactly 128 bytes");
+_Static_assert(sizeof(ps2_vif_out_hdr_t) == 16, "ps2_vif_out_hdr_t must be 16 bytes");
+_Static_assert(sizeof(ps2_vif_shared_t) == 128, "ps2_vif_shared_t must be 128 bytes");
 #endif
 
 #endif /* PS2CELL_VIF_SHARED_H */

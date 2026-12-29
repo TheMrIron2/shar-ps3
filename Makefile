@@ -69,6 +69,7 @@ LIB_CORE_SRCS := \
 	libps2cell/src/mc/memcard.c \
 	libps2cell/src/spu/spu2_vag.c \
 	libps2cell/src/spu/spu2_host.c \
+	libps2cell/src/spu/vif_spu_host.c \
 	libps2cell/src/gfx/rsxcmd_verify.c \
 	libps2cell/src/gfx/gs_state_rsx.c \
 	libps2cell/src/gfx/dmac_vif.c \
@@ -142,11 +143,13 @@ $(PS3_DIR)/$(RECOMP_DIR)/recomp_vu1.o: $(RECOMP_DIR)/recomp_vu1.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) -mcpu=cell -mhard-float -ffunction-sections -fdata-sections $(RECOMP_VU1_CFLAGS) -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -c $< -o $@
 
-$(HOST_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(LIB_HDRS)
+RECOMP_HDRS       := libps2cell/include/ps2cell/recomp.h libps2cell/include/ps2cell/mem.h
+
+$(HOST_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(RECOMP_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(RECOMP_CFLAGS) -DPS2CELL_HOST=1 -c $< -o $@
 
-$(PS3_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(LIB_HDRS)
+$(PS3_DIR)/$(RECOMP_DIR)/%.o: $(RECOMP_DIR)/%.c $(RECOMP_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) -mcpu=cell -mhard-float -ffunction-sections -fdata-sections $(RECOMP_CFLAGS) -I$(PSL1GHT)/ppu/include -DPS2CELL_PS3=1 -c $< -o $@
 
@@ -154,8 +157,20 @@ recomp-host: $(HOST_OBJS) $(RECOMP_HOST_OBJS) src/recomp_main.c src/shar_radsoun
 	$(HOST_CC) $(HOST_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c src/shar_radsound_rpc.c $(HOST_OBJS) $(RECOMP_HOST_OBJS) -lpthread -lm -o $(HOST_DIR)/shar_recomp_host
 	@echo "=== Built PPC64 QEMU Recomp Host Binary: $(HOST_DIR)/shar_recomp_host (REV_MEM=$(REV_MEM)) ==="
 
-recomp-ps3: $(LIBPS2CELL_A) $(RECOMP_PS3_OBJS) src/recomp_main.c src/shar_radsound_rpc.c
-	$(PPU_CC) $(PPU_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c src/shar_radsound_rpc.c $(RECOMP_PS3_OBJS) $(LIBPS2CELL_A) $(PPU_LDFLAGS) $(PPU_LIBS) -o $(PS3_DIR)/shar_recomp.elf
+SHAR_VIF_SPU_ELF  := $(SPU_DIR)/shar_vif_vu1_spu.elf
+SHAR_VIF_SPU_OBJ  := $(PS3_DIR)/shar_vif_vu1_spu_elf.o
+
+$(SHAR_VIF_SPU_ELF): libps2cell/src/spu/vif_vu1_spu.c libps2cell/src/gfx/dmac_vif.c libps2cell/src/gfx/vu1_exec.c $(RECOMP_DIR)/recomp_vu1_spu.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(SPU_CC) $(SPU_CFLAGS) -DPS2_VU1_SPU_AOT_ONLY=1 -Wno-unused-label -Wno-unused-variable -Wno-unused-function -Wl,--gc-sections -s libps2cell/src/spu/vif_vu1_spu.c libps2cell/src/gfx/dmac_vif.c libps2cell/src/gfx/vu1_exec.c $(RECOMP_DIR)/recomp_vu1_spu.c -L$(PS3DEV)/spu/lib -lsputhread -lm -o $@
+	$(SPU_SIZE) $@
+
+$(SHAR_VIF_SPU_OBJ): $(SHAR_VIF_SPU_ELF)
+	@mkdir -p $(dir $@)
+	echo '.section .spu_image,"a"; .balign 128; .globl shar_vif_vu1_spu_elf; shar_vif_vu1_spu_elf: .incbin "$<"' | $(PPU_CC) -mcpu=cell -mhard-float -x assembler -c - -o $@
+
+recomp-ps3: $(LIBPS2CELL_A) $(RECOMP_PS3_OBJS) $(SHAR_VIF_SPU_OBJ) src/recomp_main.c src/shar_radsound_rpc.c
+	$(PPU_CC) $(PPU_CFLAGS) -I$(RECOMP_DIR) src/recomp_main.c src/shar_radsound_rpc.c $(RECOMP_PS3_OBJS) $(SHAR_VIF_SPU_OBJ) $(LIBPS2CELL_A) $(PPU_LDFLAGS) $(PPU_LIBS) -o $(PS3_DIR)/shar_recomp.elf
 	@! ppu-readelf -SW $(PS3_DIR)/shar_recomp.elf | grep -E ' \.(lib\.stub|data\.sceFStub|rodata\.sceFNID)\.' || \
 	  { echo "ERROR: stray PRX import sections outside import table!"; rm -f $(PS3_DIR)/shar_recomp.elf; exit 1; }
 	$(SPRXLINKER) $(PS3_DIR)/shar_recomp.elf
@@ -286,7 +301,7 @@ $(SPU2_PPU_OBJ): $(SPU2_ELF)
 	@mkdir -p $(dir $@)
 	echo '.section .spu_image,"a"; .balign 128; .globl spu2_spu_elf; spu2_spu_elf: .incbin "$<"' | $(PPU_CC) -mcpu=cell -mhard-float -x assembler -c - -o $@
 
-$(VIF_SPU_ELF): libps2cell/src/spu/vif_vu1_spu.c libps2cell/src/gfx/vu1_exec.c
+$(VIF_SPU_ELF): libps2cell/src/spu/vif_vu1_spu.c libps2cell/src/gfx/dmac_vif.c libps2cell/src/gfx/vu1_exec.c
 	@mkdir -p $(dir $@)
 	$(SPU_CC) $(SPU_CFLAGS) -Wl,--gc-sections -s $^ -L$(PS3DEV)/spu/lib -lsputhread -lm -o $@
 

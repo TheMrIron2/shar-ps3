@@ -155,6 +155,9 @@ static inline void vu_r_next(ps2_vu1_t *vu) {
 /* ---------------- Pre-Decoder (Runs Once on MPG Upload) ---------------- */
 
 static void vu_decode_one(ps2_vu1_t *vu, uint32_t idx) {
+#if defined(PS2_VU1_SPU_AOT_ONLY)
+    (void)vu; (void)idx;
+#else
     uint64_t insn = vu->code[idx];
     uint32_t lo   = (uint32_t)(insn & 0xFFFFFFFFu);
     uint32_t up   = (uint32_t)(insn >> 32);
@@ -362,6 +365,7 @@ static void vu_decode_one(ps2_vu1_t *vu, uint32_t idx) {
         }
     }
     d->flags = flags;
+#endif
 }
 
 /* ---------------- Generic AOT VU1 Microprogram Registry ---------------- */
@@ -540,6 +544,10 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
 }
 
 int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
+#if defined(PS2_VU1_SPU_AOT_ONLY)
+    (void)vu; (void)start_pc; (void)max_cycles;
+    return -1;
+#else
     if (!vu) return -1;
     if (vu->code_dirty) {
         vu->has_fs_read = 0u;
@@ -1318,4 +1326,5 @@ int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     vu->insns_executed = executed;
     vu_rtz_leave(rtz_saved);
     return -1;
+#endif
 }

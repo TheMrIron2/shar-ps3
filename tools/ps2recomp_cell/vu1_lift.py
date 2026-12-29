@@ -385,7 +385,7 @@ static inline float vu_fmsub_rtz(float a, float b, float acc) {
     __asm__ volatile("mtfsf 1, %0" :: "f"(saved) : "memory");
     return r;
 }
-#else
+#elif !defined(__SPU__)
 static inline float vu_fadd_rtz(float a, float b) {
     int s = fegetround(); fesetround(FE_TOWARDZERO);
     volatile float r = a + b;
@@ -408,7 +408,124 @@ static inline float vu_fmsub_rtz(float a, float b, float acc) {
 }
 #endif
 
-#if defined(__ALTIVEC__)
+#if defined(__SPU__)
+#include <spu_intrinsics.h>
+
+typedef vector float          vu_vf_t;
+typedef vector unsigned int   vu_vu_t;
+typedef vector signed int     vu_vs_t;
+typedef vector unsigned char  vu_vb_t;
+
+static const vu_vf_t k_vu_zero  = { 0.0f, 0.0f, 0.0f, 0.0f };
+static const vu_vf_t k_vu_neg0  = { -0.0f, -0.0f, -0.0f, -0.0f };
+static const vu_vf_t k_vu_one   = { 1.0f, 1.0f, 1.0f, 1.0f };
+static const vu_vf_t k_vu_half  = { 0.5f, 0.5f, 0.5f, 0.5f };
+static const vu_vf_t k_vu_maxf  = { 3.4e38f, 3.4e38f, 3.4e38f, 3.4e38f };
+static const vu_vf_t k_vu_nmaxf = { -3.4e38f, -3.4e38f, -3.4e38f, -3.4e38f };
+static const vu_vf_t k_vu_vf0   = { 0.0f, 0.0f, 0.0f, 1.0f };
+static const vu_vu_t k_vu_mask[16] = {
+    { 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u },
+    { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFFFFFFFu },
+    { 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0x00000000u },
+    { 0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
+    { 0x00000000u, 0xFFFFFFFFu, 0x00000000u, 0x00000000u },
+    { 0x00000000u, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu },
+    { 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u },
+    { 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu },
+    { 0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u },
+    { 0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0xFFFFFFFFu },
+    { 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0x00000000u },
+    { 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu },
+    { 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u },
+    { 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu },
+    { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u },
+    { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }
+};
+static const vu_vb_t k_vu_splat[4] = {
+    {  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3 },
+    {  4, 5, 6, 7,  4, 5, 6, 7,  4, 5, 6, 7,  4, 5, 6, 7 },
+    {  8, 9,10,11,  8, 9,10,11,  8, 9,10,11,  8, 9,10,11 },
+    { 12,13,14,15, 12,13,14,15, 12,13,14,15, 12,13,14,15 }
+};
+static const vu_vb_t k_perm_yzxw = { 4,5,6,7, 8,9,10,11, 0,1,2,3, 12,13,14,15 };
+static const vu_vb_t k_perm_zxyw = { 8,9,10,11, 0,1,2,3, 4,5,6,7, 12,13,14,15 };
+static const vu_vb_t k_perm_yzwx = { 4,5,6,7, 8,9,10,11, 12,13,14,15, 0,1,2,3 };
+
+static inline vu_vf_t  vu_splat_f(float x) { return spu_splats(x); }
+static inline vu_vf_t  vu_splat_u(uint32_t u) { return (vu_vf_t)spu_splats(u); }
+static inline float    vu_get_f(vu_vf_t v, int l) { return spu_extract(v, l); }
+static inline uint32_t vu_get_u(vu_vf_t v, int l) { return spu_extract((vu_vu_t)v, l); }
+static inline vu_vf_t  vu_load_mem(const float *p) { return *(const vu_vf_t *)p; }
+static inline void     vu_store_mem(float *p, vu_vf_t v) { *(vu_vf_t *)p = v; }
+
+#define VU_SEL(oldv, newv, dest)  spu_sel((oldv), (newv), k_vu_mask[(dest)])
+#define VU_ADD(a, b)              spu_add((a), (b))
+#define VU_SUB(a, b)              spu_sub((a), (b))
+#define VU_MUL(a, b)              spu_mul((a), (b))
+#define VU_MADD(a, b, acc)        spu_madd((a), (b), (acc))
+#define VU_MSUB(a, b, acc)        spu_nmsub((a), (b), (acc))
+/* Cell SPU single-precision FPU is natively Round-Toward-Zero (matches PS2 VU1 silicon!). */
+#define VU_ADD_RTZ(a, b)          spu_add((a), (b))
+#define VU_SUB_RTZ(a, b)          spu_sub((a), (b))
+#define VU_MADD_RTZ(a, b, acc)    spu_madd((a), (b), (acc))
+#define VU_MSUB_RTZ(a, b, acc)    spu_nmsub((a), (b), (acc))
+#define VU_MAX(a, b)              spu_sel((b), (a), spu_cmpgt((a), (b)))
+#define VU_MIN(a, b)              spu_sel((a), (b), spu_cmpgt((a), (b)))
+#define VU_ABS(a)                 spu_andc((a), k_vu_neg0)
+#define VU_SPLAT_LANE(v, l)       spu_shuffle((v), (v), k_vu_splat[(l)])
+#define VU_FTOI(a, sh)            ((vu_vf_t)spu_convts((a), (sh)))
+#define VU_ITOF(a, sh)            spu_convtf((vu_vs_t)(a), (sh))
+#define VU_OPMULA(a, b)           spu_mul(spu_shuffle((a), (a), k_perm_yzxw), spu_shuffle((b), (b), k_perm_zxyw))
+#define VU_OPMSUB(a, b, acc)      spu_nmsub(spu_shuffle((a), (a), k_perm_yzxw), spu_shuffle((b), (b), k_perm_zxyw), (acc))
+#define VU_MR32(a)                spu_shuffle((a), (a), k_perm_yzwx)
+
+static inline vu_vf_t vu_div_splat(vu_vf_t ns, vu_vf_t ds) {
+    vu_vf_t r0  = spu_re(ds);
+    vu_vf_t err = spu_nmsub(ds, r0, k_vu_one);
+    vu_vf_t r1  = spu_madd(err, r0, r0);
+    vu_vf_t q   = spu_mul(ns, r1);
+    vu_vf_t sat = spu_sel(k_vu_maxf, k_vu_nmaxf, spu_cmpgt(k_vu_zero, ns));
+    return spu_sel(q, sat, spu_cmpeq(ds, k_vu_zero));
+}
+static inline vu_vf_t vu_sqrt_splat(vu_vf_t ds) {
+    vu_vf_t ad  = spu_andc(ds, k_vu_neg0);
+    vu_vf_t y0  = spu_rsqrte(ad);
+    vu_vf_t y02 = spu_mul(y0, y0);
+    vu_vf_t err = spu_nmsub(ad, y02, k_vu_one);
+    vu_vf_t y1  = spu_madd(spu_mul(y0, k_vu_half), err, y0);
+    vu_vf_t q   = spu_mul(ad, y1);
+    return spu_sel(q, k_vu_zero, spu_cmpeq(ad, k_vu_zero));
+}
+static inline vu_vf_t vu_rsqrt_splat(vu_vf_t ns, vu_vf_t ds) {
+    vu_vf_t ad  = spu_andc(ds, k_vu_neg0);
+    vu_vf_t y0  = spu_rsqrte(ad);
+    vu_vf_t y02 = spu_mul(y0, y0);
+    vu_vf_t err = spu_nmsub(ad, y02, k_vu_one);
+    vu_vf_t y1  = spu_madd(spu_mul(y0, k_vu_half), err, y0);
+    vu_vf_t q   = spu_mul(ns, y1);
+    return spu_sel(q, k_vu_maxf, spu_cmpeq(ad, k_vu_zero));
+}
+
+static inline uint32_t vu_clip_step(vu_vf_t vfs, vu_vf_t vft, uint32_t prev) {
+    vu_vf_t aw  = spu_andc(spu_shuffle(vft, vft, k_vu_splat[3]), k_vu_neg0);
+    vu_vf_t naw = spu_or(aw, k_vu_neg0);
+    uint32_t gt = spu_extract(spu_gather(spu_cmpgt(vfs, aw)), 0);
+    uint32_t lt = spu_extract(spu_gather(spu_cmpgt(naw, vfs)), 0);
+    uint32_t c  = ((gt >> 3) & 1u)       | (((lt >> 3) & 1u) << 1) |
+                  (((gt >> 2) & 1u) << 2) | (((lt >> 2) & 1u) << 3) |
+                  (((gt >> 1) & 1u) << 4) | (((lt >> 1) & 1u) << 5);
+    return ((prev << 6) | c) & 0x00FFFFFFu;
+}
+
+static inline uint16_t vu_calc_mac(vu_vf_t v, uint8_t mask, uint16_t *status_flags) {
+    uint32_t z = spu_extract(spu_gather(spu_cmpeq(v, k_vu_zero)), 0) & (uint32_t)mask;
+    uint32_t s = spu_extract(spu_gather(spu_cmpgt(k_vu_zero, v)), 0) & (uint32_t)mask;
+    if (z) *status_flags |= 0x0041u;
+    if (s) *status_flags |= 0x0082u;
+    return (uint16_t)(z | (s << 4));
+}
+
+#elif defined(__ALTIVEC__)
 #include <altivec.h>
 #undef vector
 #undef pixel
@@ -1788,16 +1905,17 @@ def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
     return "\n".join(out)
 
 
-def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str:
-    """Lift a 2048-instruction binary VU1 microprogram into an optimized VMX128 C function
-    with Tarjan-SCC hot-loop outlining for zero-spill Cell PPU execution."""
+def lift_vu1_program(code_hash: int, insns: List[int], active_count: int, for_spu: bool = False) -> str:
+    """Lift a 2048-instruction binary VU1 microprogram into an optimized VMX128 / SPU C function.
+    On PPU (32 vector regs), Tarjan-SCC hot-loop outlining prevents VMX spills;
+    on Cell SPU (128 vector regs), the entire VU1 register file fits natively with zero outlining!"""
     dec = [decode_insn(i, insns[i]) for i in range(PS2_VU1_CODE_INSNS)]
     has_fs = any(d["reads_fs"] for d in dec[:active_count])
     labels, q_in_map = analyze_cfg_and_q(dec, active_count)
     sorted_labels = sorted(labels)
     any_dyn_q = any(q_in_map[lbl][0] is None for lbl in sorted_labels)
 
-    loops = find_outlineable_loops(dec, active_count, labels, q_in_map) if active_count >= 256 else {}
+    loops = find_outlineable_loops(dec, active_count, labels, q_in_map) if (active_count >= 256 and not for_spu) else {}
     outlined_blocks: Set[int] = set()
     block_to_loop: Dict[int, int] = {}
     for hdr, lp in loops.items():
@@ -2043,12 +2161,13 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     out.append("    return -1;")
     out.append("")
     out.append("L_fallback:")
-    out.append("    { static uint32_t s_fb_seen[16]; static uint32_t s_fb_cnt = 0u; "
-               "uint32_t _key = ((uint32_t)start_pc << 16) | (uint32_t)pc; int _dup = 0; "
-               "for (uint32_t _k = 0; _k < s_fb_cnt; ++_k) if (s_fb_seen[_k] == _key) { _dup = 1; break; } "
-               "if (!_dup && s_fb_cnt < 16u) { s_fb_seen[s_fb_cnt++] = _key; "
-               "ps2cell_log(\"ps2_vu1_aot: FALLBACK #%u hash=0x%016llx pc=0x%03x start_pc=0x%03x q_delay=%u\\n\", "
-               "s_fb_cnt, (unsigned long long)vu->code_hash, (unsigned)pc, (unsigned)start_pc, (unsigned)q_delay); } }")
+    if not for_spu:
+        out.append("    { static uint32_t s_fb_seen[16]; static uint32_t s_fb_cnt = 0u; "
+                   "uint32_t _key = ((uint32_t)start_pc << 16) | (uint32_t)pc; int _dup = 0; "
+                   "for (uint32_t _k = 0; _k < s_fb_cnt; ++_k) if (s_fb_seen[_k] == _key) { _dup = 1; break; } "
+                   "if (!_dup && s_fb_cnt < 16u) { s_fb_seen[s_fb_cnt++] = _key; "
+                   "ps2cell_log(\"ps2_vu1_aot: FALLBACK #%u hash=0x%016llx pc=0x%03x start_pc=0x%03x q_delay=%u\\n\", "
+                   "s_fb_cnt, (unsigned long long)vu->code_hash, (unsigned)pc, (unsigned)start_pc, (unsigned)q_delay); } }")
     out.append("    if (mac_dirty) mac_flags = vu_calc_mac(mac_v, mac_mask, &status_flags);")
     for r in range(1, 32):
         out.append(f"    vu_store_mem(vu->vf[{r}].f, vf{r});")
@@ -2064,14 +2183,15 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int) -> str
     return "\n".join(out)
 
 
-def generate_vu1_c(elf_bytes: bytes, out_c_path: str) -> int:
-    """Scan ELF for binary VU1 MPG microprograms and emit out_c_path."""
+def generate_vu1_c(elf_bytes: bytes, out_c_path: str, for_spu: bool = False) -> int:
+    """Scan ELF for binary VU1 MPG microprograms and emit out_c_path (PPU or SPU)."""
     progs = find_vu1_microprograms(elf_bytes)
     parts: List[str] = [VU1_PREAMBLE, ""]
     for h, code, active in progs:
-        parts.append(lift_vu1_program(h, code, active))
+        parts.append(lift_vu1_program(h, code, active, for_spu=for_spu))
         parts.append("")
-    parts.append("void ps2_recomp_register_vu1_aot(void) {")
+    reg_fn = "ps2_spu_vu1_register_aot" if for_spu else "ps2_recomp_register_vu1_aot"
+    parts.append(f"void {reg_fn}(void) {{")
     for h, _, _ in progs:
         parts.append(f"    ps2_vu1_register_aot(0x{h:016x}ULL, ps2_vu1_aot_{h:016x});")
     parts.append("}")
@@ -2081,17 +2201,19 @@ def generate_vu1_c(elf_bytes: bytes, out_c_path: str) -> int:
     with open(out_c_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(parts))
 
-    print(f"vu1_lift: auto-discovered & lifted {len(progs)} VU1 microprogram(s) -> {out_c_path}")
+    target = "SPU-AOT" if for_spu else "PPU-AOT"
+    print(f"vu1_lift: auto-discovered & lifted {len(progs)} VU1 microprogram(s) [{target}] -> {out_c_path}")
     for h, _, active in progs:
         print(f"  VU1 hash=0x{h:016x} ({active} insns)")
     return len(progs)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Clean-room generic PS2 binary VU1 -> VMX128 C lifter")
+    ap = argparse.ArgumentParser(description="Clean-room generic PS2 binary VU1 -> VMX128/SPU C lifter")
     ap.add_argument("--elf", help="Path to PS2 ELF32 (or filename inside --iso)")
     ap.add_argument("--iso", help="Optional PS2 ISO9660 path")
     ap.add_argument("--out", required=True, help="Output C file path (gitignored)")
+    ap.add_argument("--spu", action="store_true", help="Emit Cell SPU 128-register AOT variant")
     args = ap.parse_args()
 
     if args.iso:
@@ -2104,7 +2226,7 @@ def main() -> int:
     else:
         ap.error("Specify --elf or --iso")
 
-    generate_vu1_c(data, args.out)
+    generate_vu1_c(data, args.out, for_spu=args.spu)
     return 0
 
 

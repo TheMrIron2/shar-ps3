@@ -934,6 +934,27 @@ int ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords) {
     return r;
 }
 
+void ps2_gs_submit_spu_verts(ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
+                             uint32_t count, uint8_t prim_type) {
+    if (!gs || !verts || count == 0u) return;
+    gs->verts_kicked += count;
+    gs->prims_drawn  += count / 3u;
+    if (gs->batch_count > 0u && gs->batch_prim != prim_type) {
+        ps2_gs_flush_batch(gs);
+    }
+    if (count >= PS2_GS_BATCH_MAX_VERTS) {
+        if (gs->batch_count > 0u) ps2_gs_flush_batch(gs);
+        if (gs->draw_cb) gs->draw_cb(gs, verts, count, prim_type, gs->draw_user);
+        return;
+    }
+    if (gs->batch_count + count > PS2_GS_BATCH_MAX_VERTS) {
+        ps2_gs_flush_batch(gs);
+    }
+    gs->batch_prim = prim_type;
+    memcpy(&gs->batch[gs->batch_count], verts, (size_t)count * sizeof(ps2_gs_vertex_t));
+    gs->batch_count += count;
+}
+
 int ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user) {
     if (!gs) return -1;
     memset(gs, 0, sizeof(*gs));

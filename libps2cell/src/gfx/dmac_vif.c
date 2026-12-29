@@ -6,9 +6,14 @@
 
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/mem.h"
+#if !defined(__SPU__)
 #include "ps2cell/ps2cell.h"
 #include "sce/eekernel.h"
 #include "sce/libdma.h"
+#else
+extern void spu_vif_direct_gif(const void *qwords_le, uint32_t qwc);
+extern void spu_vif_raise_irq(void);
+#endif
 
 #include <string.h>
 
@@ -415,6 +420,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
     }
 
     g_prof_vif_slow_cnt++;
+#if !defined(__SPU__)
     {
         static uint32_t s_slow_logs = 0u;
         if (s_slow_logs < 8u) {
@@ -423,6 +429,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                         s_slow_logs, cmd, vn, vl, (int)use_mask, vif->mode, wl, cl, num, vif->mask);
         }
     }
+#endif
     uint32_t saved_mask = vif->mask;
     if (!use_mask) {
         vif->mask = 0u;
@@ -495,10 +502,14 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
 
 static uint32_t vif1_unpack(ps2_vif1_t *vif, uint32_t vifcode,
                             const uint32_t *payload_le, uint32_t avail_words) {
+#if !defined(__SPU__)
     uint64_t t0 = ps2cell_time_us();
     uint32_t r = vif1_unpack_impl(vif, vifcode, payload_le, avail_words);
     g_prof_vif_unpack_us += (ps2cell_time_us() - t0);
     return r;
+#else
+    return vif1_unpack_impl(vif, vifcode, payload_le, avail_words);
+#endif
 }
 
 uint64_t g_prof_vu1_us = 0ULL;
@@ -514,9 +525,13 @@ static void vif1_swap_buffers_and_run(ps2_vif1_t *vif, uint16_t start_pc, bool c
         vif->vu1->top  = vif->top;
         vif->vu1->itop = vif->itop;
         uint16_t pc = cont ? vif->vu1->pc : start_pc;
+#if !defined(__SPU__)
         uint64_t tv0 = ps2cell_time_us();
         ps2_vu1_run(vif->vu1, pc, 200000u);
         g_prof_vu1_us += (ps2cell_time_us() - tv0);
+#else
+        ps2_vu1_run(vif->vu1, pc, 200000u);
+#endif
     }
 }
 
@@ -561,14 +576,22 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
                         rem--;
                     }
                     if (vif->stream_pos == 4u) {
+#if defined(__SPU__)
+                        spu_vif_direct_gif(vif->stream_buf, 1u);
+#else
                         if (vif->gs) ps2_gs_feed_gif(vif->gs, vif->stream_buf, 1u);
+#endif
                         vif->direct_qwords++;
                         vif->stream_pos = 0u;
                     }
                 }
                 uint32_t bulk_qws = rem >> 2;
                 if (bulk_qws > 0u) {
+#if defined(__SPU__)
+                    spu_vif_direct_gif(&words_le[i], bulk_qws);
+#else
                     if (vif->gs) ps2_gs_feed_gif(vif->gs, &words_le[i], bulk_qws);
+#endif
                     vif->direct_qwords += bulk_qws;
                     i   += bulk_qws << 2;
                     rem -= bulk_qws << 2;
@@ -649,7 +672,13 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
                 vif->stream_rem_words = need;
                 vif->stream_pos       = 0u;
             }
-            if (irq) ps2cell_intc_raise(INTC_VIF1);
+            if (irq) {
+#if defined(__SPU__)
+                spu_vif_raise_irq();
+#else
+                ps2cell_intc_raise(INTC_VIF1);
+#endif
+            }
             continue;
         }
 
@@ -736,8 +765,12 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
                 uint32_t qwc = (imm == 0u) ? 65536u : imm;
                 uint32_t words = qwc * 4u;
                 if (words <= word_count - i) {
-                    if (vif->gs && qwc > 0u) {
-                        ps2_gs_feed_gif(vif->gs, words_le + i, qwc);
+                    if (qwc > 0u) {
+#if defined(__SPU__)
+                        spu_vif_direct_gif(words_le + i, qwc);
+#else
+                        if (vif->gs) ps2_gs_feed_gif(vif->gs, words_le + i, qwc);
+#endif
                     }
                     vif->direct_qwords += qwc;
                     i += words;
@@ -752,6 +785,9 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
                 break;
         }
         if (irq) {
+#if defined(__SPU__)
+            spu_vif_raise_irq();
+#else
 #ifdef PS2CELL_GFX_TRACE
             static uint32_t vif_irq_log = 0;
             if (vif_irq_log < 15u) {
@@ -760,11 +796,13 @@ int ps2_vif1_feed(ps2_vif1_t *vif, const uint32_t *words_le, uint32_t word_count
             }
 #endif
             ps2cell_intc_raise(INTC_VIF1);
+#endif
         }
     }
     return 0;
 }
 
+#if !defined(__SPU__)
 /* ---------------- EE DMAC Source-Chain Walker ---------------- */
 
 static int dmac_dispatch_payload(int channel, const void *data_le, uint32_t qwc) {
@@ -904,3 +942,4 @@ int sceDmaSync(sceDmaChan *d, int mode, int timeout) {
     (void)d; (void)mode; (void)timeout;
     return 0;
 }
+#endif /* !defined(__SPU__) */

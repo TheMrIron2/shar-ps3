@@ -18,6 +18,9 @@
 #include "recomp_decls.h"
 
 extern void shar_radsound_rpc_register(void);
+#if defined(PS2CELL_PS3)
+extern const uint8_t shar_vif_vu1_spu_elf[];
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +102,9 @@ int main(int argc, char **argv) {
     ps2cell_rsx_init(0u, 0u);
     ps2cell_rsx_attach_gs(ps2cell_get_gs());
     ps2cell_rsx_begin_frame(0xFF000000u);
+#if defined(PS2CELL_PS3)
+    ps2cell_vif_spu_init(shar_vif_vu1_spu_elf);
+#endif
 
     if (ps2cell_recomp_init(PS2_RECOMP_TEXT_BASE, PS2_RECOMP_TEXT_SIZE) != 0) {
         ps2cell_log("recomp_main: failed to init Tier 1B dispatch table\n");
@@ -163,6 +169,7 @@ int main(int argc, char **argv) {
                 (unsigned long long)cpu.indirect_calls);
 
     ps2cell_recomp_shutdown();
+    ps2cell_vif_spu_shutdown();
     ps2cell_rsx_shutdown();
     ps2cell_gfx_shutdown();
     ps2cell_spu2_shutdown();

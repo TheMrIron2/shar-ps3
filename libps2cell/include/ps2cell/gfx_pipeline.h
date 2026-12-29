@@ -75,8 +75,10 @@ typedef union ps2_vu1_qword {
 struct ps2_vu1 {
     /* 16 KB VU1 Code Memory (2,048 little-endian 64-bit upper|lower pairs) */
     uint64_t code[PS2_VU1_CODE_INSNS] __attribute__((aligned(16)));
+#if !defined(PS2_VU1_SPU_AOT_ONLY)
     /* 32 KB Pre-decoded VU1 instruction cache (populated on MPG / MMIO code upload) */
     ps2_vu1_dec_t dec[PS2_VU1_CODE_INSNS] __attribute__((aligned(16)));
+#endif
     /* 16 KB VU1 Data Memory (1,024 128-bit quadwords, host-endian floats/u32s) */
     ps2_vu1_qword_t data[PS2_VU1_DATA_QWORDS] __attribute__((aligned(16)));
 
@@ -250,6 +252,21 @@ int  ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user);
 void ps2_gs_shutdown(ps2_gs_t *gs);
 int  ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords);
 void ps2_gs_flush_batch(ps2_gs_t *gs);
+void ps2_gs_submit_spu_verts(ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
+                             uint32_t count, uint8_t prim_type);
+
+/* Async SPE 1 VIF1 + SPU-AOT VU1 + SPU-SIMD XGKICK Offload Engine (no-op on host) */
+int      ps2cell_vif_spu_init(const void *spu_elf_image);
+void     ps2cell_vif_spu_shutdown(void);
+int      ps2cell_vif_spu_active(void);
+void     ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count);
+uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig);
+void     ps2cell_vif_spu_commit_in(uint32_t bytes);
+void     ps2cell_vif_spu_drain_available(void);
+void     ps2cell_vif_spu_sync(void);
+void     ps2cell_vif_spu_sync_gs_state(const ps2_gs_t *gs);
+uint32_t ps2cell_vif_spu_get_mark(void);
+void     ps2cell_vif_spu_get_stats(uint64_t *vu1_insns, uint32_t *xgkicks, uint64_t *spu_busy_us);
 
 /* Exact PS2 GS VRAM Swizzle & CSM1 CLUT Texture Decoders */
 uint32_t ps2_gs_addr_psmct32(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw);

@@ -1655,9 +1655,10 @@ def main() -> int:
                 cf.write(emit_function_c(irs[st], may_read, may_write))
                 cf.write("\n\n")
 
-    # Auto-discover & lift embedded binary VU1 microprograms (MPG bundles) -> VMX128 C
+    # Auto-discover & lift embedded binary VU1 microprograms (MPG bundles) -> PPU VMX128 + Cell SPU AOT C
     from vu1_lift import generate_vu1_c
-    generate_vu1_c(data, os.path.join(args.out, "recomp_vu1.c"))
+    generate_vu1_c(data, os.path.join(args.out, "recomp_vu1.c"), for_spu=False)
+    generate_vu1_c(data, os.path.join(args.out, "recomp_vu1_spu.c"), for_spu=True)
 
     # Emit registration table
     with open(os.path.join(args.out, "recomp_table.c"), "w", encoding="utf-8", newline="\n") as tf:

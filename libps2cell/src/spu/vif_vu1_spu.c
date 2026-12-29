@@ -1,7 +1,16 @@
-/* SPE 1 — Dedicated Tier 1 PS2 VIF1 + Binary VU1 Microcode Executor.
- * Permanently pins all 16 KB VU1 Code Mem + 16 KB VU1 Data Mem inside SPE 1's
- * 256 KB Local Store (zero XDR latency during VU1 execution!), compiles directly
- * against libps2cell's clean-room vu1_exec.c via spu-gcc! */
+/* SPE 1 — Dedicated Tier 1 Async VIF1 + SPU-AOT VU1 + SPU-SIMD XGKICK Engine.
+ *
+ * Clean-room, game-agnostic Cell SPE processor:
+ *   - Permanently pins VU1 16 KB Code Mem + 16 KB Data Mem in 6-cycle Local Store.
+ *   - Double-buffers VIF1 LE input chunks (2 x 8 KB) via async MFC DMA while
+ *     running full PS2 VIF1 command/UNPACK parsing (shared dmac_vif.c) +
+ *     128-register SPU-AOT VU1 microcode.
+ *   - Packs 3-register STQ+RGBAQ+XYZ(F)2 XGKICK geometry into ready-to-draw
+ *     32-byte ps2_gs_vertex_t batches using pure SPU SIMD (spu_convtf/spu_shuffle)
+ *     and streams them to XDR via double-buffered async MFC DMA (2 x 16 KB).
+ *   - Games optionally link an auto-lifted SPU-AOT VU1 object defining the
+ *     strong symbol ps2_spu_vu1_register_aot(); libps2cell itself stays 100%
+ *     game-agnostic via a weak default stub. */
 
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/mem.h"
@@ -10,139 +19,642 @@
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
 #include <sys/spu_thread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#define DMA_TAG_CTRL 0u
-#define DMA_TAG_IN   1u
-#define DMA_TAG_OUT  2u
-#define VIF_CHUNK_BYTES 4096u
+#define DMA_TAG_IN0   0u
+#define DMA_TAG_IN1   1u
+#define DMA_TAG_OUT0  2u
+#define DMA_TAG_OUT1  3u
+#define DMA_TAG_CTRL  4u
 
+#define SPU_TICKS_PER_US  80u
+#define IN_CHUNK_BYTES    8192u
+#define OUT_BUF_BYTES     16384u
+#define OUT_MAX_VERTS     504u  /* 504 * 32 + 16 = 16144 <= 16384, divisible by 3 */
+#define OUT_MAX_GIF_QWS   1023u /* 1023 * 16 + 16 = 16384 */
+
+_Static_assert(sizeof(ps2_gs_vertex_t) == 32u, "ps2_gs_vertex_t must be 32 B");
+_Static_assert(offsetof(ps2_vif_shared_t, in_tail) == 96u, "SPE-owned tail must sit at +96");
+
+/* Weak hook overridden by game-specific SPU-AOT VU1 objects (e.g. recomp_vu1_spu.o) */
+__attribute__((weak)) void ps2_spu_vu1_register_aot(void) {}
+
+static uint64_t         g_shared_ea = 0ULL;
 static ps2_vif_shared_t g_sh __attribute__((aligned(128)));
 static ps2_vu1_t        g_vu1 __attribute__((aligned(128)));
-static uint8_t          g_in_buf[VIF_CHUNK_BYTES] __attribute__((aligned(128)));
-static uint8_t          g_gif_out_buf[16384u] __attribute__((aligned(128)));
+static ps2_vif1_t       g_vif1 __attribute__((aligned(128)));
 
-static void mfc_wait_tag(uint32_t tag) {
+/* Double-buffered 128-byte-aligned input & output DMA buffers in Local Store */
+static uint8_t g_in_buf[2][IN_CHUNK_BYTES + 32u] __attribute__((aligned(128)));
+static uint8_t g_out_buf[2][OUT_BUF_BYTES]       __attribute__((aligned(128)));
+static ps2_vif_out_hdr_t g_wrap_hdr              __attribute__((aligned(16)));
+
+static uint32_t g_out_slot          = 0u;
+static uint32_t g_out_pos           = 0u;
+static uint32_t g_out_inflight_mask = 0u;
+static uint32_t g_out_slot_end[2]   = { 0u, 0u };
+static uint32_t g_local_out_head    = 0u;
+static uint32_t g_published_out_head= 0u;
+static uint32_t g_consumed_in_tail  = 0u;
+static uint32_t g_last_gs_sync_seq  = 0u;
+static uint32_t g_xgkicks_done      = 0u;
+static uint64_t g_spu_busy_ticks    = 0ULL;
+
+/* Minimal GS state shadow on SPE 1 (kept synced with PATH2 DIRECT & PATH3) */
+typedef struct spu_gs_shadow {
+    uint64_t prim;
+    uint64_t prmode;
+    uint64_t xyoffset[2];
+    uint32_t prmodecont;
+    uint8_t  fog;
+    uint8_t  snoop_active;
+    uint8_t  snoop_flg;
+    uint8_t  snoop_nreg;
+    uint8_t  snoop_reg_idx;
+    uint32_t snoop_loop_rem;
+    uint64_t snoop_regs;
+    vector unsigned char vq_lo[3];
+    vector unsigned char vq_hi[3];
+    uint32_t vq_count;
+} spu_gs_shadow_t;
+
+static spu_gs_shadow_t g_sgs __attribute__((aligned(16)));
+
+static inline void mfc_wait_tag(uint32_t tag) {
     mfc_write_tag_mask(1u << tag);
     mfc_read_tag_status_all();
 }
 
+static inline void spu_wait_ticks(uint32_t ticks) {
+    uint32_t start = spu_read_decrementer();
+    while ((start - spu_read_decrementer()) < ticks) {
+        /* Low-bus-traffic local decrementer spin */
+    }
+}
+
+static void spu_refresh_ppu_hdr(void) {
+    /* Read ONLY PPU-owned bytes 0..95 so we never overwrite local SPE counters */
+    mfc_get(&g_sh, g_shared_ea, 96u, DMA_TAG_CTRL, 0, 0);
+    mfc_wait_tag(DMA_TAG_CTRL);
+}
+
+static void spu_publish_status(void) {
+    g_sh.in_tail        = g_consumed_in_tail;
+    g_sh.out_head       = g_published_out_head;
+    g_sh.vif_mark       = g_vif1.mark;
+    g_sh.xgkicks_done   = g_xgkicks_done;
+    g_sh.vu1_insns      = g_vu1.insns_executed;
+    g_sh.spu_busy_ticks = g_spu_busy_ticks;
+    /* Write ONLY SPE-owned 32 bytes at offset +96 (16-byte aligned!) */
+    mfc_put((uint8_t *)&g_sh + 96u, g_shared_ea + 96ULL, 32u, DMA_TAG_CTRL, 0, 0);
+    mfc_wait_tag(DMA_TAG_CTRL);
+}
+
+static void spu_out_complete_other(uint32_t slot) {
+    if (g_out_inflight_mask & (1u << slot)) {
+        mfc_wait_tag(DMA_TAG_OUT0 + slot);
+        g_out_inflight_mask &= ~(1u << slot);
+        g_published_out_head = g_out_slot_end[slot];
+    }
+}
+
+static void spu_out_flush(int publish_now) {
+    if (g_out_pos == 0u) {
+        if (publish_now) {
+            spu_out_complete_other(0u);
+            spu_out_complete_other(1u);
+            spu_publish_status();
+        }
+        return;
+    }
+
+    uint32_t cur   = g_out_slot;
+    uint32_t other = cur ^ 1u;
+    uint32_t osize = g_sh.out_ring_size;
+    uint32_t omask = osize - 1u;
+
+    /* Complete prior in-flight buffer first -> preserves strict FIFO out_head ordering
+     * while overlapping XDR DMA of `other` with SPE filling `cur`! */
+    if (g_out_inflight_mask & (1u << other)) {
+        spu_out_complete_other(other);
+        spu_publish_status();
+    }
+
+    uint32_t ring_ofs = g_local_out_head & omask;
+    if (ring_ofs + g_out_pos > osize) {
+        uint32_t wrap_sz = osize - ring_ofs;
+        /* Ensure room for wrap marker */
+        while ((g_local_out_head + wrap_sz - g_sh.out_tail) > (osize - 64u)) {
+            spu_publish_status();
+            spu_wait_ticks(4u * SPU_TICKS_PER_US);
+            spu_refresh_ppu_hdr();
+            if (g_sh.shutdown_req) return;
+        }
+        g_wrap_hdr.type   = PS2_VIF_OUT_WRAP;
+        g_wrap_hdr.size   = wrap_sz;
+        g_wrap_hdr.param0 = 0u;
+        g_wrap_hdr.param1 = 0u;
+        mfc_put(&g_wrap_hdr, g_sh.out_ring_ea + ring_ofs, 16u, DMA_TAG_CTRL, 0, 0);
+        mfc_wait_tag(DMA_TAG_CTRL);
+        g_local_out_head += wrap_sz;
+        ring_ofs = 0u;
+    }
+
+    /* Wait if output ring is nearly full (PPU drains out_tail concurrently) */
+    while ((g_local_out_head + g_out_pos - g_sh.out_tail) > (osize - 128u)) {
+        spu_publish_status();
+        spu_wait_ticks(4u * SPU_TICKS_PER_US);
+        spu_refresh_ppu_hdr();
+        if (g_sh.shutdown_req) return;
+    }
+
+    mfc_put(g_out_buf[cur], g_sh.out_ring_ea + ring_ofs, g_out_pos, DMA_TAG_OUT0 + cur, 0, 0);
+    g_local_out_head += g_out_pos;
+    g_out_slot_end[cur] = g_local_out_head;
+    g_out_inflight_mask |= (1u << cur);
+
+    g_out_slot = other;
+    g_out_pos  = 0u;
+
+    if (publish_now) {
+        spu_out_complete_other(cur);
+        spu_publish_status();
+    }
+}
+
+static uint8_t *spu_out_alloc(uint32_t bytes) {
+    if (g_out_pos + bytes > OUT_BUF_BYTES) {
+        spu_out_flush(0);
+    }
+    uint8_t *p = &g_out_buf[g_out_slot][g_out_pos];
+    g_out_pos += bytes;
+    return p;
+}
+
+static void spu_out_emit_set_prim(uint64_t prim) {
+    ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)spu_out_alloc(16u);
+    h->type   = PS2_VIF_OUT_SET_PRIM;
+    h->size   = 16u;
+    h->param0 = (uint32_t)(prim & 0xFFFFFFFFu);
+    h->param1 = (uint32_t)(prim >> 32);
+}
+
+void spu_vif_raise_irq(void) {
+    ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)spu_out_alloc(16u);
+    h->type   = PS2_VIF_OUT_IRQ;
+    h->size   = 16u;
+    h->param0 = 0u;
+    h->param1 = 0u;
+}
+
+/* ---------------- Lightweight GS Register Shadow Snooping ---------------- */
+
+static inline void spu_sgs_write_reg(uint8_t reg, uint64_t val) {
+    switch (reg) {
+        case 0x00u: g_sgs.prim        = val; g_sgs.vq_count = 0u; break;
+        case 0x0Au: g_sgs.fog         = (uint8_t)((val >> 56) & 0xFFu); break;
+        case 0x18u: g_sgs.xyoffset[0] = val; break;
+        case 0x19u: g_sgs.xyoffset[1] = val; break;
+        case 0x1Au: g_sgs.prmodecont  = (uint32_t)(val & 1u); break;
+        case 0x1Bu: g_sgs.prmode      = val; break;
+        default: break;
+    }
+}
+
+static void spu_sgs_snoop_le_gif(const uint8_t *p, uint32_t qwc) {
+    uint32_t q = 0u;
+    while (q < qwc) {
+        if (!g_sgs.snoop_active) {
+            uint64_t tag_lo = ps2_rd_le64(p + q * 16u);
+            uint64_t tag_hi = ps2_rd_le64(p + q * 16u + 8u);
+            q++;
+            uint32_t nloop = (uint32_t)(tag_lo & 0x7FFFu);
+            uint32_t pre   = (uint32_t)((tag_lo >> 46) & 1u);
+            uint32_t prim  = (uint32_t)((tag_lo >> 47) & 0x7FFu);
+            uint8_t  flg   = (uint8_t)((tag_lo >> 58) & 3u);
+            uint8_t  nreg  = (uint8_t)((tag_lo >> 60) & 0xFu);
+            if (nreg == 0u) nreg = 16u;
+            if ((flg == 0u || flg == 1u) && pre) {
+                spu_sgs_write_reg(0x00u, (uint64_t)prim);
+            }
+            if (nloop == 0u) continue;
+            g_sgs.snoop_active   = 1u;
+            g_sgs.snoop_flg      = flg;
+            g_sgs.snoop_nreg     = nreg;
+            g_sgs.snoop_reg_idx  = 0u;
+            g_sgs.snoop_loop_rem = (flg == 1u) ? (nloop * (uint32_t)nreg) : nloop;
+            g_sgs.snoop_regs     = tag_hi;
+            continue;
+        }
+        if (g_sgs.snoop_flg >= 2u) { /* IMAGE: skip in O(1)! */
+            uint32_t take = qwc - q;
+            if (take > g_sgs.snoop_loop_rem) take = g_sgs.snoop_loop_rem;
+            q += take;
+            g_sgs.snoop_loop_rem -= take;
+            if (g_sgs.snoop_loop_rem == 0u) g_sgs.snoop_active = 0u;
+        } else if (g_sgs.snoop_flg == 0u) { /* PACKED */
+            uint8_t desc = (uint8_t)((g_sgs.snoop_regs >> (g_sgs.snoop_reg_idx * 4u)) & 0xFu);
+            if (desc == 0x0u) {
+                spu_sgs_write_reg(0x00u, ps2_rd_le64(p + q * 16u));
+            } else if (desc == 0xEu) {
+                uint8_t reg = p[q * 16u + 8u];
+                if (reg == 0x00u || reg == 0x0Au || reg == 0x18u || reg == 0x19u || reg == 0x1Au || reg == 0x1Bu) {
+                    spu_sgs_write_reg(reg, ps2_rd_le64(p + q * 16u));
+                }
+            }
+            q++;
+            if (++g_sgs.snoop_reg_idx >= g_sgs.snoop_nreg) {
+                g_sgs.snoop_reg_idx = 0u;
+                if (--g_sgs.snoop_loop_rem == 0u) g_sgs.snoop_active = 0u;
+            }
+        } else { /* REGLIST */
+            for (int half = 0; half < 2 && g_sgs.snoop_loop_rem > 0u; ++half) {
+                uint8_t desc = (uint8_t)((g_sgs.snoop_regs >> (g_sgs.snoop_reg_idx * 4u)) & 0xFu);
+                if (desc == 0x00u || desc == 0x0Au) {
+                    spu_sgs_write_reg(desc, ps2_rd_le64(p + q * 16u + (uint32_t)(half * 8)));
+                }
+                if (++g_sgs.snoop_reg_idx >= g_sgs.snoop_nreg) g_sgs.snoop_reg_idx = 0u;
+                g_sgs.snoop_loop_rem--;
+            }
+            q++;
+            if (g_sgs.snoop_loop_rem == 0u) g_sgs.snoop_active = 0u;
+        }
+    }
+}
+
+void spu_vif_direct_gif(const void *qwords_le, uint32_t qwc) {
+    const uint8_t *p = (const uint8_t *)qwords_le;
+    spu_sgs_snoop_le_gif(p, qwc);
+
+    while (qwc > 0u) {
+        uint32_t avail_bytes = OUT_BUF_BYTES - g_out_pos;
+        if (avail_bytes < 32u) {
+            spu_out_flush(0);
+            avail_bytes = OUT_BUF_BYTES;
+        }
+        uint32_t max_q = (avail_bytes - 16u) >> 4;
+        uint32_t take  = (qwc < max_q) ? qwc : max_q;
+        if (take > OUT_MAX_GIF_QWS) take = OUT_MAX_GIF_QWS;
+
+        uint32_t rec_sz = 16u + take * 16u;
+        uint8_t *dst = spu_out_alloc(rec_sz);
+        ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)dst;
+        h->type   = PS2_VIF_OUT_DIRECT_GIF;
+        h->size   = rec_sz;
+        h->param0 = take;
+        h->param1 = 0u;
+        memcpy(dst + 16u, p, take * 16u);
+        p   += take * 16u;
+        qwc -= take;
+    }
+}
+
+/* ---------------- SPU-SIMD XGKICK Geometry Vertex Packer ---------------- */
+
+static void spu_emit_fallback_xgkick_tag(const ps2_vu1_qword_t *vdata, uint32_t start_qw, uint32_t nqws) {
+    /* Byte-swap native BE VU1 data qwords -> LE GIF packet and emit as DIRECT_GIF */
+    static const vector unsigned char k_bswap32 = {
+        3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12
+    };
+    uint32_t cur = start_qw & 0x3FFu;
+    uint32_t rem = nqws;
+    while (rem > 0u) {
+        uint32_t avail_bytes = OUT_BUF_BYTES - g_out_pos;
+        if (avail_bytes < 32u) {
+            spu_out_flush(0);
+            avail_bytes = OUT_BUF_BYTES;
+        }
+        uint32_t max_q = (avail_bytes - 16u) >> 4;
+        uint32_t take  = (rem < max_q) ? rem : max_q;
+        if (take > OUT_MAX_GIF_QWS) take = OUT_MAX_GIF_QWS;
+
+        uint32_t rec_sz = 16u + take * 16u;
+        uint8_t *dst = spu_out_alloc(rec_sz);
+        ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)dst;
+        h->type   = PS2_VIF_OUT_DIRECT_GIF;
+        h->size   = rec_sz;
+        h->param0 = take;
+        h->param1 = 0u;
+        vector unsigned char *od = (vector unsigned char *)(dst + 16u);
+        for (uint32_t k = 0u; k < take; ++k) {
+            vector unsigned char qv = *(const vector unsigned char *)vdata[cur].u;
+            od[k] = spu_shuffle(qv, qv, k_bswap32);
+            cur = (cur + 1u) & 0x3FFu;
+        }
+        rem -= take;
+    }
+}
+
 static void spu_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
     (void)user;
-    /* Pack active XGKICK GIF packet (up to 16 KB) from VU1 LS data -> XDR output ring */
-    uint32_t base = qword_addr & (PS2_VU1_DATA_QWORDS - 1u);
-    uint32_t max_qws = PS2_VU1_DATA_QWORDS - base;
-    if (max_qws > 1024u) max_qws = 1024u;
+    g_xgkicks_done++;
 
-    /* Scan GIFtags to find EOP packet length so we DMA only exact active quadwords */
-    uint32_t q = 0;
-    while (q < max_qws) {
-        uint32_t w0 = vu->data[base + q].u[0];
-        uint32_t w1 = vu->data[base + q].u[1];
+    const ps2_vu1_qword_t * const vdata = vu->data;
+    uint32_t cur = qword_addr & 0x3FFu;
+    uint32_t consumed = 0u;
+
+    static const vector unsigned int  k_mask_xyzf2    = { 0xFFFFu, 0xFFFFu, 0x0FFFFFF0u, 0u };
+    static const vector unsigned int  k_mask_xy       = { 0xFFFFu, 0xFFFFu, 0u, 0u };
+    static const vector unsigned int  k_sel_w2        = { 0u, 0u, 0xFFFFFFFFu, 0u };
+    static const vector unsigned char k_sel_w3        = { 0,0,0,0, 0,0,0,0, 0,0,0,0, 0xFF,0xFF,0xFF,0xFF };
+    static const vector unsigned char k_perm_xyz_s    = { 0,1,2,3, 4,5,6,7, 8,9,10,11, 16,17,18,19 };
+    static const vector unsigned char k_perm_tq_rgba  = { 4,5,6,7, 8,9,10,11, 19,23,27,31, 0,0,0,0 };
+    static const vector unsigned char k_perm_fog_meta = { 0,0,0,0, 0,0,0,0, 0,0,0,0, 15, 29,30,31 };
+
+    while (consumed < PS2_VU1_DATA_QWORDS) {
+        uint32_t tag_start = cur;
+        const ps2_vu1_qword_t *tag = &vdata[cur];
+        uint32_t w0 = tag->u[0];
+        uint32_t w1 = tag->u[1];
+        uint32_t w2 = tag->u[2];
+        uint32_t w3 = tag->u[3];
+        cur = (cur + 1u) & 0x3FFu;
+        consumed++;
+
         uint32_t nloop = w0 & 0x7FFFu;
         uint32_t eop   = (w0 >> 15) & 1u;
+        uint32_t pre   = (w1 >> 14) & 1u;
+        uint32_t prim  = (w1 >> 15) & 0x7FFu;
         uint32_t flg   = (w1 >> 26) & 3u;
         uint32_t nreg  = (w1 >> 28) & 0xFu;
         if (nreg == 0u) nreg = 16u;
-        q++;
-        if (flg == 0u)      q += nloop * nreg;
-        else if (flg == 1u) q += (nloop * nreg + 1u) >> 1;
-        else                q += nloop;
-        if (eop) break;
-    }
-    if (q > max_qws) q = max_qws;
-    uint32_t bytes = q * 16u;
-    if (bytes == 0u || bytes > sizeof(g_gif_out_buf) || g_sh.out_gif_ea == 0ULL) return;
+        uint64_t regs  = (uint64_t)w2 | ((uint64_t)w3 << 32);
 
-    /* Convert SPE big-endian VU1 data quadwords -> LE GIF stream for host/GS parser */
-    for (uint32_t i = 0; i < q; ++i) {
-        for (int lane = 0; lane < 4; ++lane) {
-            ps2_wr_le32(g_gif_out_buf + i * 16u + (uint32_t)lane * 4u,
-                        vu->data[base + i].u[lane]);
-        }
-    }
-
-    uint32_t ring_ofs = g_sh.out_head % g_sh.out_gif_size;
-    if (ring_ofs + bytes <= g_sh.out_gif_size) {
-        mfc_put(g_gif_out_buf, g_sh.out_gif_ea + ring_ofs, bytes, DMA_TAG_OUT, 0, 0);
-        mfc_wait_tag(DMA_TAG_OUT);
-    }
-    g_sh.out_head += bytes;
-    g_sh.xgkicks_done++;
-}
-
-/* Minimal SPE-local VIF1 command dispatch (MPG + UNPACK V4-32 + MSCAL/MSCNT) */
-static void spu_process_vif_words(const uint32_t *words_le, uint32_t count) {
-    uint32_t i = 0;
-    while (i < count) {
-        uint32_t code = ps2_rd_le32(&words_le[i++]);
-        uint32_t cmd  = (code >> 24) & 0x7Fu;
-        uint32_t num  = (code >> 16) & 0xFFu;
-        uint32_t imm  = code & 0xFFFFu;
-
-        if (cmd == 0x4Au) { /* MPG */
-            uint32_t insns = (num == 0u) ? 256u : num;
-            if (i + insns * 2u <= count) {
-                ps2_vu1_load_code(&g_vu1, imm & 0x7FFu, words_le + i, insns);
-                i += insns * 2u;
+        if (nloop == 0u) {
+            if ((flg == 0u || flg == 1u) && pre) {
+                g_sgs.prim = (uint64_t)prim;
+                g_sgs.vq_count = 0u;
+                spu_out_emit_set_prim(g_sgs.prim);
             }
-        } else if (cmd == 0x14u || cmd == 0x15u) { /* MSCAL / MSCALF */
-            ps2_vu1_run(&g_vu1, (uint16_t)(imm & 0x7FFu), 200000u);
-        } else if (cmd == 0x17u) { /* MSCNT */
-            ps2_vu1_run(&g_vu1, g_vu1.pc, 200000u);
-        } else if ((cmd & 0x6Fu) == 0x6Cu) { /* UNPACK V4-32 fast-path */
-            uint32_t qws = (num == 0u) ? 256u : num;
-            uint32_t addr = imm & 0x3FFu;
-            for (uint32_t q = 0; q < qws && (i + 4u) <= count; ++q) {
-                uint32_t dst = (addr + q) & 0x3FFu;
-                for (int l = 0; l < 4; ++l) {
-                    g_vu1.data[dst].u[l] = ps2_rd_le32(&words_le[i++]);
+            if (eop) break;
+            continue;
+        }
+
+        uint64_t eff_prim = ((flg == 0u || flg == 1u) && pre) ? (uint64_t)prim : g_sgs.prim;
+        uint64_t attr      = g_sgs.prmodecont ? eff_prim : g_sgs.prmode;
+        uint8_t  prim_type = (uint8_t)(eff_prim & 7u);
+        uint32_t fst       = (uint32_t)((attr >> 8) & 1u);
+
+        /* Fast path: 3-register STQ(2) + RGBAQ(1) + XYZF2(4)/XYZ2(5) TRIANGLE/TRISTRIP */
+        if (flg == 0u && nreg == 3u && (regs == 0x412ULL || regs == 0x512ULL) &&
+            !fst && (prim_type == 3u || prim_type == 4u) &&
+            consumed + nloop * 3u <= PS2_VU1_DATA_QWORDS)
+        {
+            if (pre) {
+                g_sgs.prim = (uint64_t)prim;
+                g_sgs.vq_count = 0u;
+                spu_out_emit_set_prim(g_sgs.prim);
+            }
+
+            const int      is_xyzf2 = (regs == 0x412ULL);
+            const uint8_t  ctxt     = (uint8_t)((attr >> 9) & 1u);
+            const uint64_t xyofs    = g_sgs.xyoffset[ctxt];
+            const uint32_t ofx      = (uint32_t)(xyofs & 0xFFFFu);
+            const uint32_t ofy      = (uint32_t)((xyofs >> 32) & 0xFFFFu);
+            const uint8_t  vflags   = (uint8_t)((((attr >> 4) & 1u) << 1) |
+                                                (((attr >> 6) & 1u) << 2) |
+                                                (((attr >> 3) & 1u) << 3));
+
+            const vector unsigned int v_ofs = { ofx, ofy, 0u, 0u };
+            const uint32_t meta_u = ((uint32_t)g_sgs.fog << 24) |
+                                    ((uint32_t)prim_type << 16) |
+                                    ((uint32_t)ctxt << 8) |
+                                    (uint32_t)vflags;
+            const vector unsigned char v_meta = (vector unsigned char)(vector unsigned int){ 0u, 0u, 0u, meta_u };
+
+            vector unsigned char vq0_lo = g_sgs.vq_lo[0], vq0_hi = g_sgs.vq_hi[0];
+            vector unsigned char vq1_lo = g_sgs.vq_lo[1], vq1_hi = g_sgs.vq_hi[1];
+            vector unsigned char vq2_lo = g_sgs.vq_lo[2], vq2_hi = g_sgs.vq_hi[2];
+            uint32_t vq_cnt = g_sgs.vq_count;
+
+            /* Open a DRAW_VERTS batch inside g_out_buf[g_out_slot] */
+            if (g_out_pos + 16u + 96u > OUT_BUF_BYTES) {
+                spu_out_flush(0);
+            }
+            uint32_t rec_start = g_out_pos;
+            uint32_t batch_verts = 0u;
+            uint32_t max_verts = (OUT_BUF_BYTES - rec_start - 16u) >> 5;
+            max_verts = (max_verts / 3u) * 3u;
+            if (max_verts > OUT_MAX_VERTS) max_verts = OUT_MAX_VERTS;
+            g_out_pos += 16u; /* reserve header */
+
+            for (uint32_t vi = 0u; vi < nloop; ++vi) {
+                const ps2_vu1_qword_t *qs = &vdata[cur];
+                const ps2_vu1_qword_t *qc = &vdata[(cur + 1u) & 0x3FFu];
+                const ps2_vu1_qword_t *qx = &vdata[(cur + 2u) & 0x3FFu];
+                cur = (cur + 3u) & 0x3FFu;
+
+                vector unsigned int v_qs = *(const vector unsigned int *)qs->u;
+                vector unsigned int v_qc = *(const vector unsigned int *)qc->u;
+                vector unsigned int v_qx = *(const vector unsigned int *)qx->u;
+                uint32_t xw3 = spu_extract(v_qx, 3);
+
+                vector float v_xyz;
+                vector unsigned char v_hi;
+                vector unsigned char v_tq_rgba = spu_shuffle((vector unsigned char)v_qs,
+                                                             (vector unsigned char)v_qc,
+                                                             k_perm_tq_rgba);
+                if (is_xyzf2) {
+                    vector signed int v_i = (vector signed int)spu_sub(spu_and(v_qx, k_mask_xyzf2), v_ofs);
+                    v_xyz = spu_convtf(v_i, 4);
+                    vector unsigned char v_fm = spu_shuffle((vector unsigned char)spu_rlmask(v_qx, -4),
+                                                            v_meta, k_perm_fog_meta);
+                    v_hi = spu_sel(v_tq_rgba, v_fm, k_sel_w3);
+                } else {
+                    vector float v_xy = spu_convtf((vector signed int)spu_sub(spu_and(v_qx, k_mask_xy), v_ofs), 4);
+                    vector float v_zu = spu_convtf(v_qx, 0);
+                    v_xyz = spu_sel(v_xy, v_zu, k_sel_w2);
+                    v_hi = spu_sel(v_tq_rgba, v_meta, k_sel_w3);
+                }
+                vector unsigned char v_lo = spu_shuffle((vector unsigned char)v_xyz,
+                                                        (vector unsigned char)v_qs,
+                                                        k_perm_xyz_s);
+
+                vq0_lo = vq1_lo; vq0_hi = vq1_hi;
+                vq1_lo = vq2_lo; vq1_hi = vq2_hi;
+                vq2_lo = v_lo;   vq2_hi = v_hi;
+                if (vq_cnt < 3u) vq_cnt++;
+
+                if (vq_cnt == 3u) {
+                    if ((xw3 & 0x8000u) == 0u) {
+                        if (batch_verts + 3u > max_verts) {
+                            /* Finalize current DRAW_VERTS chunk & open fresh buffer */
+                            ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)&g_out_buf[g_out_slot][rec_start];
+                            h->type   = PS2_VIF_OUT_DRAW_VERTS;
+                            h->size   = 16u + batch_verts * 32u;
+                            h->param0 = batch_verts;
+                            h->param1 = prim_type;
+                            spu_out_flush(0);
+                            rec_start = g_out_pos;
+                            batch_verts = 0u;
+                            max_verts = OUT_MAX_VERTS;
+                            g_out_pos += 16u;
+                        }
+                        vector unsigned char *dst = (vector unsigned char *)&g_out_buf[g_out_slot][g_out_pos];
+                        dst[0] = vq0_lo; dst[1] = vq0_hi;
+                        dst[2] = vq1_lo; dst[3] = vq1_hi;
+                        dst[4] = vq2_lo; dst[5] = vq2_hi;
+                        g_out_pos += 96u;
+                        batch_verts += 3u;
+                    }
+                    if (prim_type == 3u) {
+                        vq_cnt = 0u;
+                    }
                 }
             }
+
+            if (batch_verts > 0u) {
+                ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)&g_out_buf[g_out_slot][rec_start];
+                h->type   = PS2_VIF_OUT_DRAW_VERTS;
+                h->size   = 16u + batch_verts * 32u;
+                h->param0 = batch_verts;
+                h->param1 = prim_type;
+            } else {
+                g_out_pos = rec_start; /* reclaim empty header */
+            }
+
+            g_sgs.vq_lo[0] = vq0_lo; g_sgs.vq_hi[0] = vq0_hi;
+            g_sgs.vq_lo[1] = vq1_lo; g_sgs.vq_hi[1] = vq1_hi;
+            g_sgs.vq_lo[2] = vq2_lo; g_sgs.vq_hi[2] = vq2_hi;
+            g_sgs.vq_count = vq_cnt;
+            if (is_xyzf2) {
+                uint32_t lcur = (cur - 1u) & 0x3FFu;
+                g_sgs.fog = (uint8_t)((vdata[lcur].u[3] >> 4) & 0xFFu);
+            }
+            consumed += nloop * 3u;
+        } else {
+            /* Generic fallback: forward this GIFtag + payload verbatim to PPU ps2_gs_feed_gif */
+            uint32_t payload_qws = (flg == 0u) ? (nloop * nreg)
+                                 : ((flg == 1u) ? ((nloop * nreg + 1u) >> 1) : nloop);
+            if (consumed + payload_qws > PS2_VU1_DATA_QWORDS) {
+                payload_qws = PS2_VU1_DATA_QWORDS - consumed;
+            }
+            /* Update local shadow for any A+D / PRE register changes inside fallback XGKICK */
+            if ((flg == 0u || flg == 1u) && pre) {
+                spu_sgs_write_reg(0x00u, (uint64_t)prim);
+            }
+            if (flg == 0u) {
+                uint32_t rc = cur;
+                uint32_t ridx = 0u;
+                for (uint32_t k = 0u; k < payload_qws; ++k) {
+                    uint8_t desc = (uint8_t)((regs >> (ridx * 4u)) & 0xFu);
+                    if (++ridx >= nreg) ridx = 0u;
+                    const ps2_vu1_qword_t *q = &vdata[rc];
+                    rc = (rc + 1u) & 0x3FFu;
+                    if (desc == 0x0u) {
+                        spu_sgs_write_reg(0x00u, (uint64_t)q->u[0] | ((uint64_t)q->u[1] << 32));
+                    } else if (desc == 0xEu) {
+                        uint8_t reg = (uint8_t)(q->u[2] & 0xFFu);
+                        if (reg == 0x00u || reg == 0x0Au || reg == 0x18u || reg == 0x19u || reg == 0x1Au || reg == 0x1Bu) {
+                            spu_sgs_write_reg(reg, (uint64_t)q->u[0] | ((uint64_t)q->u[1] << 32));
+                        }
+                    }
+                }
+            }
+            spu_emit_fallback_xgkick_tag(vdata, tag_start, 1u + payload_qws);
+            cur = (cur + payload_qws) & 0x3FFu;
+            consumed += payload_qws;
         }
+
+        if (eop) break;
     }
+}
+
+/* ---------------- Double-Buffered Input DMA + Main SPE 1 Loop ---------------- */
+
+static uint32_t spu_kick_in_dma(uint32_t slot, uint32_t byte_pos, uint32_t max_bytes, uint32_t *out_off) {
+    uint32_t isize    = g_sh.in_ring_size;
+    uint32_t ring_ofs = byte_pos & (isize - 1u);
+    uint32_t to_end   = isize - ring_ofs;
+    uint32_t n        = max_bytes;
+    if (n > to_end) n = to_end;
+    if (n > IN_CHUNK_BYTES) n = IN_CHUNK_BYTES;
+
+    uint32_t aofs  = ring_ofs & ~15u;
+    uint32_t lead  = ring_ofs - aofs;
+    uint32_t end_a = (ring_ofs + n + 15u) & ~15u;
+    if (end_a > isize) end_a = isize;
+    uint32_t dma_sz = end_a - aofs;
+    mfc_get(g_in_buf[slot], g_sh.in_ring_ea + aofs, dma_sz, DMA_TAG_IN0 + slot, 0, 0);
+    *out_off = lead;
+    return n;
 }
 
 int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
     (void)arg1; (void)arg2; (void)arg3;
-    uint64_t shared_ea = arg0;
+    g_shared_ea = arg0;
+    spu_write_decrementer(0xFFFFFFFFu);
 
+    ps2_spu_vu1_register_aot();
     ps2_vu1_init(&g_vu1, spu_xgkick_cb, NULL);
+    ps2_vif1_init(&g_vif1, &g_vu1, NULL);
+    memset(&g_sgs, 0, sizeof(g_sgs));
+    g_sgs.prmodecont = 1u;
 
     for (;;) {
-        mfc_get(&g_sh, shared_ea, sizeof(g_sh), DMA_TAG_CTRL, 0, 0);
-        mfc_wait_tag(DMA_TAG_CTRL);
-
+        spu_refresh_ppu_hdr();
         if (g_sh.shutdown_req) {
             break;
         }
-        uint32_t avail = g_sh.in_head - g_sh.in_tail;
-        if (avail == 0u || g_sh.in_ring_ea == 0ULL || g_sh.in_ring_size == 0u) {
-            (void)spu_read_in_mbox();
+
+        if (g_sh.gs_sync_seq != g_last_gs_sync_seq) {
+            g_sgs.prim        = g_sh.gs_prim;
+            g_sgs.prmode      = g_sh.gs_prmode;
+            g_sgs.prmodecont  = g_sh.gs_prmodecont;
+            g_sgs.xyoffset[0] = g_sh.gs_xyoffset[0];
+            g_sgs.xyoffset[1] = g_sh.gs_xyoffset[1];
+            g_sgs.fog         = (uint8_t)(g_sh.gs_fog & 0xFFu);
+            g_sgs.vq_count    = 0u;
+            g_last_gs_sync_seq = g_sh.gs_sync_seq;
+        }
+
+        uint32_t head = g_sh.in_head;
+        uint32_t avail = head - g_consumed_in_tail;
+        if (avail < 4u) {
+            spu_wait_ticks(2u * SPU_TICKS_PER_US);
             continue;
         }
 
-        uint32_t chunk = (avail > VIF_CHUNK_BYTES) ? VIF_CHUNK_BYTES : avail;
-        uint32_t ring_ofs = g_sh.in_tail % g_sh.in_ring_size;
-        if (ring_ofs + chunk > g_sh.in_ring_size) {
-            chunk = g_sh.in_ring_size - ring_ofs;
+        uint32_t t_busy0 = spu_read_decrementer();
+
+        /* Double-buffered streaming loop across all currently available VIF1 bytes */
+        uint32_t fetched = g_consumed_in_tail;
+        uint32_t cur_slot = 0u;
+        uint32_t cur_off  = 0u;
+        uint32_t cur_len  = spu_kick_in_dma(cur_slot, fetched, head - fetched, &cur_off);
+        fetched += cur_len;
+
+        while (cur_len > 0u) {
+            uint32_t nxt_slot = cur_slot ^ 1u;
+            uint32_t nxt_off  = 0u;
+            uint32_t nxt_len  = 0u;
+
+            /* Overlap MFC fetch of next chunk while waiting/processing current chunk! */
+            if (fetched == head) {
+                spu_refresh_ppu_hdr();
+                head = g_sh.in_head;
+            }
+            if (head > fetched && (head - fetched) >= 4u) {
+                nxt_len = spu_kick_in_dma(nxt_slot, fetched, head - fetched, &nxt_off);
+                fetched += nxt_len;
+            }
+
+            mfc_wait_tag(DMA_TAG_IN0 + cur_slot);
+            ps2_vif1_feed(&g_vif1, (const uint32_t *)(g_in_buf[cur_slot] + cur_off), cur_len >> 2);
+            g_consumed_in_tail += cur_len;
+
+            cur_slot = nxt_slot;
+            cur_off  = nxt_off;
+            cur_len  = nxt_len;
         }
-        chunk &= ~15u; /* 16-byte MFC DMA alignment */
-        if (chunk == 0u) continue;
 
-        mfc_get(g_in_buf, g_sh.in_ring_ea + ring_ofs, chunk, DMA_TAG_IN, 0, 0);
-        mfc_wait_tag(DMA_TAG_IN);
-
-        spu_process_vif_words((const uint32_t *)g_in_buf, chunk >> 2);
-
-        g_sh.in_tail += chunk;
-        g_sh.packets_done++;
-        g_sh.vu1_insns_lo = (uint32_t)(g_vu1.insns_executed & 0xFFFFFFFFULL);
-        g_sh.vu1_insns_hi = (uint32_t)(g_vu1.insns_executed >> 32);
-        mfc_put(&g_sh, shared_ea, sizeof(g_sh), DMA_TAG_CTRL, 0, 0);
-        mfc_wait_tag(DMA_TAG_CTRL);
+        g_spu_busy_ticks += (uint64_t)(t_busy0 - spu_read_decrementer());
+        spu_out_flush(1);
     }
+
+    spu_out_flush(1);
     spu_thread_exit(0);
     return 0;
 }
