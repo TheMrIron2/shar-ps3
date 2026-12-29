@@ -658,6 +658,26 @@ static void test_ps2_gfx_pipeline(void) {
     CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_ADD &&
           bs.src_rgb == PS2_RSX_CONST_COLOR && bs.dst_rgb == PS2_RSX_ZERO,
           "GS ALPHA 0xA8 (Cs*FIX+0) translates to RSX CONST_COLOR / ZERO");
+    /* Multiplicative shadow darken: ABE=1, A=Cd(1), B=0(2), C=As(0), D=0(2) -> Cd * As */
+    ps2_gs_translate_blend(1ULL << 6, 0x89ULL, &bs);
+    CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_ADD &&
+          bs.src_rgb == PS2_RSX_ZERO && bs.dst_rgb == PS2_RSX_SRC_ALPHA,
+          "GS ALPHA 0x89 (Cd*As) translates to RSX ZERO / SRC_ALPHA for shadows");
+    /* Subtractive blend: ABE=1, A=Cd(1), B=Cs(0), C=FIX(2,0x80), D=0(2) -> Cd - Cs */
+    ps2_gs_translate_blend(1ULL << 6, 0xA1ULL | (0x80ULL << 32), &bs);
+    CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_REVERSE_SUBTRACT &&
+          bs.src_rgb == PS2_RSX_ONE && bs.dst_rgb == PS2_RSX_ONE,
+          "GS ALPHA 0xA1 (Cd-Cs)*0x80 translates to RSX REVERSE_SUBTRACT ONE / ONE");
+    /* Sub-modulate-alpha: ABE=1, A=Cd(1), B=Cs(0), C=As(0), D=0(2) -> (Cd - Cs) * As */
+    ps2_gs_translate_blend(1ULL << 6, 0x81ULL, &bs);
+    CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_REVERSE_SUBTRACT &&
+          bs.src_rgb == PS2_RSX_SRC_ALPHA && bs.dst_rgb == PS2_RSX_SRC_ALPHA,
+          "GS ALPHA 0x81 (Cd-Cs)*As translates to RSX REVERSE_SUBTRACT SRC_ALPHA / SRC_ALPHA");
+    /* Additive FIX=0x80: ABE=1, A=Cs(0), B=0(2), C=FIX(2,0x80), D=Cd(1) -> Cs + Cd */
+    ps2_gs_translate_blend(1ULL << 6, 0x68ULL | (0x80ULL << 32), &bs);
+    CHECK(bs.blend_enable && bs.eq_rgb == PS2_RSX_FUNC_ADD &&
+          bs.src_rgb == PS2_RSX_ONE && bs.dst_rgb == PS2_RSX_ONE,
+          "GS ALPHA 0x68 (Cs*0x80+Cd) promotes FIX=0x80 to RSX ONE / ONE");
 
     /* 4b. GS batch overflow alignment (must NEVER split a triangle mid-primitive!) */
     ps2_gs_flush_batch(gs);
@@ -703,6 +723,26 @@ static void test_ps2_gfx_pipeline(void) {
         ps2_vu1_load_code(&aot_vu, 0u, tiny_le, 2u);
         CHECK(ps2_vu1_run(&aot_vu, 0u, 100u) == 0 && g_vu1_aot_hits == 1u && aot_vu.vi[1] == 42u,
               "ps2_vu1_load_code invalidates AOT cache and falls back to interpreter");
+
+        /* 4d. VU Round-Toward-Zero (RTZ) magic-bias truncation (12582912.0f = 0x4b400000):
+         * -0.5457747 - 12582912.0 + 12582912.0 MUST truncate to 0.0 (not -1.0 under RNE!) */
+        ps2_vu1_t rtz_vu;
+        ps2_vu1_init(&rtz_vu, NULL, NULL);
+        rtz_vu.vf[1].f[0] = -0.5457747f;
+        rtz_vu.vf[2].f[0] = 1.0f;
+        rtz_vu.acc[0]     = -0.5457747f;
+        uint32_t rtz_le[8];
+        /* 0: NOP | LOI 0x4b400000 (12582912.0f) */
+        emit_vu1_insn(&rtz_le[0], (1u << 31) | VU_UP_NOP, 0x4B400000u);
+        /* 1: MSUBAi.x ACC, vf2, I (dest=8, fs=2, fn=0x3F, sp2=0x27 -> ((9<<6)|0x3F) = 0x27F) */
+        emit_vu1_insn(&rtz_le[2], (0x8u << 21) | (2u << 11) | (9u << 6) | 0x3Fu, VU_LO_NOP);
+        /* 2: MADDi[E].x vf1, vf2, I (dest=8, fs=2, fd=1, fn=0x23) */
+        emit_vu1_insn(&rtz_le[4], (1u << 30) | (0x8u << 21) | (2u << 11) | (1u << 6) | 0x23u, VU_LO_NOP);
+        /* 3: NOP | NOP (E-bit delay slot) */
+        emit_vu1_insn(&rtz_le[6], VU_UP_NOP, VU_LO_NOP);
+        ps2_vu1_load_code(&rtz_vu, 0u, rtz_le, 4u);
+        CHECK(ps2_vu1_run(&rtz_vu, 0u, 100u) == 0 && fabsf(rtz_vu.vf[1].f[0]) < 1e-6f,
+              "VU hardware Round-Toward-Zero truncates -0.5457747 +/- 12582912.0 to 0.0 (not -1.0)");
     }
     /* Reversed-Z depth test: ZTE=1, ZTST=GEQUAL(2), ZMSK=0 */
     ps2_gs_translate_depth((1ULL << 16) | (2ULL << 17), 0ULL, &ds);

@@ -4,20 +4,20 @@
 
 #include <string.h>
 
-static uint16_t gs_c_to_src_factor(uint32_t c) {
+static uint16_t gs_c_to_src_factor(uint32_t c, uint32_t fix) {
     switch (c) {
         case 0u: return PS2_RSX_SRC_ALPHA;
         case 1u: return PS2_RSX_DST_ALPHA;
-        case 2u: return PS2_RSX_CONST_COLOR; /* FIX */
+        case 2u: return (fix >= 0x80u) ? PS2_RSX_ONE : PS2_RSX_CONST_COLOR; /* FIX */
         default: return PS2_RSX_ONE;
     }
 }
 
-static uint16_t gs_c_to_inv_factor(uint32_t c) {
+static uint16_t gs_c_to_inv_factor(uint32_t c, uint32_t fix) {
     switch (c) {
         case 0u: return PS2_RSX_ONE_MINUS_SRC_ALPHA;
         case 1u: return PS2_RSX_ONE_MINUS_DST_ALPHA;
-        case 2u: return PS2_RSX_ONE_MINUS_CONST_COLOR;
+        case 2u: return (fix >= 0x80u) ? PS2_RSX_ZERO : PS2_RSX_ONE_MINUS_CONST_COLOR;
         default: return PS2_RSX_ZERO;
     }
 }
@@ -61,43 +61,63 @@ void ps2_gs_translate_blend(uint64_t prim, uint64_t alpha_reg, ps2_rsx_blend_sta
     if (a == 0u && b == 1u && d == 1u) {
         /* (Cs - Cd) * C + Cd = Cs * C + Cd * (1 - C) — standard alpha blend */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
-        out->src_rgb = gs_c_to_src_factor(c);
-        out->dst_rgb = gs_c_to_inv_factor(c);
+        out->src_rgb = gs_c_to_src_factor(c, fix);
+        out->dst_rgb = gs_c_to_inv_factor(c, fix);
     } else if (a == 1u && b == 0u && d == 0u) {
         /* (Cd - Cs) * C + Cs = Cs * (1 - C) + Cd * C */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
-        out->src_rgb = gs_c_to_inv_factor(c);
-        out->dst_rgb = gs_c_to_src_factor(c);
+        out->src_rgb = gs_c_to_inv_factor(c, fix);
+        out->dst_rgb = gs_c_to_src_factor(c, fix);
     } else if (a == 0u && b == 2u && d == 1u) {
-        /* Cs * C + Cd — additive glow / particles */
+        /* Cs * C + Cd — additive glow / particles / dest-alpha flare */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
-        out->src_rgb = gs_c_to_src_factor(c);
+        out->src_rgb = gs_c_to_src_factor(c, fix);
         out->dst_rgb = PS2_RSX_ONE;
     } else if (a == 2u && b == 0u && d == 1u) {
         /* Cd - Cs * C — subtractive shadow / darkening */
         out->eq_rgb  = PS2_RSX_FUNC_REVERSE_SUBTRACT;
-        out->src_rgb = gs_c_to_src_factor(c);
+        out->src_rgb = gs_c_to_src_factor(c, fix);
         out->dst_rgb = PS2_RSX_ONE;
+    } else if (a == 1u && b == 0u && d == 2u) {
+        /* (Cd - Cs) * C — PS2 subtractive & sub-modulate-alpha blend */
+        out->eq_rgb  = PS2_RSX_FUNC_REVERSE_SUBTRACT;
+        out->src_rgb = gs_c_to_src_factor(c, fix);
+        out->dst_rgb = gs_c_to_src_factor(c, fix);
+    } else if (a == 1u && b == 2u && d == 2u) {
+        /* Cd * C — multiplicative darkening / blob shadows */
+        out->eq_rgb  = PS2_RSX_FUNC_ADD;
+        out->src_rgb = PS2_RSX_ZERO;
+        out->dst_rgb = gs_c_to_src_factor(c, fix);
     } else if (a == 0u && b == 1u && d == 2u) {
         /* (Cs - Cd) * C */
         out->eq_rgb  = PS2_RSX_FUNC_SUBTRACT;
-        out->src_rgb = gs_c_to_src_factor(c);
-        out->dst_rgb = gs_c_to_src_factor(c);
+        out->src_rgb = gs_c_to_src_factor(c, fix);
+        out->dst_rgb = gs_c_to_src_factor(c, fix);
     } else if (a == 1u && b == 2u && d == 0u) {
         /* Cs + Cd * C — motion blur / framebuffer accumulation */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
         out->src_rgb = PS2_RSX_ONE;
-        out->dst_rgb = gs_c_to_src_factor(c);
+        out->dst_rgb = gs_c_to_src_factor(c, fix);
+    } else if (a == 2u && b == 1u && d == 0u) {
+        /* Cs - Cd * C */
+        out->eq_rgb  = PS2_RSX_FUNC_SUBTRACT;
+        out->src_rgb = PS2_RSX_ONE;
+        out->dst_rgb = gs_c_to_src_factor(c, fix);
     } else if (a == 0u && b == 2u && d == 2u) {
         /* Cs * C (e.g. fixed-factor or source-alpha scaling with zero dest) */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
-        out->src_rgb = gs_c_to_src_factor(c);
+        out->src_rgb = gs_c_to_src_factor(c, fix);
         out->dst_rgb = PS2_RSX_ZERO;
     } else if (a == b && d == 1u) {
         /* Pure Cd (no-op write) */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;
         out->src_rgb = PS2_RSX_ZERO;
         out->dst_rgb = PS2_RSX_ONE;
+    } else if (a == b && d == 2u) {
+        /* Pure 0 (black clear) */
+        out->eq_rgb  = PS2_RSX_FUNC_ADD;
+        out->src_rgb = PS2_RSX_ZERO;
+        out->dst_rgb = PS2_RSX_ZERO;
     } else {
         /* Safe standard alpha fallback */
         out->eq_rgb  = PS2_RSX_FUNC_ADD;

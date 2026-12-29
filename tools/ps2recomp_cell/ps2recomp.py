@@ -515,7 +515,7 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
         if fn == 0x28:  # MFSA
             return wr_r(rd, "(uint64_t)ctx->sa"), None
         if fn == 0x29:  # MTSA
-            return f"ctx->sa = {u32_expr(rs)} & 15U;", None
+            return f"ctx->sa = {u32_expr(rs)} & 0x7FU;", None
         if fn == 0x2A:  # SLT
             return wr_r(rd, f"(uint64_t)({s64_expr(rs)} < {s64_expr(rt)})"), None
         if fn == 0x2B:  # SLTU

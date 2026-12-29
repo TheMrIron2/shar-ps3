@@ -21,6 +21,39 @@
 #if !defined(PS2CELL_PS3) && !defined(__SPU__)
 #include <stdlib.h>
 #endif
+#if !defined(__powerpc__) && !defined(__powerpc64__) && !defined(__SPU__)
+#include <fenv.h>
+#endif
+
+/* PS2 VU0/VU1 hardware performs all FMAC arithmetic in Round-Toward-Zero (RTZ).
+ * Standard PS2 VU trig microprograms (e.g. magic-bias +/- 12582912.0f range reduction)
+ * depend on RTZ truncation; under IEEE round-to-nearest-even, angles past 0.5 cycles
+ * round to the wrong integer and corrupt rotation matrices by up to 21%! */
+#if defined(__powerpc__) || defined(__powerpc64__)
+typedef double vu_rtz_state_t;
+static inline vu_rtz_state_t vu_rtz_enter(void) {
+    double saved;
+    __asm__ volatile("mffs %0\n\tmtfsfi 7, 1" : "=f"(saved) :: "memory");
+    return saved;
+}
+static inline void vu_rtz_leave(vu_rtz_state_t saved) {
+    __asm__ volatile("mtfsf 1, %0" :: "f"(saved) : "memory");
+}
+#elif !defined(__SPU__)
+typedef int vu_rtz_state_t;
+static inline vu_rtz_state_t vu_rtz_enter(void) {
+    int saved = fegetround();
+    fesetround(FE_TOWARDZERO);
+    return saved;
+}
+static inline void vu_rtz_leave(vu_rtz_state_t saved) {
+    fesetround(saved);
+}
+#else
+typedef int vu_rtz_state_t;
+static inline vu_rtz_state_t vu_rtz_enter(void) { return 0; }
+static inline void vu_rtz_leave(vu_rtz_state_t saved) { (void)saved; }
+#endif
 
 /* ---------------- Pre-Decoded Opcode Enums ---------------- */
 
@@ -461,6 +494,8 @@ int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     float mac0 = 0.0f, mac1 = 0.0f, mac2 = 0.0f, mac3 = 0.0f;
     uint8_t mac_mask = 0u;
     uint8_t mac_dirty = 0u;
+
+    vu_rtz_state_t rtz_saved = vu_rtz_enter();
 
     for (uint32_t cyc = 0; cyc < max_cycles; ++cyc) {
         const ps2_vu1_dec_t *d = &dec[pc];
@@ -1184,6 +1219,7 @@ int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
             vu->q = q; vu->q_pending = q_pend; vu->q_delay = 0u;
             vu->pc = next_pc;
             vu->insns_executed = executed;
+            vu_rtz_leave(rtz_saved);
             return 0;
         }
         if (branch_pending) {
@@ -1207,5 +1243,6 @@ int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     vu->q = q; vu->q_pending = q_pend; vu->q_delay = q_delay;
     vu->pc = pc;
     vu->insns_executed = executed;
+    vu_rtz_leave(rtz_saved);
     return -1;
 }

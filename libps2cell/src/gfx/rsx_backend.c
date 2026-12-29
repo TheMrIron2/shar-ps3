@@ -145,6 +145,11 @@ static uint32_t g_bound_blend_valid = 0u;
 static ps2_rsx_blend_state_t g_bound_blend;
 static uint32_t g_bound_depth_valid = 0u;
 static ps2_rsx_depth_state_t g_bound_depth;
+static u32      g_bound_cmask   = 0xFFFFFFFFu;
+static uint32_t g_bound_sc_x    = 0xFFFFFFFFu;
+static uint32_t g_bound_sc_y    = 0xFFFFFFFFu;
+static uint32_t g_bound_sc_w    = 0xFFFFFFFFu;
+static uint32_t g_bound_sc_h    = 0xFFFFFFFFu;
 
 static uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + a - 1u) & ~(a - 1u);
@@ -216,6 +221,11 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
     g_bound_fp_ofs      = 0xFFFFFFFFu;
     g_bound_blend_valid = 0u;
     g_bound_depth_valid = 0u;
+    g_bound_cmask       = GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A;
+    g_bound_sc_x        = 0u;
+    g_bound_sc_y        = 0u;
+    g_bound_sc_w        = g_fb_w;
+    g_bound_sc_h        = g_fb_h;
     if (g_vp && g_vp_ucode) {
         rsxLoadVertexProgram(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_ucode);
         f32 vp_scale[4] = { 2.0f / 640.0f, -2.0f / 448.0f, 1.0f / 16777215.0f, 0.0f };
@@ -479,6 +489,51 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     if (ate_pre && atst_pre == 0u) {
         if (afail_pre == 0u) return;
         if (afail_pre == 1u) dstate.depth_write_enable = false;
+    }
+
+    /* PS2 GS SCISSOR_1/2 clipping (scaled from 640x448 GS space to native RSX fb;
+     * strictly clamped within [0, g_fb_w] x [0, g_fb_h] for real-PS3 RSX safety!) */
+    uint32_t sc_x = 0u, sc_y = 0u, sc_w = g_fb_w, sc_h = g_fb_h;
+    uint64_t sc_reg = gs->scissor[ctxt];
+    if (sc_reg != 0ULL) {
+        uint32_t scax0 = (uint32_t)((sc_reg >> 0)  & 0x7FFu);
+        uint32_t scax1 = (uint32_t)((sc_reg >> 16) & 0x7FFu);
+        uint32_t scay0 = (uint32_t)((sc_reg >> 32) & 0x7FFu);
+        uint32_t scay1 = (uint32_t)((sc_reg >> 48) & 0x7FFu);
+        if (scax1 < scax0 || scay1 < scay0) return;
+        uint32_t x0 = (scax0 * g_fb_w) / 640u;
+        uint32_t x1 = ((scax1 + 1u) * g_fb_w + 320u) / 640u;
+        uint32_t y0 = (scay0 * g_fb_h) / 448u;
+        uint32_t y1 = ((scay1 + 1u) * g_fb_h + 224u) / 448u;
+        if (x0 >= g_fb_w || y0 >= g_fb_h) return;
+        if (x1 > g_fb_w) x1 = g_fb_w;
+        if (y1 > g_fb_h) y1 = g_fb_h;
+        if (x1 <= x0 || y1 <= y0) return;
+        sc_x = x0;
+        sc_y = y0;
+        sc_w = x1 - x0;
+        sc_h = y1 - y0;
+    }
+    if (g_bound_sc_x != sc_x || g_bound_sc_y != sc_y ||
+        g_bound_sc_w != sc_w || g_bound_sc_h != sc_h) {
+        rsxSetScissor(g_rsx_ctx, (u16)sc_x, (u16)sc_y, (u16)sc_w, (u16)sc_h);
+        g_bound_sc_x = sc_x;
+        g_bound_sc_y = sc_y;
+        g_bound_sc_w = sc_w;
+        g_bound_sc_h = sc_h;
+    }
+
+    /* PS2 GS FRAME_1/2.FBMSK per-channel write mask (bit=1 masks writes; handles
+     * depth-only cutouts like circular minimap masks and alpha-only occlusion passes!) */
+    uint32_t fbmsk = (uint32_t)(gs->frame[ctxt] >> 32);
+    u32 cmask = 0u;
+    if ((fbmsk & 0x000000F8u) != 0x000000F8u) cmask |= GCM_COLOR_MASK_R;
+    if ((fbmsk & 0x0000F800u) != 0x0000F800u) cmask |= GCM_COLOR_MASK_G;
+    if ((fbmsk & 0x00F80000u) != 0x00F80000u) cmask |= GCM_COLOR_MASK_B;
+    if ((fbmsk & 0x80000000u) == 0u)          cmask |= GCM_COLOR_MASK_A;
+    if (g_bound_cmask != cmask) {
+        rsxSetColorMask(g_rsx_ctx, cmask);
+        g_bound_cmask = cmask;
     }
 
     /* Blend state (with solid-draw blend elision & per-frame state-diff caching!) */
