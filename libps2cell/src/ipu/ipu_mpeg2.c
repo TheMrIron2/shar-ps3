@@ -311,6 +311,12 @@ static vlc_lut_entry_t g_b14_hi[256];
 static vlc_lut_entry_t g_b14_lo[1024]; /* Indexed by bits[9:0] when top 6 bits == 0 (lengths 9..16) */
 static vlc_lut_entry_t g_b15_hi[256];
 static vlc_lut_entry_t g_b15_lo[1024];
+static uint8_t         g_clip_u8[1024]; /* Offset +384: clamps [-384..+639] -> [0..255] branchlessly */
+static int32_t         g_y_tab[256];
+static int32_t         g_cr_r[256];
+static int32_t         g_cr_g[256];
+static int32_t         g_cb_g[256];
+static int32_t         g_cb_b[256];
 static bool            g_vlc_built = false;
 
 static void build_ac_lut(const vlc_ac_entry_t *tbl, size_t n,
@@ -347,11 +353,23 @@ static void ipu_ensure_vlc_tables(void) {
     if (g_vlc_built) return;
     build_ac_lut(k_vlc_b14, sizeof(k_vlc_b14) / sizeof(k_vlc_b14[0]), g_b14_hi, g_b14_lo);
     build_ac_lut(k_vlc_b15_exact, sizeof(k_vlc_b15_exact) / sizeof(k_vlc_b15_exact[0]), g_b15_hi, g_b15_lo);
+    for (int i = 0; i < 1024; ++i) {
+        int v = i - 384;
+        g_clip_u8[i] = (v < 0) ? 0u : ((v > 255) ? 255u : (uint8_t)v);
+    }
+    for (int i = 0; i < 256; ++i) {
+        g_y_tab[i] = (i - 16) * 1192 + 512;
+        int d = i - 128;
+        g_cr_r[i]  =  1634 * d;
+        g_cr_g[i]  =  -833 * d;
+        g_cb_g[i]  =  -401 * d;
+        g_cb_b[i]  =  2066 * d;
+    }
     g_vlc_built = true;
 }
 
 /* ============================================================================
- * Bitstream Reader (Supports Streaming Ring FIFO + Standalone Buffer)
+ * High-Speed 64-Bit Register-Cached Bitstream Reader
  * ============================================================================ */
 
 #define IPU_IN_BUF_CAP   (1024u * 1024u) /* 1 MB linear sliding bitstream buffer */
@@ -360,36 +378,75 @@ static void ipu_ensure_vlc_tables(void) {
 typedef struct ipu_bitreader {
     const uint8_t *buf;
     uint32_t       size_bytes;
-    uint32_t       bit_pos;
+    uint32_t       byte_pos;
+    uint64_t       cache;
+    uint32_t       bits;
 } ipu_bitreader_t;
 
-static inline uint32_t br_bits_left(const ipu_bitreader_t *br) {
-    uint32_t tot = br->size_bytes << 3;
-    return (br->bit_pos < tot) ? (tot - br->bit_pos) : 0u;
-}
-
-static inline uint32_t br_peek32(const ipu_bitreader_t *br) {
-    uint32_t byte_i = br->bit_pos >> 3;
-    uint32_t bit_o  = br->bit_pos & 7u;
-    uint64_t w = 0ULL;
-    for (uint32_t k = 0; k < 5u; ++k) {
-        uint8_t b = (byte_i + k < br->size_bytes) ? br->buf[byte_i + k] : 0u;
-        w = (w << 8) | b;
+static inline void br_fill(ipu_bitreader_t *br) {
+    if (br->bits <= 32u) {
+        if (__builtin_expect(br->byte_pos + 4u <= br->size_bytes, 1)) {
+            uint32_t w;
+            memcpy(&w, br->buf + br->byte_pos, 4u);
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_BIG_ENDIAN__)
+            w = __builtin_bswap32(w);
+#endif
+            br->cache    |= ((uint64_t)w << (32u - br->bits));
+            br->bits     += 32u;
+            br->byte_pos += 4u;
+        } else {
+            while (br->bits <= 56u && br->byte_pos < br->size_bytes) {
+                br->cache |= ((uint64_t)br->buf[br->byte_pos++] << (56u - br->bits));
+                br->bits  += 8u;
+            }
+        }
     }
-    return (uint32_t)((w >> (8u - bit_o)) & 0xFFFFFFFFULL);
 }
 
-static inline uint32_t br_peek(const ipu_bitreader_t *br, uint32_t n) {
-    return br_peek32(br) >> (32u - n);
+static inline void br_init(ipu_bitreader_t *br, const uint8_t *buf, uint32_t size_bytes, uint32_t bit_pos) {
+    br->buf        = buf;
+    br->size_bytes = size_bytes;
+    br->byte_pos   = bit_pos >> 3;
+    br->cache      = 0ULL;
+    br->bits       = 0u;
+    br_fill(br);
+    br_fill(br);
+    uint32_t rem = bit_pos & 7u;
+    if (rem && br->bits >= rem) {
+        br->cache <<= rem;
+        br->bits   -= rem;
+    }
+}
+
+static inline uint32_t br_bit_pos(const ipu_bitreader_t *br) {
+    return (br->byte_pos << 3) - br->bits;
+}
+
+static inline uint32_t br_bits_left(const ipu_bitreader_t *br) {
+    uint32_t rem_bytes = (br->byte_pos < br->size_bytes) ? (br->size_bytes - br->byte_pos) : 0u;
+    return br->bits + (rem_bytes << 3);
+}
+
+static inline uint32_t br_peek32(ipu_bitreader_t *br) {
+    br_fill(br);
+    return (uint32_t)(br->cache >> 32);
+}
+
+static inline uint32_t br_peek(ipu_bitreader_t *br, uint32_t n) {
+    br_fill(br);
+    return (uint32_t)(br->cache >> (64u - n));
 }
 
 static inline void br_skip(ipu_bitreader_t *br, uint32_t n) {
-    br->bit_pos += n;
+    br->cache <<= n;
+    br->bits   -= n;
 }
 
 static inline uint32_t br_read(ipu_bitreader_t *br, uint32_t n) {
-    uint32_t v = br_peek(br, n);
-    br->bit_pos += n;
+    br_fill(br);
+    uint32_t v = (uint32_t)(br->cache >> (64u - n));
+    br->cache <<= n;
+    br->bits   -= n;
     return v;
 }
 
@@ -568,15 +625,13 @@ static void idct_col(int16_t *blk) {
     blk[8 * 7] = (int16_t)((x7 - x1) >> 14);
 }
 
-static void idct_8x8(int16_t blk[64]) {
-    for (int r = 0; r < 8; ++r) idct_row(blk + r * 8);
+static void idct_8x8(int16_t blk[64], uint8_t row_mask) {
+    for (int r = 0; r < 8; ++r) {
+        if (row_mask & (1u << r)) {
+            idct_row(blk + r * 8);
+        }
+    }
     for (int c = 0; c < 8; ++c) idct_col(blk + c);
-}
-
-static inline uint8_t clamp_u8(int v) {
-    if (v < 0) return 0u;
-    if (v > 255) return 255u;
-    return (uint8_t)v;
 }
 
 /* ============================================================================
@@ -586,7 +641,9 @@ static inline uint8_t clamp_u8(int v) {
 static int decode_intra_block(ipu_bitreader_t *br, int16_t blk[64], int *dc_pred,
                               bool is_chroma, uint32_t q_scale, bool mp1, bool ivf,
                               bool alt_scan, uint32_t idp, const uint8_t qmat[64]) {
-    memset(blk, 0, 64 * sizeof(int16_t));
+    uint64_t *b64 = (uint64_t *)blk;
+    for (int z = 0; z < 16; ++z) b64[z] = 0ULL;
+
     int dc_size = is_chroma ? decode_dc_size_chroma(br) : decode_dc_size_luma(br);
     int dc_diff = decode_dc_diff(br, dc_size);
     *dc_pred += dc_diff;
@@ -602,12 +659,14 @@ static int decode_intra_block(ipu_bitreader_t *br, int16_t blk[64], int *dc_pred
     const vlc_lut_entry_t *lo = ivf ? g_b15_lo : g_b14_lo;
 
     int i = 0;
+    int nz_count = 0;
+    uint8_t row_mask = 1u;
     for (;;) {
-        if (br_bits_left(br) < 2u) return -1;
-        uint32_t p16 = br_peek(br, 16u);
-        uint32_t p8  = p16 >> 8;
-        vlc_lut_entry_t e = hi[p8];
-        if (e.len == 0u) {
+        br_fill(br);
+        if (__builtin_expect(br->bits < 2u, 0)) return -1;
+        uint32_t p16 = (uint32_t)(br->cache >> 48);
+        vlc_lut_entry_t e = hi[p16 >> 8];
+        if (__builtin_expect(e.len == 0u, 0)) {
             if ((p16 >> 10) != 0u) return -1;
             e = lo[p16 & 1023u];
             if (e.len == 0u) return -1;
@@ -617,7 +676,7 @@ static int decode_intra_block(ipu_bitreader_t *br, int16_t blk[64], int *dc_pred
             break;
         }
         int run, level;
-        if (e.run == 254u) { /* Escape */
+        if (__builtin_expect(e.run == 254u, 0)) { /* Escape */
             br_skip(br, e.len);
             run = (int)br_read(br, 6u);
             if (!mp1) {
@@ -636,68 +695,117 @@ static int decode_intra_block(ipu_bitreader_t *br, int16_t blk[64], int *dc_pred
                 level = lv;
             }
         } else {
-            br_skip(br, e.len);
-            uint32_t sign = br_read(br, 1u);
+            /* Cache has >= 33 bits after br_fill; e.len <= 16 -> sign bit is already in cache! */
+            uint32_t sign = (uint32_t)((br->cache >> (63u - e.len)) & 1ULL);
+            br_skip(br, (uint32_t)e.len + 1u);
             run   = (int)e.run;
             level = sign ? -(int)e.level : (int)e.level;
         }
 
         i += run + 1;
-        if (i >= 64) return -1;
+        if (__builtin_expect(i >= 64, 0)) return -1;
         uint32_t k = scan[i];
         int val;
-        if (!mp1) {
-            /* ISO/IEC 13818-2 §7.4.2.1 Intra AC dequant (truncation toward zero) */
-            val = (2 * level * (int)qmat[k] * (int)q_scale) / 32;
+        if (__builtin_expect(!mp1, 1)) {
+            /* ISO/IEC 13818-2 §7.4.2.1 Intra AC dequant (exact truncation toward zero, no divw!) */
+            int prod = (level * (int)qmat[k] * (int)q_scale) << 1;
+            val = (prod + ((prod >> 31) & 31)) >> 5;
         } else {
-            val = (2 * level * (int)qmat[k] * (int)q_scale) / 16;
+            int prod = (level * (int)qmat[k] * (int)q_scale) << 1;
+            val = (prod + ((prod >> 31) & 15)) >> 4;
             if ((val & 1) == 0 && val != 0) val += (val > 0) ? -1 : 1;
         }
         if (val < -2048) val = -2048;
         if (val >  2047) val =  2047;
         blk[k] = (int16_t)val;
+        row_mask |= (uint8_t)(1u << (k >> 3));
         sum ^= val;
+        nz_count++;
+    }
+
+    /* Fast DC-only path (skips full 8x8 IDCT on flat/chroma blocks!) */
+    if (nz_count == 0) {
+        int16_t dc_px = (int16_t)((dc_val + 4) >> 3);
+        uint64_t pack = (uint64_t)(uint16_t)dc_px;
+        pack |= (pack << 16);
+        pack |= (pack << 32);
+        for (int z = 0; z < 16; ++z) b64[z] = pack;
+        return 0;
     }
 
     /* MPEG-2 mismatch control */
     if (!mp1 && (sum & 1) == 0) {
         blk[63] ^= 1;
+        row_mask |= 0x80u;
     }
-    idct_8x8(blk);
+    idct_8x8(blk, row_mask);
     return 0;
+}
+
+static inline uint32_t pack_rgba_ps2(uint32_t r, uint32_t g, uint32_t b) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return (r << 24) | (g << 16) | (b << 8) | 0x80u;
+#else
+    return r | (g << 8) | (b << 16) | 0x80000000u;
+#endif
 }
 
 static void mb_ycbcr_to_rgba32(const int16_t yblk[4][64], const int16_t cb[64],
                                const int16_t cr[64], bool field_dct, uint8_t *out_1024) {
-    for (int y = 0; y < 16; ++y) {
-        int cy = y >> 1;
-        int y_blk_row, y_in_blk;
-        if (field_dct) {
-            /* Field DCT: even lines come from top blocks (0,1), odd lines from bottom (2,3) */
-            y_blk_row = (y & 1) ? 2 : 0;
-            y_in_blk  = y >> 1;
+    uint32_t *dst32 = (uint32_t *)out_1024;
+    const uint8_t *clip = g_clip_u8;
+
+    /* Process 2x2 pixel quads per chroma sample: 4x fewer BT.601 calculations, 0 multiplies, 0 branches! */
+    for (int cy = 0; cy < 8; ++cy) {
+        int y0 = cy * 2;
+        int y1 = y0 + 1;
+        const int16_t *yr0_l, *yr0_r, *yr1_l, *yr1_r;
+        if (!field_dct) {
+            int blk_top = (y0 >= 8) ? 2 : 0;
+            int row0    = y0 & 7;
+            yr0_l = &yblk[blk_top + 0][row0 * 8];
+            yr0_r = &yblk[blk_top + 1][row0 * 8];
+            yr1_l = yr0_l + 8;
+            yr1_r = yr0_r + 8;
         } else {
-            y_blk_row = (y >= 8) ? 2 : 0;
-            y_in_blk  = y & 7;
+            int frow = cy;
+            yr0_l = &yblk[0][frow * 8];
+            yr0_r = &yblk[1][frow * 8];
+            yr1_l = &yblk[2][frow * 8];
+            yr1_r = &yblk[3][frow * 8];
         }
-        uint8_t *dst = out_1024 + (size_t)y * 64u;
-        for (int x = 0; x < 16; ++x) {
-            int yb = y_blk_row + (x >> 3);
-            int Y  = (int)yblk[yb][y_in_blk * 8 + (x & 7)];
-            int Cb = (int)cb[cy * 8 + (x >> 1)];
-            int Cr = (int)cr[cy * 8 + (x >> 1)];
-            /* ITU-R BT.601 studio-swing YCbCr -> RGB (fixed-point << 10) */
-            int c = (Y - 16) * 1192;
-            int d = Cb - 128;
-            int e = Cr - 128;
-            int r = (c + 1634 * e + 512) >> 10;
-            int g = (c -  401 * d -  833 * e + 512) >> 10;
-            int b = (c + 2066 * d + 512) >> 10;
-            dst[0] = clamp_u8(r);
-            dst[1] = clamp_u8(g);
-            dst[2] = clamp_u8(b);
-            dst[3] = 0x80u; /* PS2 GS PSMCT32 opaque alpha = 0x80 */
-            dst += 4;
+        uint32_t *d0 = dst32 + y0 * 16;
+        uint32_t *d1 = dst32 + y1 * 16;
+        const int16_t *cbr = cb + cy * 8;
+        const int16_t *crr = cr + cy * 8;
+
+        for (int cx = 0; cx < 8; ++cx) {
+            uint8_t cbu = clip[(cbr[cx] + 384) & 1023];
+            uint8_t cru = clip[(crr[cx] + 384) & 1023];
+            int32_t rc  = g_cr_r[cru];
+            int32_t gc  = g_cb_g[cbu] + g_cr_g[cru];
+            int32_t bc  = g_cb_b[cbu];
+
+            const int16_t *p0 = (cx < 4) ? (yr0_l + cx * 2) : (yr0_r + (cx - 4) * 2);
+            const int16_t *p1 = (cx < 4) ? (yr1_l + cx * 2) : (yr1_r + (cx - 4) * 2);
+
+            int32_t c00 = g_y_tab[clip[(p0[0] + 384) & 1023]];
+            int32_t c01 = g_y_tab[clip[(p0[1] + 384) & 1023]];
+            int32_t c10 = g_y_tab[clip[(p1[0] + 384) & 1023]];
+            int32_t c11 = g_y_tab[clip[(p1[1] + 384) & 1023]];
+
+            d0[cx * 2 + 0] = pack_rgba_ps2(clip[((c00 + rc) >> 10) + 384],
+                                           clip[((c00 + gc) >> 10) + 384],
+                                           clip[((c00 + bc) >> 10) + 384]);
+            d0[cx * 2 + 1] = pack_rgba_ps2(clip[((c01 + rc) >> 10) + 384],
+                                           clip[((c01 + gc) >> 10) + 384],
+                                           clip[((c01 + bc) >> 10) + 384]);
+            d1[cx * 2 + 0] = pack_rgba_ps2(clip[((c10 + rc) >> 10) + 384],
+                                           clip[((c10 + gc) >> 10) + 384],
+                                           clip[((c10 + bc) >> 10) + 384]);
+            d1[cx * 2 + 1] = pack_rgba_ps2(clip[((c11 + rc) >> 10) + 384],
+                                           clip[((c11 + gc) >> 10) + 384],
+                                           clip[((c11 + bc) >> 10) + 384]);
         }
     }
 }
@@ -757,7 +865,9 @@ static int ipu_decode_idec_stream(ipu_bitreader_t *br, uint32_t ctrl, uint32_t c
 
         bool field_dct = dtd ? (br_read(br, 1u) != 0u) : false;
 
-        int16_t yblk[4][64], cb[64], cr[64];
+        int16_t yblk[4][64] __attribute__((aligned(16)));
+        int16_t cb[64]      __attribute__((aligned(16)));
+        int16_t cr[64]      __attribute__((aligned(16)));
         if (decode_intra_block(br, yblk[0], &dc_y,  false, q_scale, mp1, ivf, alt_scan, idp, qmat) < 0 ||
             decode_intra_block(br, yblk[1], &dc_y,  false, q_scale, mp1, ivf, alt_scan, idp, qmat) < 0 ||
             decode_intra_block(br, yblk[2], &dc_y,  false, q_scale, mp1, ivf, alt_scan, idp, qmat) < 0 ||
@@ -772,10 +882,8 @@ static int ipu_decode_idec_stream(ipu_bitreader_t *br, uint32_t ctrl, uint32_t c
     }
 
     /* Byte-align and advance to the next 0x000001 start code prefix */
-    if (br->bit_pos & 7u) {
-        br->bit_pos = (br->bit_pos + 7u) & ~7u;
-    }
-    uint32_t byte_pos = br->bit_pos >> 3;
+    uint32_t cur_bit = br_bit_pos(br);
+    uint32_t byte_pos = (cur_bit + 7u) >> 3;
     while (byte_pos + 3u < br->size_bytes) {
         if (br->buf[byte_pos] == 0x00u && br->buf[byte_pos + 1u] == 0x00u && br->buf[byte_pos + 2u] == 0x01u) {
             if (out_hit_sc) *out_hit_sc = true;
@@ -783,7 +891,7 @@ static int ipu_decode_idec_stream(ipu_bitreader_t *br, uint32_t ctrl, uint32_t c
         }
         byte_pos++;
     }
-    br->bit_pos = byte_pos << 3;
+    br_init(br, br->buf, br->size_bytes, byte_pos << 3);
     return (int)mb_count;
 }
 
@@ -791,12 +899,13 @@ int ps2cell_ipu_decode_idec_frame(const uint8_t *bitstream, uint32_t bit_len,
                                   uint8_t flags_byte, uint8_t *out_rgba_mbs,
                                   uint32_t max_mbs, uint32_t *out_bytes_consumed) {
     if (!bitstream || !out_rgba_mbs || max_mbs == 0u) return -1;
-    ipu_bitreader_t br = { bitstream, bit_len, 0u };
+    ipu_bitreader_t br;
+    br_init(&br, bitstream, bit_len, 0u);
     uint32_t ctrl = ((uint32_t)(flags_byte & ~0x04u)) << 16;
     uint32_t cmd  = (1u << 28) | (((uint32_t)((flags_byte >> 2) & 1u)) << 24) | (1u << 16);
     bool hit_sc = false;
     int mbs = ipu_decode_idec_stream(&br, ctrl, cmd, k_default_intra_qmat, out_rgba_mbs, max_mbs, &hit_sc);
-    if (out_bytes_consumed) *out_bytes_consumed = br.bit_pos >> 3;
+    if (out_bytes_consumed) *out_bytes_consumed = br_bit_pos(&br) >> 3;
     return mbs;
 }
 
@@ -865,7 +974,7 @@ static void ipu_compact_input(void) {
 /* Pull bytes from active DMAC Ch4 (toIPU) into in_buf; complete Ch4 once drained */
 static void ipu_refill_from_d4(void) {
     if (!g_ipu.d4_active || !g_ipu.mem_rd || !g_ipu.in_buf) return;
-    if ((g_ipu.in_bit_pos >> 3) >= 65536u || (IPU_IN_BUF_CAP - g_ipu.in_len) < g_ipu.d4_rem) {
+    if ((g_ipu.in_bit_pos >> 3) >= 262144u || (IPU_IN_BUF_CAP - g_ipu.in_len) < g_ipu.d4_rem) {
         ipu_compact_input();
     }
     uint32_t space = IPU_IN_BUF_CAP - g_ipu.in_len;
@@ -885,7 +994,8 @@ static void ipu_refill_from_d4(void) {
 
 static void ipu_update_top(void) {
     ipu_refill_from_d4();
-    ipu_bitreader_t br = { g_ipu.in_buf, g_ipu.in_len, g_ipu.in_bit_pos };
+    ipu_bitreader_t br;
+    br_init(&br, g_ipu.in_buf, g_ipu.in_len, g_ipu.in_bit_pos);
     g_ipu.top = (uint64_t)br_peek32(&br);
 }
 
@@ -935,25 +1045,29 @@ static void ipu_try_run_idec(void) {
         return; /* Keep idec_pending=true; D4 refill will resume it! */
     }
 
-    ipu_bitreader_t br = { g_ipu.in_buf, g_ipu.in_len, g_ipu.in_bit_pos + fb };
+    uint64_t t0 = ps2cell_time_us();
+    ipu_bitreader_t br;
+    br_init(&br, g_ipu.in_buf, g_ipu.in_len, g_ipu.in_bit_pos + fb);
     uint32_t max_mbs = IPU_OUT_BUF_CAP / 1024u;
     bool hit_sc = false;
     int mbs = ipu_decode_idec_stream(&br, g_ipu.ctrl, g_ipu.idec_cmd,
                                      g_ipu.iq_intra, g_ipu.out_buf, max_mbs, &hit_sc);
+    uint64_t dt_us = ps2cell_time_us() - t0;
     g_ipu.idec_pending = false;
 
     if (mbs > 0) {
-        g_ipu.in_bit_pos = br.bit_pos;
+        g_ipu.in_bit_pos = br_bit_pos(&br);
         g_ipu.out_len    = (uint32_t)mbs * 1024u;
         g_ipu.out_pos    = 0u;
         g_ipu.frames_decoded++;
         if (g_ipu.frames_decoded <= 5u || (g_ipu.frames_decoded % 60u) == 0u) {
-            ps2cell_log("ps2cell_ipu: decoded MPEG-2 frame #%u (%d MBs = %u B)\n",
-                        g_ipu.frames_decoded, mbs, g_ipu.out_len);
+            ps2cell_log("ps2cell_ipu: decoded MPEG-2 frame #%u (%d MBs, %u.%u ms)\n",
+                        g_ipu.frames_decoded, mbs,
+                        (unsigned)(dt_us / 1000ULL), (unsigned)((dt_us / 100ULL) % 10ULL));
         }
     } else {
         /* Error fallback: clear output buffer & advance to next start code cleanly */
-        g_ipu.in_bit_pos = br.bit_pos;
+        g_ipu.in_bit_pos = br_bit_pos(&br);
         uint32_t fb_bytes = g_ipu.d3_active ? g_ipu.d3_rem : 0u;
         if (fb_bytes > IPU_OUT_BUF_CAP) fb_bytes = IPU_OUT_BUF_CAP;
         if (fb_bytes > 0u) memset(g_ipu.out_buf, 0, fb_bytes);
@@ -963,7 +1077,9 @@ static void ipu_try_run_idec(void) {
                     g_ipu.frames_decoded);
     }
 
-    ipu_compact_input();
+    if ((g_ipu.in_bit_pos >> 3) >= 262144u) {
+        ipu_compact_input();
+    }
     ipu_update_top();
     g_ipu.cmd_res = g_ipu.top;
     ipu_drain_to_d3();
@@ -1066,7 +1182,9 @@ void ps2cell_ipu_write_cmd(uint32_t cmd) {
             uint32_t fb = cmd & 0x3Fu;
             ipu_refill_from_d4();
             g_ipu.in_bit_pos += fb;
-            ipu_compact_input();
+            if ((g_ipu.in_bit_pos >> 3) >= 262144u) {
+                ipu_compact_input();
+            }
             ipu_update_top();
             g_ipu.cmd_res = g_ipu.top;
             break;
@@ -1074,13 +1192,13 @@ void ps2cell_ipu_write_cmd(uint32_t cmd) {
         case 5u: { /* SETIQ: read 64 bytes of quant matrix from bitstream */
             uint32_t iqm = (cmd >> 27) & 1u;
             ipu_refill_from_d4();
-            ipu_bitreader_t br = { g_ipu.in_buf, g_ipu.in_len, g_ipu.in_bit_pos };
+            ipu_bitreader_t br;
+            br_init(&br, g_ipu.in_buf, g_ipu.in_len, g_ipu.in_bit_pos);
             uint8_t *dst = iqm ? g_ipu.iq_nonintra : g_ipu.iq_intra;
             for (int k = 0; k < 64; ++k) {
                 dst[k_scan_zigzag[k]] = (uint8_t)br_read(&br, 8u);
             }
-            g_ipu.in_bit_pos = br.bit_pos;
-            ipu_compact_input();
+            g_ipu.in_bit_pos = br_bit_pos(&br);
             ipu_update_top();
             g_ipu.cmd_res = 0ULL;
             break;
