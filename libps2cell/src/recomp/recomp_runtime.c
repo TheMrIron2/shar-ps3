@@ -19,25 +19,12 @@
 #undef pixel
 #undef bool
 #endif
-#if defined(PS2CELL_PS3)
-#include <sys/mutex.h>
-static sys_mutex_t g_isr_lock;
-static int g_isr_lock_inited = 0;
-static void isr_lock(void) {
-    if (!g_isr_lock_inited) {
-        sys_mutex_attr_t a; sysMutexAttrInitialize(a);
-        sysMutexCreate(&g_isr_lock, &a);
-        g_isr_lock_inited = 1;
-    }
-    sysMutexLock(g_isr_lock, 0);
-}
-static void isr_unlock(void) { sysMutexUnlock(g_isr_lock); }
-#else
-#include <pthread.h>
-static pthread_mutex_t g_isr_lock = PTHREAD_MUTEX_INITIALIZER;
-static void isr_lock(void)   { pthread_mutex_lock(&g_isr_lock); }
-static void isr_unlock(void) { pthread_mutex_unlock(&g_isr_lock); }
-#endif
+extern void ps2cell_isr_lock(void);
+extern void ps2cell_isr_unlock(void);
+extern void ps2cell_isr_enter(void);
+extern void ps2cell_isr_exit(void);
+static inline void isr_lock(void)   { ps2cell_isr_lock(); }
+static inline void isr_unlock(void) { ps2cell_isr_unlock(); }
 
 #define MAX_GUEST_THREADS  64
 #define MAX_GUEST_INTCS    32
@@ -123,6 +110,7 @@ static int guest_dmac_trampoline(int ch, void *arg, void *addr) {
     if (!slot || !slot->used || !slot->func || tls_dmac_depth >= 4u) return 0;
     uint32_t sp = 0x01FD8000u - tls_dmac_depth * 0x2000u;
     tls_dmac_depth++;
+    ps2cell_isr_enter();
     uint8_t *mem = recomp_mem_ptr();
     ps2_cpu_t dctx;
     ps2cell_recomp_cpu_reset(&dctx, slot->func, sp, g_main_gp);
@@ -130,6 +118,7 @@ static int guest_dmac_trampoline(int ch, void *arg, void *addr) {
     dctx.r[5] = (uint64_t)slot->arg;
     ps2cell_recomp_call(&dctx, mem, slot->func);
     int r = (int)(int32_t)dctx.r[2];
+    ps2cell_isr_exit();
     tls_dmac_depth--;
     return r;
 }
@@ -887,8 +876,10 @@ static void ps2cell_recomp_syscall_impl(ps2_cpu_t *ctx, uint8_t *mem, uint32_t r
             ret = ChangeThreadPriority((int)a0, (int)a1);
             break;
         case 0x2Bu: /* RotateThreadReadyQueue */
-        case 0x2Cu: /* iRotateThreadReadyQueue */
             ret = RotateThreadReadyQueue((int)a0);
+            break;
+        case 0x2Cu: /* iRotateThreadReadyQueue */
+            ret = iRotateThreadReadyQueue((int)a0);
             break;
         case 0x2Fu: /* GetThreadId */
             ret = GetThreadId();

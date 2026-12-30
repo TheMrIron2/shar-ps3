@@ -158,6 +158,8 @@ void     ps2cell_ee_cpu_release(void);
 int      ps2cell_ee_cpu_release_all(void);
 void     ps2cell_ee_cpu_reacquire(int depth);
 void     ps2cell_ee_cpu_yield_if_wanted(void);
+int      ps2cell_ee_cpu_owner_tid(void);
+int      ps2cell_intr_enabled(void);
 
 uint32_t ps2cell_mmio_rd32(uint32_t addr);
 uint64_t ps2cell_mmio_rd64(uint32_t addr);

@@ -145,11 +145,13 @@ typedef struct {
 
 static os_mutex_t   g_kern_lock;
 static os_mutex_t   g_timer_lock;
+static os_mutex_t   g_isr_lock;
 static os_mutex_t   g_ee_cpu_lock;
 static volatile uint32_t g_ee_cpu_waiters = 0u;
 static volatile int      g_ee_cpu_owner   = 0;
 static __thread int tls_ee_cpu_held = 0;
 static __thread int tls_ee_saved_intr = 1;
+static __thread int tls_in_isr = 0;
 static int          g_kern_inited = 0;
 static volatile int g_intr_enabled = 1;
 static ee_thread_t  g_threads[MAX_EE_THREADS];
@@ -254,8 +256,10 @@ static void *timer_pump_entry(void *arg)
                     /* Never wrap T_COUNT to 0 without firing the compare ISR (DI active):
                      * leave T_COUNT clamped at comp-1 so PS2_Microseconds() never jumps backwards! */
                     if (!g_intr_enabled) break;
-                    /* Lock-free seqlock odd->even around reset + ISR dispatch:
-                     * zero LV2 sys_mutex_lock syscalls on T_COUNT reads! */
+                    /* Strict lock hierarchy: g_ee_cpu_lock -> g_isr_lock -> g_timers[t].seq!
+                     * Acquire g_isr_lock BEFORE marking seq odd so another thread holding
+                     * g_isr_lock (e.g. INTC_VIF1 on SMT1) can NEVER deadlock on seq & 1! */
+                    os_mutex_lock(&g_isr_lock);
                     g_timers[t].seq++;
                     __sync_synchronize();
                     g_timers[t].last_fire_us += period_us;
@@ -266,6 +270,7 @@ static void *timer_pump_entry(void *arg)
                     dispatch_intc(INTC_TIM0 + t);
                     __sync_synchronize();
                     g_timers[t].seq++;
+                    os_mutex_unlock(&g_isr_lock);
                 }
             }
         }
@@ -300,11 +305,12 @@ static void *timer_pump_entry(void *arg)
             if (lf != 0ULL && now > lf && (now - lf) >= 3000000ULL &&
                 (last_wd_us == 0ULL || (now - last_wd_us) >= 3000000ULL)) {
                 last_wd_us = now;
-                ps2cell_log("  [WATCHDOG] no-flip=%llu ms tid1(pc=0x%08x ra=0x%08x sys=0x%02x rpc=0x%08x/%u) wait_sid=[%d,%d,%d,%d,%d,%d,%d]\n",
+                ps2cell_log("  [WATCHDOG] no-flip=%llu ms tid1(pc=0x%08x ra=0x%08x sys=0x%02x rpc=0x%08x/%u) ee_own=%d intr=%d wait_sid=[%d,%d,%d,%d,%d,%d,%d]\n",
                             (unsigned long long)((now - lf) / 1000ULL),
                             (unsigned)g_ps2cell_tid1_pc, (unsigned)g_ps2cell_tid1_ra,
                             (unsigned)g_ps2cell_tid1_sys,
                             (unsigned)g_ps2cell_last_rpc_sid, (unsigned)g_ps2cell_last_rpc_fno,
+                            g_ee_cpu_owner, g_intr_enabled,
                             g_threads[1].wait_sid, g_threads[2].wait_sid, g_threads[3].wait_sid,
                             g_threads[4].wait_sid, g_threads[5].wait_sid, g_threads[6].wait_sid,
                             g_threads[7].wait_sid);
@@ -325,6 +331,7 @@ static void ensure_kernel_init(void) {
     g_kern_inited = 1;
     os_mutex_init(&g_kern_lock);
     os_mutex_init(&g_timer_lock);
+    os_mutex_init(&g_isr_lock);
     os_mutex_init(&g_ee_cpu_lock);
     g_ee_cpu_waiters = 0u;
     memset(g_threads, 0, sizeof(g_threads));
@@ -369,6 +376,7 @@ void ps2cell_kernel_shutdown(void) {
     pthread_join(g_tick_thread, NULL);
 #endif
     os_mutex_destroy(&g_ee_cpu_lock);
+    os_mutex_destroy(&g_isr_lock);
     os_mutex_destroy(&g_timer_lock);
     os_mutex_destroy(&g_kern_lock);
     g_kern_inited = 0;
@@ -396,6 +404,7 @@ void ps2cell_ee_cpu_release(void) {
 }
 
 int ps2cell_ee_cpu_release_all(void) {
+    if (tls_in_isr > 0) return 0;
     int d = tls_ee_cpu_held;
     if (d > 0) {
         tls_ee_saved_intr = g_intr_enabled;
@@ -419,11 +428,25 @@ void ps2cell_ee_cpu_reacquire(int depth) {
     g_intr_enabled = tls_ee_saved_intr;
 }
 
+void ps2cell_isr_lock(void) {
+    ensure_kernel_init();
+    os_mutex_lock(&g_isr_lock);
+    tls_in_isr++;
+}
+
+void ps2cell_isr_unlock(void) {
+    if (tls_in_isr > 0) tls_in_isr--;
+    os_mutex_unlock(&g_isr_lock);
+}
+
+void ps2cell_isr_enter(void) { tls_in_isr++; }
+void ps2cell_isr_exit(void)  { if (tls_in_isr > 0) tls_in_isr--; }
+
 int ps2cell_ee_cpu_owner_tid(void) { return g_ee_cpu_owner; }
 int ps2cell_intr_enabled(void)     { return g_intr_enabled; }
 
 void ps2cell_ee_cpu_yield_if_wanted(void) {
-    if (__builtin_expect(g_ee_cpu_waiters == 0u || !g_intr_enabled || tls_ee_cpu_held <= 0, 1)) {
+    if (__builtin_expect(g_ee_cpu_waiters == 0u || !g_intr_enabled || tls_ee_cpu_held <= 0 || tls_in_isr > 0, 1)) {
         return;
     }
     int d = ps2cell_ee_cpu_release_all();
@@ -668,6 +691,7 @@ int ChangeThreadPriority(int tid, int prio) {
 
 int RotateThreadReadyQueue(int prio) {
     (void)prio;
+    if (tls_in_isr > 0) return 0;
     int d = ps2cell_ee_cpu_release_all();
     os_yield();
     ps2cell_ee_cpu_reacquire(d);
@@ -675,7 +699,8 @@ int RotateThreadReadyQueue(int prio) {
 }
 
 int iRotateThreadReadyQueue(int prio) {
-    return RotateThreadReadyQueue(prio);
+    (void)prio;
+    return 0;
 }
 
 extern int  ps2cell_vif_spu_active(void);
@@ -717,7 +742,7 @@ static int wakeup_thread_impl(int tid, int allow_yield) {
     if (t->status == THS_WAIT) woken = 1;
     os_cond_signal(&t->wake_cv);
     os_mutex_unlock(&t->lock);
-    if (allow_yield && woken && g_intr_enabled && tls_ee_cpu_held > 0) {
+    if (allow_yield && woken && g_intr_enabled && tls_ee_cpu_held > 0 && tls_in_isr == 0) {
         int my_tid = GetThreadId();
         if (my_tid > 0 && my_tid < MAX_EE_THREADS && t->priority < g_threads[my_tid].priority) {
             int d = ps2cell_ee_cpu_release_all();
@@ -841,7 +866,7 @@ static int signal_sema_impl(int sid, int allow_yield) {
         s->count++;
     }
     os_mutex_unlock(&s->lock);
-    if (allow_yield && woke_waiter && g_intr_enabled && tls_ee_cpu_held > 0) {
+    if (allow_yield && woke_waiter && g_intr_enabled && tls_ee_cpu_held > 0 && tls_in_isr == 0) {
         int d = ps2cell_ee_cpu_release_all();
         os_yield();
         ps2cell_ee_cpu_reacquire(d);

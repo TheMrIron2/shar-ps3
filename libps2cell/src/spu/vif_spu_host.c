@@ -458,6 +458,7 @@ void ps2cell_vif_spu_sync(void) {
     g_sh->in_head = g_local_in_head;
     if (g_rsx_worker_active) {
         if (g_sh->in_tail == g_local_in_head && g_sh->out_head == g_local_out_tail && !g_rsx_worker_busy) {
+            __asm__ volatile("lwsync" ::: "memory");
             return;
         }
         rsx_worker_wake();
