@@ -466,6 +466,7 @@ static void dmac_kick_channel(int ch) {
 }
 
 uint32_t ps2cell_mmio_rd32(uint32_t addr) {
+    ps2cell_ee_cpu_yield_if_wanted();
 #ifdef PS2CELL_RECOMP_TRACE
     static uint32_t g_mmio_trace_cnt = 0;
     if (g_mmio_trace_cnt < 40u) {
@@ -865,7 +866,9 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                 uint64_t tf0 = ps2cell_time_us();
                 gs->disp_fbp = (uint32_t)(val & 0x1FFu);
                 ps2_gs_flush_batch(gs);
+                int ee_d = ps2cell_ee_cpu_release_all();
                 ps2cell_rsx_end_frame_and_flip();
+                ps2cell_ee_cpu_reacquire(ee_d);
                 g_ps2cell_last_flip_us = ps2cell_time_us();
                 g_ps2cell_last_poll_us = g_ps2cell_last_flip_us;
                 if (!ps2cell_poll_system()) {

@@ -145,6 +145,9 @@ typedef struct {
 
 static os_mutex_t   g_kern_lock;
 static os_mutex_t   g_timer_lock;
+static os_mutex_t   g_ee_cpu_lock;
+static volatile uint32_t g_ee_cpu_waiters = 0u;
+static __thread int tls_ee_cpu_held = 0;
 static int          g_kern_inited = 0;
 static volatile int g_intr_enabled = 1;
 static ee_thread_t  g_threads[MAX_EE_THREADS];
@@ -320,6 +323,8 @@ static void ensure_kernel_init(void) {
     g_kern_inited = 1;
     os_mutex_init(&g_kern_lock);
     os_mutex_init(&g_timer_lock);
+    os_mutex_init(&g_ee_cpu_lock);
+    g_ee_cpu_waiters = 0u;
     memset(g_threads, 0, sizeof(g_threads));
     memset(g_semas, 0, sizeof(g_semas));
     memset(g_intc, 0, sizeof(g_intc));
@@ -361,9 +366,55 @@ void ps2cell_kernel_shutdown(void) {
 #else
     pthread_join(g_tick_thread, NULL);
 #endif
+    os_mutex_destroy(&g_ee_cpu_lock);
     os_mutex_destroy(&g_timer_lock);
     os_mutex_destroy(&g_kern_lock);
     g_kern_inited = 0;
+}
+
+/* ---------------- PS2 Single-Core EE Execution Serialization ---------------- */
+
+void ps2cell_ee_cpu_acquire(void) {
+    ensure_kernel_init();
+    if (tls_ee_cpu_held++ == 0) {
+        __sync_fetch_and_add(&g_ee_cpu_waiters, 1u);
+        os_mutex_lock(&g_ee_cpu_lock);
+        __sync_fetch_and_sub(&g_ee_cpu_waiters, 1u);
+    }
+}
+
+void ps2cell_ee_cpu_release(void) {
+    if (tls_ee_cpu_held <= 0) return;
+    if (--tls_ee_cpu_held == 0) {
+        os_mutex_unlock(&g_ee_cpu_lock);
+    }
+}
+
+int ps2cell_ee_cpu_release_all(void) {
+    int d = tls_ee_cpu_held;
+    if (d > 0) {
+        tls_ee_cpu_held = 0;
+        os_mutex_unlock(&g_ee_cpu_lock);
+    }
+    return d;
+}
+
+void ps2cell_ee_cpu_reacquire(int depth) {
+    if (depth <= 0) return;
+    ensure_kernel_init();
+    __sync_fetch_and_add(&g_ee_cpu_waiters, 1u);
+    os_mutex_lock(&g_ee_cpu_lock);
+    __sync_fetch_and_sub(&g_ee_cpu_waiters, 1u);
+    tls_ee_cpu_held = depth;
+}
+
+void ps2cell_ee_cpu_yield_if_wanted(void) {
+    if (__builtin_expect(g_ee_cpu_waiters == 0u || !g_intr_enabled || tls_ee_cpu_held <= 0, 1)) {
+        return;
+    }
+    int d = ps2cell_ee_cpu_release_all();
+    os_yield();
+    ps2cell_ee_cpu_reacquire(d);
 }
 
 /* ---------------- Hardware Timers (T0..T3) ---------------- */
@@ -603,7 +654,9 @@ int ChangeThreadPriority(int tid, int prio) {
 
 int RotateThreadReadyQueue(int prio) {
     (void)prio;
+    int d = ps2cell_ee_cpu_release_all();
     os_yield();
+    ps2cell_ee_cpu_reacquire(d);
     return 0;
 }
 
@@ -628,7 +681,11 @@ int SleepThread(void) {
     }
     while (t->wakeup_count <= 0) {
         t->status = THS_WAIT;
+        int d = ps2cell_ee_cpu_release_all();
         os_cond_wait(&t->wake_cv, &t->lock);
+        os_mutex_unlock(&t->lock);
+        ps2cell_ee_cpu_reacquire(d);
+        os_mutex_lock(&t->lock);
     }
     t->wakeup_count--;
     t->status = THS_RUN;
@@ -640,10 +697,20 @@ int WakeupThread(int tid) {
     ensure_kernel_init();
     if (tid <= 0 || tid >= MAX_EE_THREADS || !g_threads[tid].used) return -1;
     ee_thread_t *t = &g_threads[tid];
+    int woken = 0;
     os_mutex_lock(&t->lock);
     t->wakeup_count++;
+    if (t->status == THS_WAIT) woken = 1;
     os_cond_signal(&t->wake_cv);
     os_mutex_unlock(&t->lock);
+    if (woken && g_intr_enabled && tls_ee_cpu_held > 0) {
+        int my_tid = GetThreadId();
+        if (my_tid > 0 && my_tid < MAX_EE_THREADS && t->priority < g_threads[my_tid].priority) {
+            int d = ps2cell_ee_cpu_release_all();
+            os_yield();
+            ps2cell_ee_cpu_reacquire(d);
+        }
+    }
     return 0;
 }
 
@@ -742,17 +809,24 @@ int SignalSema(int sid) {
     ensure_kernel_init();
     if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
     ee_sema_t *s = &g_semas[sid];
+    int woke_waiter = 0;
     os_mutex_lock(&s->lock);
     if (s->waiters > 0) {
         /* True PS2 EE FIFO direct handoff: grant directly to the head waiter so a
          * yielding thread cannot barge in and re-acquire its own unlocked mutex! */
         s->waiters--;
         s->grant_ticket++;
+        woke_waiter = 1;
         os_cond_broadcast(&s->cv);
     } else if (s->count < s->max_count) {
         s->count++;
     }
     os_mutex_unlock(&s->lock);
+    if (woke_waiter && g_intr_enabled && tls_ee_cpu_held > 0) {
+        int d = ps2cell_ee_cpu_release_all();
+        os_yield();
+        ps2cell_ee_cpu_reacquire(d);
+    }
     return 0;
 }
 
@@ -784,16 +858,15 @@ int WaitSema(int sid) {
     uint32_t my_ticket = s->next_ticket++;
     s->waiters++;
     if (tid > 0 && tid < MAX_EE_THREADS) g_threads[tid].wait_sid = sid;
+    int ee_d = ps2cell_ee_cpu_release_all();
     while (s->used && (int32_t)(s->grant_ticket - my_ticket) <= 0) {
         os_cond_wait(&s->cv, &s->lock);
     }
     if (tid > 0 && tid < MAX_EE_THREADS) g_threads[tid].wait_sid = 0;
-    if (!s->used) {
-        os_mutex_unlock(&s->lock);
-        return -1;
-    }
+    int alive = s->used;
     os_mutex_unlock(&s->lock);
-    return sid;
+    ps2cell_ee_cpu_reacquire(ee_d);
+    return alive ? sid : -1;
 }
 
 int PollSema(int sid) {

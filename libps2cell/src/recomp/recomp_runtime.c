@@ -93,7 +93,9 @@ static void guest_thread_trampoline(void *p) {
     }
     ps2cell_recomp_cpu_reset(&tctx, gt->func, sp_top, gt->gp ? gt->gp : g_main_gp);
     tctx.r[4] = (uint64_t)gt->start_arg;
+    ps2cell_ee_cpu_acquire();
     ps2cell_recomp_call(&tctx, mem, gt->func);
+    ps2cell_ee_cpu_release();
 }
 
 static int guest_intc_trampoline(int cause, void *arg, void *addr) {
@@ -711,11 +713,23 @@ uint64_t g_prof_sys_us = 0ULL;
 
 static void ps2cell_recomp_syscall_impl(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num);
 
+void ps2cell_recomp_di(ps2_cpu_t *ctx) {
+    ctx->cop0_status &= ~0x00010000u;
+    DI();
+}
+
+void ps2cell_recomp_ei(ps2_cpu_t *ctx) {
+    ctx->cop0_status |= 0x00010000u;
+    EI();
+    ps2cell_ee_cpu_yield_if_wanted();
+}
+
 void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
     int is_main = (GetThreadId() == 1);
     uint64_t ts0 = is_main ? ps2cell_time_us() : 0ULL;
     ps2cell_recomp_syscall_impl(ctx, mem, raw_num);
     if (is_main) g_prof_sys_us += (ps2cell_time_us() - ts0);
+    ps2cell_ee_cpu_yield_if_wanted();
 }
 
 static void ps2cell_recomp_syscall_impl(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {

@@ -56,9 +56,20 @@ static void sif_unlock(void) { pthread_mutex_unlock(&g_sif_lock); }
 #define SIF_SID_MTAP_BASE       0x80000900u
 #define SIF_SID_LGDEV           0x046D046Du /* Logitech USB Wheel/Device IOP driver */
 
-static uint32_t g_next_mod_id = 16u;
-static uint32_t g_iop_heap_ptr = 0x00100000u;
-static uint32_t g_rpc_log_count = 0u;
+#define IOP_HEAP_BASE   0x00100000u
+#define IOP_HEAP_LIMIT  0x001FE000u
+#define IOP_HEAP_MAX_BLKS 64
+
+typedef struct {
+    uint32_t addr;
+    uint32_t size;
+    int      used;
+} iop_heap_blk_t;
+
+static uint32_t       g_next_mod_id = 16u;
+static iop_heap_blk_t g_iop_heap_blks[IOP_HEAP_MAX_BLKS];
+static uint32_t       g_iop_heap_count = 0u;
+static uint32_t       g_rpc_log_count = 0u;
 static uint32_t g_pad_dma_ea[2][4];
 #if defined(PS2CELL_PS3)
 static uint8_t  g_pad_last_raw[2][32];
@@ -79,6 +90,76 @@ static void read_guest_cstr(const uint8_t *mem, uint32_t ea, char *out, size_t m
 
 /* ---------------- Standard IOP RPC Server HLE Implementations ---------------- */
 
+static void iop_heap_reset(void) {
+    memset(g_iop_heap_blks, 0, sizeof(g_iop_heap_blks));
+    g_iop_heap_blks[0].addr = IOP_HEAP_BASE;
+    g_iop_heap_blks[0].size = IOP_HEAP_LIMIT - IOP_HEAP_BASE;
+    g_iop_heap_blks[0].used = 0;
+    g_iop_heap_count = 1u;
+}
+
+static uint32_t iop_heap_alloc(uint32_t sz) {
+    if (g_iop_heap_count == 0u) iop_heap_reset();
+    sz = (sz + 63u) & ~63u;
+    if (sz == 0u) sz = 64u;
+    for (uint32_t i = 0; i < g_iop_heap_count; ++i) {
+        if (!g_iop_heap_blks[i].used && g_iop_heap_blks[i].size >= sz) {
+            uint32_t addr = g_iop_heap_blks[i].addr;
+            uint32_t rem  = g_iop_heap_blks[i].size - sz;
+            if (rem >= 64u && g_iop_heap_count < IOP_HEAP_MAX_BLKS) {
+                for (uint32_t j = g_iop_heap_count; j > i + 1u; --j) {
+                    g_iop_heap_blks[j] = g_iop_heap_blks[j - 1u];
+                }
+                g_iop_heap_blks[i + 1u].addr = addr + sz;
+                g_iop_heap_blks[i + 1u].size = rem;
+                g_iop_heap_blks[i + 1u].used = 0;
+                g_iop_heap_blks[i].size = sz;
+                g_iop_heap_count++;
+            }
+            g_iop_heap_blks[i].used = 1;
+            return addr;
+        }
+    }
+    return 0u;
+}
+
+static void iop_heap_free(uint32_t addr) {
+    for (uint32_t i = 0; i < g_iop_heap_count; ++i) {
+        if (g_iop_heap_blks[i].used && g_iop_heap_blks[i].addr == addr) {
+            g_iop_heap_blks[i].used = 0;
+            /* Coalesce with next free block */
+            if (i + 1u < g_iop_heap_count && !g_iop_heap_blks[i + 1u].used) {
+                g_iop_heap_blks[i].size += g_iop_heap_blks[i + 1u].size;
+                for (uint32_t j = i + 1u; j + 1u < g_iop_heap_count; ++j) {
+                    g_iop_heap_blks[j] = g_iop_heap_blks[j + 1u];
+                }
+                g_iop_heap_count--;
+            }
+            /* Coalesce with previous free block */
+            if (i > 0u && !g_iop_heap_blks[i - 1u].used) {
+                g_iop_heap_blks[i - 1u].size += g_iop_heap_blks[i].size;
+                for (uint32_t j = i; j + 1u < g_iop_heap_count; ++j) {
+                    g_iop_heap_blks[j] = g_iop_heap_blks[j + 1u];
+                }
+                g_iop_heap_count--;
+            }
+            return;
+        }
+    }
+}
+
+static uint32_t iop_heap_free_bytes(int max_block) {
+    if (g_iop_heap_count == 0u) iop_heap_reset();
+    uint32_t total = 0u, largest = 0u;
+    for (uint32_t i = 0; i < g_iop_heap_count; ++i) {
+        if (!g_iop_heap_blks[i].used) {
+            total += g_iop_heap_blks[i].size;
+            if (g_iop_heap_blks[i].size > largest) largest = g_iop_heap_blks[i].size;
+        }
+    }
+    return max_block ? largest : total;
+}
+
 static int hle_rpc_iopheap(uint32_t sid, uint32_t fno, void *send_buf, int send_size,
                            void *recv_buf, int recv_size, void *user) {
     (void)sid; (void)user;
@@ -86,20 +167,23 @@ static int hle_rpc_iopheap(uint32_t sid, uint32_t fno, void *send_buf, int send_
     switch (fno) {
         case 1u: { /* AllocIopHeap(size) */
             uint32_t sz = (send_buf && send_size >= 4) ? ps2_rd_le32(send_buf) : 0u;
-            sz = (sz + 15u) & ~15u;
-            res = g_iop_heap_ptr;
-            g_iop_heap_ptr += sz;
+            res = iop_heap_alloc(sz);
             break;
         }
-        case 2u: /* FreeIopHeap(addr) */
+        case 2u: { /* FreeIopHeap(addr) */
+            uint32_t addr = (send_buf && send_size >= 4) ? ps2_rd_le32(send_buf) : 0u;
+            iop_heap_free(addr);
             res = 0u;
             break;
+        }
         case 3u: /* LoadIopHeap */
             res = 0u;
             break;
-        case 4u: /* QueryMaxFreeMemSize / TotalFreeMemSize */
-        case 5u:
-            res = (g_iop_heap_ptr < 0x00200000u) ? (0x00200000u - g_iop_heap_ptr) : 0x00010000u;
+        case 4u: /* QueryMaxFreeMemSize */
+            res = iop_heap_free_bytes(1);
+            break;
+        case 5u: /* QueryTotalFreeMemSize */
+            res = iop_heap_free_bytes(0);
             break;
         default:
             res = 0u;
@@ -783,7 +867,7 @@ void ps2cell_hle_sif_init(void) {
     }
 #endif
     g_next_mod_id = 16u;
-    g_iop_heap_ptr = 0x00100000u;
+    iop_heap_reset();
     g_rpc_log_count = 0u;
     memset(g_pad_dma_ea, 0, sizeof(g_pad_dma_ea));
 #if defined(PS2CELL_PS3)
@@ -880,9 +964,14 @@ void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
     extern volatile uint32_t g_ps2cell_last_rpc_fno;
     g_ps2cell_last_rpc_sid = sid;
     g_ps2cell_last_rpc_fno = fno;
+    /* Release EE single-core execution lock around slow blocking host I/O (CDVD/MC)
+     * so tid=1 stays smooth while background I/O threads read ISO/MC files! */
+    int slow_io = (sid == SIF_SID_CDVD_NCMD || sid == SIF_SID_CDVD_SEARCHFILE || sid == SIF_SID_MCMAN);
+    int ee_d = slow_io ? ps2cell_ee_cpu_release_all() : 0;
     sif_lock();
     int rc = ps2cell_iop_call_rpc_by_sid(sid, fno, sbuf, send_size, rbuf, recv_size);
     sif_unlock();
+    if (ee_d > 0) ps2cell_ee_cpu_reacquire(ee_d);
     if (rc < 0 && g_rpc_log_count < 80u) {
         g_rpc_log_count++;
         ps2cell_log("ps2cell_sif_hle: unhandled custom RPC sid=0x%08x fno=%u send=%d recv=%d\n",

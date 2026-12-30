@@ -161,7 +161,9 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    ps2cell_ee_cpu_acquire();
     ps2cell_recomp_call(&cpu, mem, entry_pc);
+    ps2cell_ee_cpu_release();
 
     ps2cell_log("recomp_main: guest exited (halt=%u, pc=0x%08x, syscalls=%llu, indirect=%llu)\n",
                 cpu.halt, cpu.pc,

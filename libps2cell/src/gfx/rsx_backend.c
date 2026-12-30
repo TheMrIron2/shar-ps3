@@ -28,21 +28,22 @@ extern const uint8_t gs_base_fpo[];
 
 #define RSX_CMD_SIZE          (4u * 1024u * 1024u)
 #define RSX_MAIN_POOL_SIZE    (64u * 1024u * 1024u)
-/* 16 MB vertex ring holds ~524k expanded vertices (>5 full Level-1 3D frames in flight,
- * preventing triple-buffered RSX from ever reading overwritten ring memory!) */
-#define RSX_VTX_RING_SIZE     (16u * 1024u * 1024u - 128u)
-#define RSX_DUMMY_TEX_OFS     (16u * 1024u * 1024u - 128u)
+/* 20 MB vertex ring holds ~655k expanded vertices (plus flip-label wrap guard so
+ * triple-buffered RSX can NEVER read overwritten vertex ring memory while driving!) */
+#define RSX_VTX_RING_SIZE     (20u * 1024u * 1024u - 128u)
+#define RSX_DUMMY_TEX_OFS     (20u * 1024u * 1024u - 128u)
 #define RSX_FMV_TEX_W         640u
 #define RSX_FMV_TEX_H         448u
 #define RSX_FMV_TEX_PITCH     (RSX_FMV_TEX_W * 4u) /* 2560 B (>= 64 B RSX linear pitch floor) */
 #define RSX_FMV_TEX_SIZE      (RSX_FMV_TEX_PITCH * RSX_FMV_TEX_H)
-#define RSX_FMV_TEX_OFS       (16u * 1024u * 1024u)
+#define RSX_FMV_TEX_OFS       (20u * 1024u * 1024u)
 #define RSX_TEX_POOL_START    (RSX_FMV_TEX_OFS + ((RSX_FMV_TEX_SIZE + 127u) & ~127u))
 #define RSX_NUM_BUFFERS       3u
+#define RSX_LABEL_FLIP        64u
 #define RSX_TEX_CACHE_SLOTS   512u
 #define RSX_CONTENT_SETS      512u
 #define RSX_CONTENT_WAYS      4u
-#define RSX_FP_RING_SLOTS     256u
+#define RSX_FP_RING_SLOTS     512u
 
 typedef struct rsx_gs_vtx {
     float   x, y, z;
@@ -97,6 +98,8 @@ static uint32_t        g_depth_ofs = 0;
 static uint32_t        g_cur_buf = 0;
 static volatile uint32_t g_flips_done = 0;
 static uint32_t        g_flips_queued = 0;
+static uint32_t        g_vtx_wrap_flip = 0;
+static uint32_t        g_vblank_flip_hist[2] = { 0u, 0u };
 static bool            g_tile_bound[RSX_NUM_BUFFERS + 1u];
 static bool            g_zcull_bound = false;
 static bool            g_rsx_inited = false;
@@ -104,6 +107,49 @@ static bool            g_rsx_inited = false;
 static void rsx_on_flip(const u32 head) {
     (void)head;
     g_flips_done++;
+}
+
+/* Real-PS3 RSX coalesces multiple flips occurring before a single VSync retrace into ONE
+ * rsx_on_flip() callback, leaving g_flips_done permanently behind g_flips_queued (causing a
+ * 16.7ms synchronous VSync stall on every frame!). Resync from RSX_LABEL_FLIP two retraces
+ * behind (proven in fzgx-ps3/ps3/gx/rsxdev_cell.c) so g_flips_done can never drift! */
+static void rsx_on_vblank(const u32 head) {
+    (void)head;
+    uint32_t two_ago = g_vblank_flip_hist[1];
+    if ((int32_t)(two_ago - g_flips_done) > 0) {
+        g_flips_done = two_ago;
+    }
+    g_vblank_flip_hist[1] = g_vblank_flip_hist[0];
+    g_vblank_flip_hist[0] = *(volatile u32 *)gcmGetLabelAddress(RSX_LABEL_FLIP);
+}
+
+static inline uint32_t align_up(uint32_t v, uint32_t a) {
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static uint32_t rsx_alloc_vtx_ring(uint32_t vbytes) {
+    uint32_t vofs = align_up(g_vtx_cursor, 16u);
+    if (vofs + vbytes > RSX_VTX_RING_SIZE) {
+        /* Guarantee RSX has retired the frame that previously occupied offset 0 before wrapping */
+        if (g_vtx_wrap_flip > g_flips_queued) {
+            /* Current single frame exceeded full 20 MB vertex ring: drain RSX synchronously */
+            rsxFinish(g_rsx_ctx, 0x56545857u);
+        } else if (g_vtx_wrap_flip > 0u) {
+            volatile u32 *lbl = (volatile u32 *)gcmGetLabelAddress(RSX_LABEL_FLIP);
+            if ((int32_t)(g_vtx_wrap_flip - *lbl) > 0) {
+                rsxFlushBuffer(g_rsx_ctx);
+                while ((int32_t)(g_vtx_wrap_flip - *lbl) > 0 && ps2cell_poll_system()) {
+                    usleep(50);
+                }
+            }
+        }
+        vofs = 0u;
+        g_vtx_wrap_flip = g_flips_queued + 1u;
+    } else if (vofs == 0u) {
+        g_vtx_wrap_flip = g_flips_queued + 1u;
+    }
+    g_vtx_cursor = vofs + vbytes;
+    return vofs;
 }
 
 /* NV40 Shader objects & cached uniform indices */
@@ -162,10 +208,6 @@ static uint32_t g_bound_sc_x    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_y    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_w    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_h    = 0xFFFFFFFFu;
-
-static uint32_t align_up(uint32_t v, uint32_t a) {
-    return (v + a - 1u) & ~(a - 1u);
-}
 
 static uint32_t rsx_tile_pitch(uint32_t bytes_per_row) {
     static const uint32_t k_pitches[] = {
@@ -402,16 +444,16 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
             dst[i] = (a << 24) | (r << 16) | (g << 8) | b;
         }
     } else {
-        /* Small width (< 16px): decode tightly then expand rows to 64-byte pitch */
-        uint32_t tmp_px[16u * 1024u];
+        /* Small width (< 16px): decode tightly into static scratch (never 64 KB on stack!) */
+        static uint32_t s_tmp_px[16u * 1024u];
         if (tw * th > 16u * 1024u ||
-            ps2_gs_decode_tex0_rgba8(gs->vram, tex0, tmp_px, tw * th) < 0) {
+            ps2_gs_decode_tex0_rgba8(gs->vram, tex0, s_tmp_px, tw * th) < 0) {
             return NULL;
         }
         for (uint32_t y = 0; y < th; ++y) {
             uint32_t *row = (uint32_t *)(dst_bytes + y * pitch);
             for (uint32_t x = 0; x < tw; ++x) {
-                uint32_t c = tmp_px[y * tw + x];
+                uint32_t c = s_tmp_px[y * tw + x];
                 uint32_t r = (c >> 0)  & 0xFFu;
                 uint32_t g = (c >> 8)  & 0xFFu;
                 uint32_t b = (c >> 16) & 0xFFu;
@@ -673,12 +715,9 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         }
     }
 
-    /* Pack vertices into RSX-mapped Main Memory dynamic ring (normalizing FST=1 UVs on CPU) */
+    /* Pack vertices into RSX-mapped Main Memory dynamic ring (guarded against wrap overwrite!) */
     uint32_t vbytes = count * (uint32_t)sizeof(rsx_gs_vtx_t);
-    uint32_t vofs = align_up(g_vtx_cursor, 16u);
-    if (vofs + vbytes > RSX_VTX_RING_SIZE) {
-        vofs = 0u;
-    }
+    uint32_t vofs = rsx_alloc_vtx_ring(vbytes);
     rsx_gs_vtx_t *dst = (rsx_gs_vtx_t *)(g_main_pool + vofs);
     if (fst && tme) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -697,7 +736,6 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
             dst[i].pad = 0.0f;
         }
     }
-    g_vtx_cursor = vofs + vbytes;
     uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
 
     uint32_t tfx  = (uint32_t)((tex0 >> 35) & 3u);
@@ -726,18 +764,23 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         }
     }
     if (fp_ofs == 0xFFFFFFFFu) {
+        if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
+            /* Drain RSX before reclaiming VRAM FP slots so live draws never read patched ucode */
+            rsxFinish(g_rsx_ctx, 0x46505652u);
+            g_fp_variant_count = 0u;
+            g_fp_slot_cursor = 0u;
+            g_bound_fp_ofs = 0xFFFFFFFFu;
+        }
         uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
         g_fp_slot_cursor++;
         fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
         if (g_fp_mode_c) {
             rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c, fp_mode, fp_ofs, GCM_LOCATION_RSX);
         }
-        if (g_fp_variant_count < RSX_FP_RING_SLOTS) {
-            memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(fp_mode));
-            g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
-            g_fp_variants[g_fp_variant_count].valid = 1u;
-            g_fp_variant_count++;
-        }
+        memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(fp_mode));
+        g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
+        g_fp_variants[g_fp_variant_count].valid = 1u;
+        g_fp_variant_count++;
     }
     if (g_bound_fp_ofs != fp_ofs) {
         rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
@@ -816,7 +859,11 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
     }
 
     gcmSetFlipMode(GCM_FLIP_VSYNC);
+    *(volatile u32 *)gcmGetLabelAddress(RSX_LABEL_FLIP) = 0u;
+    g_vblank_flip_hist[0] = 0u;
+    g_vblank_flip_hist[1] = 0u;
     gcmSetFlipHandler(rsx_on_flip);
+    gcmSetVBlankHandler(rsx_on_vblank);
     memset(g_tile_bound, 0, sizeof(g_tile_bound));
     g_zcull_bound = false;
 
@@ -895,15 +942,21 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
     g_fp_tscale_c = NULL;
     g_fp_tex0     = rsxFragmentProgramGetAttrib(g_fp, "u_tex0");
 
-    /* Queue initial flip to buffer 0 so scanout starts immediately without Frame-0 deadlock! */
-    g_flips_done   = 0;
-    g_flips_queued = 0;
+    /* Queue initial flip to buffer 0 and wait for completion so g_flips_queued == g_flips_done == 1 */
+    g_flips_done    = 0u;
+    g_flips_queued  = 0u;
+    g_vtx_wrap_flip = 1u;
+    rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_FLIP, 1u);
     gcmSetFlip(g_rsx_ctx, 0);
     rsxFlushBuffer(g_rsx_ctx);
     gcmSetWaitFlip(g_rsx_ctx);
-    g_flips_queued = 1;
-    g_cur_buf      = 1;
-    g_rsx_inited   = true;
+    rsxFinish(g_rsx_ctx, 0x1017u);
+    g_flips_queued  = 1u;
+    g_flips_done    = 1u;
+    g_vblank_flip_hist[0] = 1u;
+    g_vblank_flip_hist[1] = 1u;
+    g_cur_buf       = 1u;
+    g_rsx_inited    = true;
 
     ps2cell_log("ps2cell_rsx: %ux%u (padded=%u, pitch=%u, fp=%u B, pool=0x%x, vp_c=%p/%p, fp_c=%p)\n",
                 g_fb_w, g_fb_h, g_fb_h_padded, g_color_pitch, (unsigned)fp_sz, g_main_pool_ofs,
@@ -1031,24 +1084,28 @@ static void rsx_present_direct_vram_fb(void) {
         }
     }
     if (fp_ofs == 0xFFFFFFFFu) {
+        if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
+            /* Drain RSX before reclaiming VRAM FP slots so live draws never read patched ucode */
+            rsxFinish(g_rsx_ctx, 0x46505652u);
+            g_fp_variant_count = 0u;
+            g_fp_slot_cursor = 0u;
+            g_bound_fp_ofs = 0xFFFFFFFFu;
+        }
         uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
         g_fp_slot_cursor++;
         fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
         if (g_fp_mode_c) {
             rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c, fp_mode, fp_ofs, GCM_LOCATION_RSX);
         }
-        if (g_fp_variant_count < RSX_FP_RING_SLOTS) {
-            memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(fp_mode));
-            g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
-            g_fp_variants[g_fp_variant_count].valid = 1u;
-            g_fp_variant_count++;
-        }
+        memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(fp_mode));
+        g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
+        g_fp_variants[g_fp_variant_count].valid = 1u;
+        g_fp_variant_count++;
     }
     rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
 
     uint32_t vbytes = 6u * (uint32_t)sizeof(rsx_gs_vtx_t);
-    uint32_t vofs = align_up(g_vtx_cursor, 16u);
-    if (vofs + vbytes > RSX_VTX_RING_SIZE) vofs = 0u;
+    uint32_t vofs = rsx_alloc_vtx_ring(vbytes);
     rsx_gs_vtx_t *q = (rsx_gs_vtx_t *)(g_main_pool + vofs);
     static const float k_qx[6] = { 0.0f, 640.0f, 640.0f,   0.0f, 640.0f,   0.0f };
     static const float k_qy[6] = { 0.0f,   0.0f, 448.0f,   0.0f, 448.0f, 448.0f };
@@ -1059,7 +1116,6 @@ static void rsx_present_direct_vram_fb(void) {
         q[i].r = 0x80u; q[i].g = 0x80u; q[i].b = 0x80u; q[i].a = 0x80u;
         q[i].s = k_qs[i]; q[i].t = k_qt[i]; q[i].q = 1.0f; q[i].pad = 0.0f;
     }
-    g_vtx_cursor = vofs + vbytes;
     uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
     uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
     u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
@@ -1105,12 +1161,13 @@ void ps2cell_rsx_end_frame_and_flip(void) {
         g_prof_rsx_draws = g_prof_rsx_l1_hit = g_prof_rsx_c_hit = g_prof_rsx_tex_dec = g_prof_rsx_fp_bind = 0u;
         g_prof_rsx_draw_us = g_prof_rsx_hash_us = g_prof_rsx_dec_us = 0ULL;
     }
+    rsxSetWriteBackendLabel(g_rsx_ctx, RSX_LABEL_FLIP, g_flips_queued + 1u);
     gcmSetFlip(g_rsx_ctx, g_cur_buf);
     rsxFlushBuffer(g_rsx_ctx);
     g_flips_queued++;
     g_cur_buf = (g_cur_buf + 1u) % RSX_NUM_BUFFERS;
-    /* Wait AFTER queuing flip so the NEXT g_cur_buf is guaranteed off-screen (not currently
-     * scanning out or queued!) before ps2cell_rsx_begin_frame() clears and draws into it! */
+    /* Wait ONLY while 2 flips are still uncompleted so the next g_cur_buf is guaranteed
+     * off-screen before begin_frame() clears it, with ZERO VSync stall when < 60 FPS! */
     while ((int32_t)(g_flips_queued - g_flips_done) >= (int32_t)(RSX_NUM_BUFFERS - 1u) && ps2cell_poll_system()) {
         usleep(200);
     }

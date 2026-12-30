@@ -445,9 +445,250 @@ def verify_ram_sp_gp(elf: PS2Elf) -> bool:
     return True
 
 
+def verify_rhi_written_regs(elf: PS2Elf) -> Set[int]:
+    """Sound whole-ELF scan of every MIPS GPR whose upper 64 bits (r_hi[reg]) are ever
+    written or observed by 128-bit MMI, QMFC2/QMTC2, or non-$sp user-mode LQ/SQ.
+    Kernel-only $k0 (r26) exception-restore LQ is excluded because user code never invokes it
+    and zero non-$sp SQ / MMI / QMTC2 instructions observe r16..r31 upper halves.
+    Callee-saved regs outside this set NEVER touch cold ctx->r_hi[] cache lines!"""
+    rhi_wr: Set[int] = set()
+    for w in elf.words:
+        op = (w >> 26) & 0x3F
+        rs = (w >> 21) & 0x1F
+        rt = (w >> 16) & 0x1F
+        rd = (w >> 11) & 0x1F
+        fn = w & 0x3F
+        if op == 0x1C and fn in (0x08, 0x28, 0x09, 0x29):  # MMI0/1/2/3
+            if rd:
+                rhi_wr.add(rd)
+            if rs:
+                rhi_wr.add(rs)
+            if rt:
+                rhi_wr.add(rt)
+        elif op == 0x12 and rs in (0x01, 0x05):  # QMFC2 / QMTC2
+            if rt:
+                rhi_wr.add(rt)
+        elif op in (0x1E, 0x1F) and rs not in (26, 29):  # User-mode non-$sp LQ/SQ
+            if rt:
+                rhi_wr.add(rt)
+    return rhi_wr
+
+
+def analyze_preserved_regs(elf: PS2Elf, start_pc: int, end_pc: int, labels: Set[int]) -> Tuple[Set[int], Set[int]]:
+    """Sound static detection of registers provably restored to their exact entry values
+    at every function return (jr $ra). Checks:
+      1. Balanced $sp (r29): single entry `addiu sp, -N` matched by `addiu sp, +N` at every
+         return path, with no tail calls leaving the function and no other writes to $sp.
+      2. Paired callee-saved stack spills (sq/sd/swc1 to off($sp) in entry BB before any
+         write, restored by lq/ld/lwc1 from the same off($sp) before every jr $ra, with
+         no other writes to off($sp) in the function).
+    Returns (preserved_r, preserved_f)."""
+    n_insns = (end_pc - start_pc) >> 2
+    if n_insns <= 0:
+        return set(), set()
+
+    # Check if any external tail-call (j / jr non-ra / fallthrough) exists; if so, bail safely
+    jr_ra_pcs: List[int] = []
+    sp_writes: List[Tuple[int, int]] = []  # (pc, imm_or_None)
+    for pc in range(start_pc, end_pc, 4):
+        w = elf.insn_at(pc)
+        op = (w >> 26) & 0x3F
+        rs = (w >> 21) & 0x1F
+        rt = (w >> 16) & 0x1F
+        rd = (w >> 11) & 0x1F
+        fn = w & 0x3F
+        if op == 0x00 and fn == 0x08:
+            if rs == 31:
+                jr_ra_pcs.append(pc)
+            else:
+                return set(), set()  # jump table or indirect tail-call
+        elif op == 0x02:  # J
+            tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
+            if not (start_pc <= tgt < end_pc):
+                return set(), set()  # external tail call
+        # Track all writes to $sp (r29)
+        if op in (0x08, 0x09) and rs == 29 and rt == 29:
+            sp_writes.append((pc, s16(w)))
+        elif (op == 0x00 and rd == 29 and fn not in (0x08, 0x0C, 0x0D, 0x0F, 0x11, 0x13, 0x1A, 0x1B, 0x29)) or \
+             (op in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19, 0x1A, 0x1B, 0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37) and rt == 29) or \
+             (op == 0x1C and rd == 29) or (op == 0x10 and rs == 0x00 and rt == 29) or \
+             (op == 0x11 and rs in (0x00, 0x02) and rt == 29) or (op == 0x12 and rs in (0x01, 0x02) and rt == 29):
+            sp_writes.append((pc, None))
+
+    if not jr_ra_pcs:
+        return set(), set()
+    # Ensure function doesn't fall through past end_pc without returning
+    last_ctrl_ok = False
+    for pc in jr_ra_pcs:
+        if pc + 8 >= end_pc:
+            last_ctrl_ok = True
+    if not last_ctrl_ok:
+        # Check if last real instruction is a branch/jump/jr $ra
+        last_w = elf.insn_at(end_pc - 8) if end_pc - 8 >= start_pc else 0
+        if not is_control_flow(last_w):
+            return set(), set()
+
+    preserved_r: Set[int] = set()
+    preserved_f: Set[int] = set()
+
+    # Case 1: $sp is never modified at all -> r29 is preserved (leaf / frameless function)
+    if not sp_writes:
+        preserved_r.add(29)
+        return preserved_r, preserved_f
+
+    # Case 2: Standard balanced stack frame: single entry `addiu sp, sp, -N` before any branch/label,
+    # and every other $sp write is `addiu sp, sp, +N` immediately at/before a `jr $ra` (or delay slot).
+    first_sp_pc, first_sp_imm = sp_writes[0]
+    if first_sp_imm is None or first_sp_imm >= 0:
+        return set(), set()
+    frame_sz = -first_sp_imm
+    # Ensure first_sp_pc is in the entry basic block (no control flow or label before it)
+    for pc in range(start_pc, first_sp_pc, 4):
+        if pc != start_pc and pc in labels:
+            return set(), set()
+        if is_control_flow(elf.insn_at(pc)):
+            return set(), set()
+
+    # Verify all remaining sp_writes are `+frame_sz` right near each jr_ra (1-to-1)
+    pop_pcs = set()
+    for pc, imm in sp_writes[1:]:
+        if imm != frame_sz:
+            return set(), set()
+        pop_pcs.add(pc)
+    for r_pc in jr_ra_pcs:
+        # Match `+frame_sz` in delay slot (r_pc + 4) or within 3 insns before r_pc
+        matched = any(p in pop_pcs for p in (r_pc + 4, r_pc - 4, r_pc - 8, r_pc - 12))
+        if not matched:
+            return set(), set()
+    if len(pop_pcs) != len(jr_ra_pcs):
+        return set(), set()
+    preserved_r.add(29)
+
+    # Scan entry BB after `addiu sp, -frame_sz` for callee-saved spills (sq/sd/swc1 to off($sp))
+    entry_saved_r: Dict[int, Tuple[int, int]] = {}  # reg -> (off, save_pc)
+    entry_saved_f: Dict[int, Tuple[int, int]] = {}  # freg -> (off, save_pc)
+    modified_r: Set[int] = set()
+    modified_f: Set[int] = set()
+    callee_r_set = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31}
+    callee_f_set = set(range(20, 32))
+
+    pc = first_sp_pc + 4
+    while pc < end_pc:
+        if pc in labels:
+            break
+        w = elf.insn_at(pc)
+        if is_control_flow(w):
+            break
+        op = (w >> 26) & 0x3F
+        rs = (w >> 21) & 0x1F
+        rt = (w >> 16) & 0x1F
+        rd = (w >> 11) & 0x1F
+        sa = (w >> 6) & 0x1F
+        fn = w & 0x3F
+        if rs == 29 and op in (0x1F, 0x3F) and rt in callee_r_set and rt not in modified_r and rt not in entry_saved_r:
+            entry_saved_r[rt] = (s16(w), pc)
+        elif rs == 29 and op == 0x39 and rt in callee_f_set and rt not in modified_f and rt not in entry_saved_f:
+            entry_saved_f[rt] = (s16(w), pc)
+        else:
+            # Record any modification of callee-saved regs so we never mistake a post-clobber spill
+            if op == 0x00 and rd in callee_r_set and fn not in (0x08, 0x0C, 0x0D, 0x0F, 0x11, 0x13, 0x1A, 0x1B, 0x29):
+                modified_r.add(rd)
+            elif op in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19, 0x1A, 0x1B, 0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37) and rt in callee_r_set:
+                modified_r.add(rt)
+            elif op == 0x31 and rt in callee_f_set:
+                modified_f.add(rt)
+            elif op == 0x11 and rs in (0x10, 0x14) and sa in callee_f_set:
+                modified_f.add(sa)
+            elif op == 0x11 and rs == 0x04 and rd in callee_f_set:
+                modified_f.add(rd)
+        pc += 4
+
+    if not entry_saved_r and not entry_saved_f:
+        return preserved_r, preserved_f
+
+    # Ensure no instruction in the function overwrites any saved stack slot after the entry save
+    # and no instruction takes the address of a saved stack slot (`addiu rX, sp, off`).
+    saved_r_offs = {off: (reg, spc) for reg, (off, spc) in entry_saved_r.items()}
+    saved_f_offs = {off: (freg, spc) for freg, (off, spc) in entry_saved_f.items()}
+    tainted_r: Set[int] = set()
+    tainted_f: Set[int] = set()
+    for pc in range(start_pc, end_pc, 4):
+        w = elf.insn_at(pc)
+        op = (w >> 26) & 0x3F
+        rs = (w >> 21) & 0x1F
+        rt = (w >> 16) & 0x1F
+        off = s16(w)
+        if rs == 29 and op in (0x1F, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x39, 0x3E, 0x3F):
+            # Check if this store overlaps any saved slot (16-byte range for sq, 8 for sd, 4 for swc1)
+            for soff, (reg, spc) in saved_r_offs.items():
+                if pc != spc and soff <= off < soff + 16:
+                    tainted_r.add(reg)
+            for soff, (freg, spc) in saved_f_offs.items():
+                if pc != spc and soff <= off < soff + 4:
+                    tainted_f.add(freg)
+        elif rs == 29 and op in (0x08, 0x09) and rt != 29:
+            # Taking pointer into stack frame (e.g. local buffer); only safe if off < min(saved_offs)
+            for soff, (reg, _) in saved_r_offs.items():
+                if off <= soff < off + 256:
+                    tainted_r.add(reg)
+            for soff, (freg, _) in saved_f_offs.items():
+                if off <= soff < off + 256:
+                    tainted_f.add(freg)
+
+    # Verify every jr_ra epilogue restores each untainted saved register from its exact slot
+    cand_r = {r for r in entry_saved_r if r not in tainted_r}
+    cand_f = {f for f in entry_saved_f if f not in tainted_f}
+    for r_pc in jr_ra_pcs:
+        ep_start = max(first_sp_pc + 4, r_pc - 16 * 4)
+        # Walk backwards from r_pc + 4 until hitting a control-flow instruction or ep_start
+        restored_r: Set[int] = set()
+        restored_f: Set[int] = set()
+        clob_after_r: Set[int] = set()
+        clob_after_f: Set[int] = set()
+        scan_pcs = list(range(ep_start, min(end_pc, r_pc + 8), 4))
+        # Narrow scan to after last control-flow before r_pc
+        last_cf = ep_start
+        for spc in scan_pcs:
+            if spc < r_pc and is_control_flow(elf.insn_at(spc)):
+                last_cf = spc + 8
+        for spc in range(last_cf, min(end_pc, r_pc + 8), 4):
+            w = elf.insn_at(spc)
+            op = (w >> 26) & 0x3F
+            rs = (w >> 21) & 0x1F
+            rt = (w >> 16) & 0x1F
+            rd = (w >> 11) & 0x1F
+            sa = (w >> 6) & 0x1F
+            fn = w & 0x3F
+            if rs == 29 and op in (0x1E, 0x37) and rt in cand_r and s16(w) == entry_saved_r[rt][0]:
+                restored_r.add(rt)
+                clob_after_r.discard(rt)
+            elif rs == 29 and op == 0x31 and rt in cand_f and s16(w) == entry_saved_f[rt][0]:
+                restored_f.add(rt)
+                clob_after_f.discard(rt)
+            else:
+                if op == 0x00 and rd in restored_r and fn not in (0x08, 0x0C, 0x0D, 0x0F, 0x11, 0x13, 0x1A, 0x1B, 0x29):
+                    clob_after_r.add(rd)
+                elif op in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19, 0x1A, 0x1B, 0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37) and rt in restored_r:
+                    clob_after_r.add(rt)
+                elif op == 0x31 and rt in restored_f:
+                    clob_after_f.add(rt)
+                elif op == 0x11 and rs in (0x10, 0x14) and sa in restored_f:
+                    clob_after_f.add(sa)
+        cand_r &= (restored_r - clob_after_r)
+        cand_f &= (restored_f - clob_after_f)
+        if not cand_r and not cand_f:
+            break
+
+    preserved_r |= cand_r
+    preserved_f |= cand_f
+    return preserved_r, preserved_f
+
+
 def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
                      fn_starts: Set[int], cur_start: int, cur_end: int,
-                     ram_sp_gp: bool = False, local_fpc: bool = True) -> Tuple[str, Optional[str]]:
+                     ram_sp_gp: bool = False, local_fpc: bool = True,
+                     bb_ram_regs: Optional[Set[int]] = None,
+                     rhi_written_regs: Optional[Set[int]] = None) -> Tuple[str, Optional[str]]:
     """
     Lift one non-branch MIPS R5900 instruction (or delay-slot instruction) to C.
     Returns (c_stmt, error_tag_or_None).
@@ -494,7 +735,7 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             stats.syscalls += 1
             return f"FLUSH_FULL(); ctx->pc = 0x{pc:08x}U; ps2cell_recomp_syscall(ctx, mem, (uint32_t)r[3]); RELOAD_FULL();", None
         if fn == 0x0D:  # BREAK
-            return f"ctx->halt = 1U; return;", None
+            return f"ctx->halt = 1U; RET_TAIL;", None
         if fn == 0x0F:  # SYNC
             return "/* sync */", None
         if fn == 0x10:  # MFHI
@@ -596,7 +837,8 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
 
     # ---------------- Loads & Stores ----------------
     ea = f"({u32_expr(rs)} + (uint32_t)({imm_s}))"
-    mp = "ps2_ram_" if (ram_sp_gp and rs in (28, 29)) else "ps2_ee_"
+    is_ram_base = (ram_sp_gp and rs in (28, 29)) or (bb_ram_regs is not None and rs in bb_ram_regs)
+    mp = "ps2_ram_" if is_ram_base else "ps2_ee_"
     if op == 0x20:  # LB
         return wr_r(rt, f"(uint64_t)(int64_t)(int8_t){mp}rd8(mem, {ea})"), None
     if op == 0x21:  # LH
@@ -625,9 +867,15 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
                 f"uint64_t _mask = _sh ? (~0ULL << (64U - _sh)) : 0ULL; r[{rt}] = ({u64_expr(rt)} & _mask) | (_d >> _sh); }}" if rt else ""), None
     if op == 0x37:  # LD
         return wr_r(rt, f"{mp}rd64(mem, {ea})"), None
-    if op == 0x1E:  # LQ (128-bit quadword load)
-        return (f"{{ uint64_t _lo, _hi; {mp}rd128(mem, {ea}, &_lo, &_hi); r[{rt}] = _lo; ctx->r_hi[{rt}] = _hi; }}" if rt else ""), None
-    if op == 0x1F:  # SQ (128-bit quadword store)
+    if op == 0x1E:  # LQ (128-bit quadword load; lower to 64-bit on $sp when r_hi[rt] is invariant ELF-wide!)
+        if not rt:
+            return "", None
+        if ram_sp_gp and rs == 29 and rhi_written_regs is not None and rt not in rhi_written_regs:
+            return f"r[{rt}] = ps2_ram_rd64(mem, {ea} & ~15U);", None
+        return f"{{ uint64_t _lo, _hi; {mp}rd128(mem, {ea}, &_lo, &_hi); r[{rt}] = _lo; ctx->r_hi[{rt}] = _hi; }}", None
+    if op == 0x1F:  # SQ (128-bit quadword store; lower to 64-bit on $sp when r_hi[rt] is invariant ELF-wide!)
+        if ram_sp_gp and rs == 29 and rhi_written_regs is not None and rt not in rhi_written_regs:
+            return f"ps2_ram_wr64(mem, {ea} & ~15U, {u64_expr(rt)});", None
         return f"{mp}wr128(mem, {ea}, {u64_expr(rt)}, {f'ctx->r_hi[{rt}]' if rt else '0ULL'});", None
     if op == 0x28:  # SB
         return f"{mp}wr8(mem, {ea}, (uint8_t){u32_expr(rt)});", None
@@ -684,9 +932,9 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             return "/* mtc0 */", None
         if rs == 0x10:
             if fn == 0x38:  # EI
-                return "ctx->cop0_status |= 0x00010000U;", None
+                return "ps2cell_recomp_ei(ctx);", None
             if fn == 0x39:  # DI
-                return "ctx->cop0_status &= ~0x00010000U;", None
+                return "ps2cell_recomp_di(ctx);", None
             if fn == 0x18:  # ERET
                 return "return;", None
         return f"/* cop0 rs=0x{rs:x} fn=0x{fn:x} */", None
@@ -1110,17 +1358,72 @@ def _to_mask(indices) -> int:
     return m
 
 
+def _update_bb_ram_regs(bb_ram_regs: Set[int], w: int, ram_sp_gp: bool) -> None:
+    """Sound intra-basic-block tracker for registers guaranteed to hold a Main-RAM base
+    address in [0x00100000, 0x01FEFFFF] (so any s16 displacement stays strictly in RAM)."""
+    if w == 0:
+        return
+    op = (w >> 26) & 0x3F
+    rs = (w >> 21) & 0x1F
+    rt = (w >> 16) & 0x1F
+    rd = (w >> 11) & 0x1F
+    fn = w & 0x3F
+    imm_u = w & 0xFFFF
+    if op == 0x0F:  # LUI
+        if 0x0010 <= imm_u <= 0x01FE:
+            bb_ram_regs.add(rt)
+        else:
+            bb_ram_regs.discard(rt)
+        return
+    if op in (0x08, 0x09) and rs in bb_ram_regs and rs != 0:  # ADDI/ADDIU off known RAM lui/sp/gp
+        # Only preserve if rs is $sp/$gp or original lui (don't chain unbounded offsets)
+        if ram_sp_gp and rs in (28, 29):
+            bb_ram_regs.add(rt)
+        else:
+            bb_ram_regs.discard(rt)
+        return
+    if op == 0x0D and rs in bb_ram_regs and rs != 0:  # ORI low 16 bits onto RAM LUI
+        if ram_sp_gp and rs in (28, 29):
+            bb_ram_regs.add(rt)
+        else:
+            bb_ram_regs.discard(rt)
+        return
+    # Any other write kills destination register from bb_ram_regs
+    if op == 0x00:
+        if fn in (0x21, 0x25, 0x2D) and rt == 0 and rs in bb_ram_regs and rd:  # move rd, rs
+            bb_ram_regs.add(rd)
+        elif rd and fn not in (0x08, 0x0C, 0x0D, 0x0F, 0x11, 0x13, 0x1A, 0x1B, 0x29):
+            bb_ram_regs.discard(rd)
+    elif op in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x18, 0x19, 0x1A, 0x1B, 0x1E,
+                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37):
+        bb_ram_regs.discard(rt)
+    elif op == 0x1C and rd:
+        bb_ram_regs.discard(rd)
+    elif op == 0x10 and rs == 0x00:
+        bb_ram_regs.discard(rt)
+    elif op == 0x11 and rs in (0x00, 0x02):
+        bb_ram_regs.discard(rt)
+    elif op == 0x12 and rs in (0x01, 0x02):
+        bb_ram_regs.discard(rt)
+    if ram_sp_gp:
+        bb_ram_regs.add(28)
+        bb_ram_regs.add(29)
+
+
 def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], stats: LifterStats,
-                     sdk_hooks: Optional[Dict[int, str]] = None, ram_sp_gp: bool = False) -> dict:
+                     sdk_hooks: Optional[Dict[int, str]] = None, ram_sp_gp: bool = False,
+                     rhi_written_regs: Optional[Set[int]] = None) -> dict:
     stats.functions += 1
     if sdk_hooks and start_pc in sdk_hooks:
         return {
             "start_pc": start_pc,
+            "end_pc": end_pc,
             "sdk_hook": sdk_hooks[start_pc],
             "has_unknown": True,
             "direct_callees": set(),
             "r_used": [], "r_written": [], "r_entry_load": [], "r_killed": set(),
             "f_used": [], "f_written": [], "f_entry_load": [], "f_killed": set(),
+            "preserved_r": set(), "preserved_f": set(),
             "facc_used": False, "facc_written": False, "facc_entry_load": False, "facc_killed": False,
             "fpc_used": False, "fpc_written": False, "fpc_entry_load": False, "fpc_killed": False,
             "has_cfc1_ctc1": False,
@@ -1162,6 +1465,8 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             if pc in elf.rodata_text_ptrs:
                 labels.add(pc)
 
+    preserved_r, preserved_f = analyze_preserved_regs(elf, start_pc, end_pc, labels)
+
     body_lines: List[str] = []
     direct_callees: Set[int] = set()
     has_unknown = False
@@ -1171,17 +1476,21 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
     emitted_labels: Set[int] = set()
     lines = body_lines
     reachable = True
+    bb_ram_regs: Set[int] = {28, 29} if ram_sp_gp else set()
     while pc < end_pc:
         if pc in labels:
             lines.append(f"  L_{pc:08x}:;")
             emitted_labels.add(pc)
             reachable = True
+            bb_ram_regs = {28, 29} if ram_sp_gp else set()
         w = elf.insn_at(pc)
         stats.total_insns += 1
 
         if not is_control_flow(w):
             stmt, err = lift_single_insn(w, pc, elf, stats, fn_starts, start_pc, end_pc,
-                                         ram_sp_gp=ram_sp_gp, local_fpc=local_fpc)
+                                         ram_sp_gp=ram_sp_gp, local_fpc=local_fpc,
+                                         bb_ram_regs=bb_ram_regs, rhi_written_regs=rhi_written_regs)
+            _update_bb_ram_regs(bb_ram_regs, w, ram_sp_gp)
             if err:
                 stats.unknown_insns += 1
                 if len(stats.unknown_samples) < 30:
@@ -1189,9 +1498,10 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             if stmt:
                 if "ps2cell_recomp_syscall(" in stmt:
                     has_unknown = True
+                    bb_ram_regs = {28, 29} if ram_sp_gp else set()
                 if reachable:
                     lines.append(f"    {stmt}")
-                    if stmt.endswith("return;"):
+                    if stmt.endswith(("return;", "RET_TAIL;", "RET_NORMAL;")):
                         reachable = False
             pc += 4
             continue
@@ -1203,7 +1513,9 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             dw = elf.insn_at(delay_pc)
             stats.total_insns += 1
             delay_stmt, derr = lift_single_insn(dw, delay_pc, elf, stats, fn_starts, start_pc, end_pc,
-                                                ram_sp_gp=ram_sp_gp, local_fpc=local_fpc)
+                                                ram_sp_gp=ram_sp_gp, local_fpc=local_fpc,
+                                                bb_ram_regs=bb_ram_regs, rhi_written_regs=rhi_written_regs)
+            _update_bb_ram_regs(bb_ram_regs, dw, ram_sp_gp)
             if derr:
                 stats.unknown_insns += 1
                 if len(stats.unknown_samples) < 30:
@@ -1227,9 +1539,9 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                 return f"goto L_{tgt:08x};"
             if tgt in fn_starts:
                 direct_callees.add(tgt)
-                return f"FLUSH_FULL(); fn_{tgt:08x}(ctx, mem); return;"
+                return f"FLUSH_FULL(); fn_{tgt:08x}(ctx, mem); RET_TAIL;"
             has_unknown = True
-            return f"FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, 0x{tgt:08x}U); return;"
+            return f"FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, 0x{tgt:08x}U); RET_TAIL;"
 
         if op == 0x02:  # J
             tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
@@ -1237,6 +1549,7 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                 lines.append(f"    {delay_stmt}")
             lines.append(f"    {jump_to(tgt)}")
             reachable = False
+            bb_ram_regs = {28, 29} if ram_sp_gp else set()
         elif op == 0x03:  # JAL
             tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
             stats.direct_calls += 1
@@ -1249,11 +1562,12 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             else:
                 has_unknown = True
                 lines.append(f"    FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, 0x{tgt:08x}U); RELOAD_FULL();")
+            bb_ram_regs = {28, 29} if ram_sp_gp else set()
         elif op == 0x00 and fn == 0x08:  # JR
             if rs == 31:  # Return
                 if delay_stmt:
                     lines.append(f"    {delay_stmt}")
-                lines.append("    FLUSH_FULL(); return;")
+                lines.append("    FLUSH_RET(); RET_NORMAL;")
                 reachable = False
             else:  # Tail call or jump table
                 has_unknown = True
@@ -1265,12 +1579,13 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                     lines.append("      switch (_tgt) {")
                     for lbl in sorted(labels):
                         lines.append(f"        case 0x{lbl:08x}U: goto L_{lbl:08x};")
-                    lines.append("        default: FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); return;")
+                    lines.append("        default: FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RET_TAIL;")
                     lines.append("      }")
                 else:
-                    lines.append("      FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); return;")
+                    lines.append("      FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RET_TAIL;")
                 lines.append("    }")
                 reachable = False
+            bb_ram_regs = {28, 29} if ram_sp_gp else set()
         elif op == 0x00 and fn == 0x09:  # JALR
             stats.indirect_calls += 1
             has_unknown = True
@@ -1281,6 +1596,7 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                 lines.append(f"      {delay_stmt}")
             lines.append("      FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RELOAD_FULL();")
             lines.append("    }")
+            bb_ram_regs = {28, 29} if ram_sp_gp else set()
         else:
             # Conditional branch (regular or likely)
             tgt = pc + 4 + (s16(w) << 2)
@@ -1333,9 +1649,9 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
     if reachable:
         if end_pc in fn_starts:
             direct_callees.add(end_pc)
-            lines.append(f"    FLUSH_FULL(); fn_{end_pc:08x}(ctx, mem); return;")
+            lines.append(f"    FLUSH_FULL(); fn_{end_pc:08x}(ctx, mem); RET_TAIL;")
         else:
-            lines.append("    FLUSH_FULL(); return;")
+            lines.append("    FLUSH_FULL(); RET_NORMAL;")
     for dpc, dstmt, next_pc in deferred_delay_labels:
         if dpc not in emitted_labels:
             lines.append(f"  L_{dpc:08x}:;")
@@ -1345,9 +1661,9 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                 lines.append(f"    goto L_{next_pc:08x};")
             elif end_pc in fn_starts:
                 direct_callees.add(end_pc)
-                lines.append(f"    FLUSH_FULL(); fn_{end_pc:08x}(ctx, mem); return;")
+                lines.append(f"    FLUSH_FULL(); fn_{end_pc:08x}(ctx, mem); RET_TAIL;")
             else:
-                lines.append("    FLUSH_FULL(); return;")
+                lines.append("    FLUSH_FULL(); RET_NORMAL;")
 
     # Entry basic-block kill analysis: find registers unconditionally written before
     # any read, branch, label, or call so we skip dead prologue ctx-> loads!
@@ -1429,11 +1745,13 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
 
     return {
         "start_pc": start_pc,
+        "end_pc": end_pc,
         "sdk_hook": None,
         "has_unknown": has_unknown,
         "direct_callees": direct_callees,
         "r_used": r_used, "r_written": r_written, "r_entry_load": r_entry_load, "r_killed": r_killed,
         "f_used": f_used, "f_written": f_written, "f_entry_load": f_entry_load, "f_killed": f_killed,
+        "preserved_r": preserved_r, "preserved_f": preserved_f,
         "facc_used": facc_used, "facc_written": facc_written,
         "facc_entry_load": facc_entry_load, "facc_killed": facc_killed,
         "fpc_used": fpc_used, "fpc_written": fpc_written,
@@ -1444,15 +1762,22 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
 
 
 def compute_interprocedural_summaries(irs: Dict[int, dict]) -> Tuple[Dict[int, Tuple[int, int, int]], Dict[int, Tuple[int, int, int]]]:
-    """Sound whole-program fixed-point callee may_read / may_write bitmask summary."""
+    """Sound whole-program fixed-point callee may_read / may_write bitmask summary.
+    Statically proven prologue/epilogue stack-preserved registers (s0..s7, sp, fp, ra, f20..f31)
+    are subtracted from may_write even for functions with indirect calls, preventing
+    transitive ALL_R_MASK poisoning and eliminating 40-cycle Cell PPU LHS reload stalls!"""
     may_read: Dict[int, Tuple[int, int, int]] = {}
     may_write: Dict[int, Tuple[int, int, int]] = {}
     killed_masks: Dict[int, Tuple[int, int, int]] = {}
+    pres_masks: Dict[int, Tuple[int, int]] = {}
 
     for st, ir in irs.items():
+        pr_r = _to_mask(ir["preserved_r"])
+        pr_f = _to_mask(ir["preserved_f"])
+        pres_masks[st] = (pr_r, pr_f)
         if ir["has_unknown"]:
             may_read[st] = (ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
-            may_write[st] = (ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
+            may_write[st] = (ALL_R_MASK & ~pr_r, ALL_F_MASK & ~pr_f, ALL_M_MASK)
             killed_masks[st] = (0, 0, 0)
         else:
             rm = _to_mask(ir["r_entry_load"])
@@ -1460,8 +1785,8 @@ def compute_interprocedural_summaries(irs: Dict[int, dict]) -> Tuple[Dict[int, T
             mm = (1 if ir["facc_entry_load"] else 0) | (2 if (ir["fpc_entry_load"] or ir["has_cfc1_ctc1"]) else 0)
             may_read[st] = (rm, fm, mm)
 
-            wm_r = _to_mask(ir["r_written"])
-            wm_f = _to_mask(ir["f_written"])
+            wm_r = _to_mask(ir["r_written"]) & ~pr_r
+            wm_f = _to_mask(ir["f_written"]) & ~pr_f
             wm_m = (1 if ir["facc_written"] else 0) | (2 if (ir["fpc_written"] or ir["has_cfc1_ctc1"]) else 0)
             may_write[st] = (wm_r, wm_f, wm_m)
 
@@ -1487,13 +1812,14 @@ def compute_interprocedural_summaries(irs: Dict[int, dict]) -> Tuple[Dict[int, T
         cw_r, cw_f, cw_m = may_write[callee]
         for caller in callers[callee]:
             kr, kf, km = killed_masks[caller]
+            pr_r, pr_f = pres_masks[caller]
             or_r, or_f, or_m = may_read[caller]
             ow_r, ow_f, ow_m = may_write[caller]
             nr_r = or_r | (cr_r & ~kr)
             nr_f = or_f | (cr_f & ~kf)
             nr_m = or_m | (cr_m & ~km)
-            nw_r = ow_r | cw_r
-            nw_f = ow_f | cw_f
+            nw_r = (ow_r | cw_r) & ~pr_r
+            nw_f = (ow_f | cw_f) & ~pr_f
             nw_m = ow_m | cw_m
             if (nr_r, nr_f, nr_m) != (or_r, or_f, or_m) or (nw_r, nw_f, nw_m) != (ow_r, ow_f, ow_m):
                 may_read[caller] = (nr_r, nr_f, nr_m)
@@ -1505,24 +1831,104 @@ def compute_interprocedural_summaries(irs: Dict[int, dict]) -> Tuple[Dict[int, T
     return may_read, may_write
 
 
+_RE_EE_MEM_ACCESS = re.compile(r"ps2_ee_(?:rd|wr)f?(?:8|16|32|64|128)\(mem,\s*\(\(uint32_t\)r(\d+)\s*\+\s*\(uint32_t\)\((-?\d+)\)\)")
+_RE_DIRECT_CALL_SITE = re.compile(
+    r"FLUSH_CALL\(0x([0-9a-f]{8})\);\s*fn_([0-9a-f]{8})\(ctx,\s*mem\);\s*RELOAD_CALL\(0x([0-9a-f]{8})\);"
+)
+
+
+def compute_fast_call_sigs(irs: Dict[int, dict]) -> Dict[int, Tuple[List[int], List[int], str]]:
+    """Compute direct PPC64 register-passing ABI signatures `(fast_r, fast_f, ret_kind)`
+    for every directly-called function so direct JAL calls pass a0..a3 (r4..r7) and f12..f15
+    in PPC64 hardware regs r5..r8 / f1..f4 and return v0 (r2) or f0 in r3 / f1 — eliminating
+    40-cycle Cell PPU Load-Hit-Store stalls across ctx->r[]/ctx->f[] at call/return!"""
+    direct_call_counts: Dict[int, int] = collections.Counter()
+    for ir in irs.values():
+        if ir["sdk_hook"] is not None:
+            continue
+        for m in _RE_FLUSH_CALL.finditer(ir["body"]):
+            direct_call_counts[int(m.group(1), 16)] += 1
+
+    sigs: Dict[int, Tuple[List[int], List[int], str]] = {}
+    for st, ir in irs.items():
+        if ir["sdk_hook"] is not None or direct_call_counts[st] == 0:
+            continue
+        r_entry = set(ir["r_entry_load"])
+        f_entry = set(ir["f_entry_load"])
+        fast_r = [k for k in (4, 5, 6, 7) if k in r_entry]
+        fast_f = [k for k in (12, 13, 14, 15) if k in f_entry]
+        r_wr = set(ir["r_written"])
+        f_wr = set(ir["f_written"])
+        if 2 in r_wr and 2 not in ir["preserved_r"]:
+            ret_kind = "r2"
+        elif 0 in f_wr and 0 not in ir["preserved_f"]:
+            ret_kind = "f0"
+        else:
+            ret_kind = "void"
+        if fast_r or fast_f or ret_kind != "void":
+            sigs[st] = (fast_r, fast_f, ret_kind)
+    return sigs
+
+
+def format_fast_proto(st: int, sig: Tuple[List[int], List[int], str]) -> str:
+    fast_r, fast_f, ret_kind = sig
+    ret_ty = "uint64_t" if ret_kind == "r2" else ("float" if ret_kind == "f0" else "void")
+    params = ["ps2_cpu_t *ctx", "uint8_t *mem"]
+    params += [f"uint64_t r{k}" for k in fast_r]
+    params += [f"float f{k}" for k in fast_f]
+    return f"{ret_ty} fn_{st:08x}_f(" + ", ".join(params) + ")"
+
+
 def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
-                    may_write: Dict[int, Tuple[int, int, int]]) -> str:
+                    may_write: Dict[int, Tuple[int, int, int]],
+                    fast_sigs: Optional[Dict[int, Tuple[List[int], List[int], str]]] = None,
+                    vtable_pcs: Optional[Set[int]] = None,
+                    leaf_split_stats: Optional[List[int]] = None) -> str:
     st = ir["start_pc"]
     if ir["sdk_hook"] is not None:
         return f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{\n    {ir['sdk_hook']}(ctx, mem);\n}}"
 
+    fast_sigs = fast_sigs or {}
+    my_sig = fast_sigs.get(st)
+    my_fast_r = set(my_sig[0]) if my_sig else set()
+    my_fast_f = set(my_sig[1]) if my_sig else set()
+    my_ret_kind = my_sig[2] if my_sig else "void"
+
     r_used = ir["r_used"]
-    r_written = ir["r_written"]
+    r_used_set = set(r_used)
     f_used = ir["f_used"]
-    f_written = ir["f_written"]
+    f_used_set = set(f_used)
     facc_used = ir["facc_used"]
     facc_written = ir["facc_written"]
     fpc_used = ir["fpc_used"]
     fpc_written = ir["fpc_written"]
+    preserved_r = ir["preserved_r"]
+    preserved_f = ir["preserved_f"]
 
-    def make_flush(rmask: int, fmask: int, mmask: int) -> str:
-        parts = [f"ctx->r[{i}] = r{i};" for i in r_written if (rmask & (1 << i))]
-        parts += [f"ctx->f[{j}] = f{j};" for j in f_written if (fmask & (1 << j))]
+    # If this function captures a fast-ABI callee's return into local r2/f0, include
+    # 2/0 in effective written sets so subsequent FLUSH_RET / FLUSH_FULL never drops it!
+    r_written_set = set(ir["r_written"])
+    f_written_set = set(ir["f_written"])
+    body = ir["body"]
+    for m in _RE_DIRECT_CALL_SITE.finditer(body):
+        csig = fast_sigs.get(int(m.group(1), 16))
+        if csig:
+            if csig[2] == "r2" and 2 in r_used_set:
+                r_written_set.add(2)
+            elif csig[2] == "f0" and 0 in f_used_set:
+                f_written_set.add(0)
+    # Fast-ABI entry args were NEVER written to ctx->r[]/ctx->f[] by direct callers, so
+    # any FLUSH_FULL / FLUSH_CALL must flush them if read by a child callee!
+    r_flushable = sorted(r_written_set | my_fast_r)
+    f_flushable = sorted(f_written_set | my_fast_f)
+    r_written = sorted(r_written_set)
+    f_written = sorted(f_written_set)
+
+    def make_flush(rmask: int, fmask: int, mmask: int, include_fast_args: bool = True) -> str:
+        rsrc = r_flushable if include_fast_args else r_written
+        fsrc = f_flushable if include_fast_args else f_written
+        parts = [f"ctx->r[{i}] = r{i};" for i in rsrc if (rmask & (1 << i))]
+        parts += [f"ctx->f[{j}] = f{j};" for j in fsrc if (fmask & (1 << j))]
         if facc_written and (mmask & 1):
             parts.append("ctx->f_acc = f_acc;")
         if fpc_written and (mmask & 2):
@@ -1538,42 +1944,168 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
             parts.append("fp_c = (ctx->fcr31 >> 23) & 1U;")
         return " ".join(parts) if parts else "/* reload */"
 
-    flush_full = make_flush(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
+    # Track which ctx->r[] / ctx->f[] slots this function actually modifies internally via
+    # inner call flushes; preserved registers NOT flushed internally never changed in ctx!
+    int_flush_r = 0
+    int_flush_f = 0
+    if "FLUSH_FULL();" in body:
+        int_flush_r |= ALL_R_MASK
+        int_flush_f |= ALL_F_MASK
+    for m in _RE_DIRECT_CALL_SITE.finditer(body):
+        tgt = int(m.group(1), 16)
+        mr_r, mr_f, _ = may_read[tgt]
+        csig = fast_sigs.get(tgt)
+        if csig:
+            for k in csig[0]:
+                mr_r &= ~(1 << k)
+            for k in csig[1]:
+                mr_f &= ~(1 << k)
+        int_flush_r |= mr_r
+        int_flush_f |= mr_f
+
+    pr_r_mask = _to_mask(preserved_r)
+    pr_f_mask = _to_mask(preserved_f)
+    # At jr $ra (FLUSH_RET), skip flushing preserved regs unless an inner call flush clobbered ctx!
+    # Also skip flushing r2/f0 if returned directly in PPC64 hardware register r3/f1!
+    ret_r_mask = (ALL_R_MASK & ~pr_r_mask) | (pr_r_mask & int_flush_r)
+    ret_f_mask = (ALL_F_MASK & ~pr_f_mask) | (pr_f_mask & int_flush_f)
+    if my_ret_kind == "r2":
+        ret_r_mask &= ~(1 << 2)
+    elif my_ret_kind == "f0":
+        ret_f_mask &= ~(1 << 0)
+
+    flush_full = make_flush(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK, include_fast_args=True)
+    flush_ret  = make_flush(ret_r_mask, ret_f_mask, ALL_M_MASK, include_fast_args=False)
     reload_full = make_reload(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
 
-    body = ir["body"]
+    def subst_direct_call(m: re.Match) -> str:
+        tgt = int(m.group(1), 16)
+        mr_r, mr_f, mr_m = may_read[tgt]
+        mw_r, mw_f, mw_m = may_write[tgt]
+        csig = fast_sigs.get(tgt)
+        if csig is None:
+            fl = make_flush(mr_r, mr_f, mr_m, include_fast_args=True)
+            rl = make_reload(mw_r, mw_f, mw_m)
+            return f"{fl} fn_{tgt:08x}(ctx, mem); {rl}"
+        c_fr, c_ff, c_rk = csig
+        for k in c_fr:
+            mr_r &= ~(1 << k)
+        for k in c_ff:
+            mr_f &= ~(1 << k)
+        fl = make_flush(mr_r, mr_f, mr_m, include_fast_args=True)
+        cargs = ["ctx", "mem"]
+        cargs += [f"r{k}" if k in r_used_set else f"ctx->r[{k}]" for k in c_fr]
+        cargs += [f"f{k}" if k in f_used_set else f"ctx->f[{k}]" for k in c_ff]
+        call_str = f"fn_{tgt:08x}_f(" + ", ".join(cargs) + ")"
+        if c_rk == "r2":
+            if 2 in r_used_set:
+                call_stmt = f"r2 = {call_str};"
+                mw_r &= ~(1 << 2)
+            else:
+                call_stmt = f"ctx->r[2] = {call_str};"
+        elif c_rk == "f0":
+            if 0 in f_used_set:
+                call_stmt = f"f0 = {call_str};"
+                mw_f &= ~(1 << 0)
+            else:
+                call_stmt = f"ctx->f[0] = {call_str};"
+        else:
+            call_stmt = f"{call_str};"
+        rl = make_reload(mw_r, mw_f, mw_m)
+        return f"{fl} {call_stmt} {rl}"
+
+    body = _RE_DIRECT_CALL_SITE.sub(subst_direct_call, body)
+    if "FLUSH_RET();" in body:
+        body = body.replace("FLUSH_RET();", flush_ret)
     if "FLUSH_FULL();" in body:
         body = body.replace("FLUSH_FULL();", flush_full)
     if "RELOAD_FULL();" in body:
         body = body.replace("RELOAD_FULL();", reload_full)
     if "FLUSH_CALL(" in body:
         body = _RE_FLUSH_CALL.sub(
-            lambda m: make_flush(*may_read[int(m.group(1), 16)]), body
+            lambda m: make_flush(*may_read[int(m.group(1), 16)], include_fast_args=True), body
         )
     if "RELOAD_CALL(" in body:
         body = _RE_RELOAD_CALL.sub(
             lambda m: make_reload(*may_write[int(m.group(1), 16)]), body
         )
 
+    ret_normal = "return r2;" if my_ret_kind == "r2" else ("return f0;" if my_ret_kind == "f0" else "return;")
+    ret_tail   = "return ctx->r[2];" if my_ret_kind == "r2" else ("return ctx->f[0];" if my_ret_kind == "f0" else "return;")
+    body = body.replace("RET_NORMAL;", ret_normal).replace("RET_TAIL;", ret_tail)
+
     r_entry_set = set(ir["r_entry_load"])
     f_entry_set = set(ir["f_entry_load"])
 
-    out_lines = [f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{"]
-    if r_used:
-        out_lines.append("    uint64_t " + ", ".join(
-            f"r{i} = ctx->r[{i}]" if i in r_entry_set else f"r{i} = 0ULL" for i in r_used
-        ) + ";")
-    if f_used:
-        out_lines.append("    float " + ", ".join(
-            f"f{j} = ctx->f[{j}]" if j in f_entry_set else f"f{j} = 0.0f" for j in f_used
-        ) + ";")
-    if facc_used:
-        out_lines.append("    float f_acc = " + ("ctx->f_acc;" if ir["facc_entry_load"] else "0.0f;"))
-    if fpc_used:
-        out_lines.append("    uint32_t fp_c = " + ("(ctx->fcr31 >> 23) & 1U;" if ir["fpc_entry_load"] else "0U;"))
-    out_lines.append(body)
-    out_lines.append("}")
-    return "\n".join(out_lines)
+    def build_decls(skip_fast: bool) -> List[str]:
+        dl: List[str] = []
+        r_loc = [i for i in r_used if not (skip_fast and i in my_fast_r)]
+        f_loc = [j for j in f_used if not (skip_fast and j in my_fast_f)]
+        if r_loc:
+            dl.append("    uint64_t " + ", ".join(
+                f"r{i} = ctx->r[{i}]" if i in r_entry_set else f"r{i} = 0ULL" for i in r_loc
+            ) + ";")
+        if f_loc:
+            dl.append("    float " + ", ".join(
+                f"f{j} = ctx->f[{j}]" if j in f_entry_set else f"f{j} = 0.0f" for j in f_loc
+            ) + ";")
+        if facc_used:
+            dl.append("    float f_acc = " + ("ctx->f_acc;" if ir["facc_entry_load"] else "0.0f;"))
+        if fpc_used:
+            dl.append("    uint32_t fp_c = " + ("(ctx->fcr31 >> 23) & 1U;" if ir["fpc_entry_load"] else "0U;"))
+        return dl
+
+    def build_indirect_wrapper() -> str:
+        if not my_sig:
+            return ""
+        fr, ff, rk = my_sig
+        wargs = ["ctx", "mem"] + [f"ctx->r[{k}]" for k in fr] + [f"ctx->f[{k}]" for k in ff]
+        wcall = f"fn_{st:08x}_f(" + ", ".join(wargs) + ")"
+        wbody = (f"ctx->r[2] = {wcall};" if rk == "r2"
+                 else (f"ctx->f[0] = {wcall};" if rk == "f0" else f"{wcall};"))
+        # Non-vtable indirect wrappers are cold; vtable methods stay in normal .text!
+        attr = "" if (vtable_pcs and st in vtable_pcs) else "__attribute__((cold)) "
+        return f"\n{attr}void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{\n    {wbody}\n}}"
+
+    fn_header = format_fast_proto(st, my_sig) if my_sig else f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem)"
+
+    # Whole-function Leaf RAM Fast/Slow Split:
+    # Eliminates all `bl ps2_ee_*_slow` calls from pure leaf functions, allowing GCC on
+    # PowerPC64 to keep them as TRUE zero-stack-frame leaves (zero stdu, zero mflr/mtlr,
+    # zero callee-saved spills) and shrinking hot code by ~4-6x!
+    if (not ir["has_unknown"] and not ir["direct_callees"] and
+            (ir["end_pc"] - st) <= 320 and
+            "ps2_ee_" in body and "ps2cell_recomp_" not in body):
+        all_ee_count = body.count("ps2_ee_")
+        matches = list(_RE_EE_MEM_ACCESS.finditer(body))
+        if len(matches) == all_ee_count and all_ee_count >= 1:
+            bases = sorted({int(m.group(1)) for m in matches})
+            if bases and len(bases) <= 4 and all(
+                (b in r_entry_set) and (b not in r_written_set) for b in bases
+            ):
+                if leaf_split_stats is not None:
+                    leaf_split_stats[0] += 1
+                # Each base rB in [0x00010000, 0x01FF0000) guarantees rB + s16 in [0x8000, 0x01FF7FFF] (pure RAM!)
+                cond = " && ".join(f"(((uint32_t)r{b} - 0x00010000U) < 0x01FE0000U)" for b in bases)
+                fast_body = body.replace("ps2_ee_", "ps2_ram_")
+                slow_proto = format_fast_proto(st, my_sig).replace(f"fn_{st:08x}_f(", f"fn_{st:08x}_slow(") if my_sig else f"void fn_{st:08x}_slow(ps2_cpu_t *ctx, uint8_t *mem)"
+                slow_args = ["ctx", "mem"] + ([f"r{k}" for k in my_sig[0]] + [f"f{k}" for k in my_sig[1]] if my_sig else [])
+                slow_call = f"fn_{st:08x}_slow(" + ", ".join(slow_args) + ")"
+                slow_ret = f"return {slow_call};" if my_ret_kind != "void" else f"{slow_call}; return;"
+                slow_lines = [
+                    f"static __attribute__((cold, noinline)) {slow_proto} {{"
+                ] + build_decls(skip_fast=bool(my_sig)) + [body, "}"]
+                fast_lines = [
+                    f"{fn_header} {{"
+                ] + build_decls(skip_fast=bool(my_sig)) + [
+                    f"    if (__builtin_expect(!({cond}), 0)) {{ {slow_ret} }}",
+                    fast_body,
+                    "}"
+                ]
+                return "\n".join(slow_lines) + "\n" + "\n".join(fast_lines) + build_indirect_wrapper()
+
+    out_lines = [f"{fn_header} {{"] + build_decls(skip_fast=bool(my_sig)) + [body, "}"]
+    return "\n".join(out_lines) + build_indirect_wrapper()
 
 
 COMMON_HEADER = """/* Auto-generated by ps2recomp_cell (clean-room Cell-PPU MIPS R5900 static recompiler). */
@@ -1611,23 +2143,31 @@ def main() -> int:
     fn_starts = {st for st, _ in funcs}
     sdk_hooks = detect_sdk_sif_hooks(elf, funcs)
     ram_sp_gp = verify_ram_sp_gp(elf)
+    rhi_written_regs = verify_rhi_written_regs(elf)
     print(f"ps2recomp_cell: auto-detected {len(sdk_hooks)} Sony libsif HLE hooks: " +
           ", ".join(f"{v}@0x{k:08x}" for k, v in sorted(sdk_hooks.items())))
-    print(f"ps2recomp_cell: verified $sp/$gp RAM-bound fast path = {ram_sp_gp}")
+    print(f"ps2recomp_cell: verified $sp/$gp RAM-bound fast path = {ram_sp_gp}, r_hi written regs = {sorted(rhi_written_regs)}")
 
     os.makedirs(args.out, exist_ok=True)
     stats = LifterStats()
 
-    # Phase 1: lift all functions to IR + local entry-BB kill sets
+    # Phase 1: lift all functions to IR + local entry-BB kill sets + callee-saved preservation
     irs: Dict[int, dict] = {}
     for st, en in funcs:
-        irs[st] = lift_function_ir(elf, st, en, fn_starts, stats, sdk_hooks, ram_sp_gp=ram_sp_gp)
+        irs[st] = lift_function_ir(elf, st, en, fn_starts, stats, sdk_hooks,
+                                   ram_sp_gp=ram_sp_gp, rhi_written_regs=rhi_written_regs)
 
-    # Phase 2: sound interprocedural fixed-point callee may_read/may_write summary
+    # Phase 2: sound interprocedural fixed-point callee may_read/may_write summary + fast register-passing ABI
     may_read, may_write = compute_interprocedural_summaries(irs)
+    fast_sigs = compute_fast_call_sigs(irs)
     narrow_fns = sum(1 for st in irs if may_read[st][0].bit_count() <= 16)
     avg_r = sum(may_read[st][0].bit_count() for st in irs if may_read[st][0].bit_count() <= 16) / max(1, narrow_fns)
-    print(f"ps2recomp_cell: interprocedural summary narrowed {narrow_fns:,}/{len(irs):,} functions (avg {avg_r:.1f} live-in GPRs)")
+    pres_fns = sum(1 for ir in irs.values() if ir["preserved_r"] or ir["preserved_f"])
+    pres_tot = sum(len(ir["preserved_r"]) + len(ir["preserved_f"]) for ir in irs.values())
+    ret_r2 = sum(1 for s in fast_sigs.values() if s[2] == "r2")
+    ret_f0 = sum(1 for s in fast_sigs.values() if s[2] == "f0")
+    print(f"ps2recomp_cell: interprocedural summary narrowed {narrow_fns:,}/{len(irs):,} functions (avg {avg_r:.1f} live-in GPRs), preserved {pres_tot:,} regs across {pres_fns:,} fns")
+    print(f"ps2recomp_cell: direct register-passing ABI enabled for {len(fast_sigs):,} functions (ret_r2={ret_r2:,}, ret_f0={ret_f0:,})")
 
     # Emit declarations header
     with open(os.path.join(args.out, "recomp_decls.h"), "w", encoding="utf-8", newline="\n") as hf:
@@ -1638,6 +2178,8 @@ def main() -> int:
         hf.write(f"#define PS2_RECOMP_TEXT_SIZE 0x{elf.text_sz:08x}U\n\n")
         for st, _ in funcs:
             hf.write(f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem);\n")
+            if st in fast_sigs:
+                hf.write(format_fast_proto(st, fast_sigs[st]) + ";\n")
         hf.write("\nvoid ps2_recomp_register_vu1_aot(void);\n")
         hf.write("void ps2_recomp_register_all(void);\n")
         hf.write("#endif\n")
@@ -1645,6 +2187,7 @@ def main() -> int:
     # Phase 3: emit chunked C files
     n_chunks = max(1, min(args.chunks, len(funcs)))
     per_chunk = (len(funcs) + n_chunks - 1) // n_chunks
+    leaf_split_stats = [0]
     for cidx in range(n_chunks):
         chunk_funcs = funcs[cidx * per_chunk : (cidx + 1) * per_chunk]
         cpath = os.path.join(args.out, f"recomp_chunk_{cidx:02d}.c")
@@ -1652,8 +2195,12 @@ def main() -> int:
             cf.write(COMMON_HEADER)
             cf.write("\n")
             for st, _ in chunk_funcs:
-                cf.write(emit_function_c(irs[st], may_read, may_write))
+                cf.write(emit_function_c(irs[st], may_read, may_write,
+                                         fast_sigs=fast_sigs,
+                                         vtable_pcs=elf.rodata_text_ptrs,
+                                         leaf_split_stats=leaf_split_stats))
                 cf.write("\n\n")
+    print(f"ps2recomp_cell: emitted {leaf_split_stats[0]:,} zero-stack-frame RAM leaf fast/slow splits")
 
     # Auto-discover & lift embedded binary VU1 microprograms (MPG bundles) -> PPU VMX128 + Cell SPU AOT C
     from vu1_lift import generate_vu1_c

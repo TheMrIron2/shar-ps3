@@ -127,7 +127,7 @@ extern uint32_t         g_ps2_recomp_base;
 extern uint32_t         g_ps2_recomp_slots;
 
 /* Out-of-line slow fallback when indirect target is outside table or unregistered. */
-void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc);
+void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) __attribute__((cold));
 
 static inline void ps2cell_recomp_call(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
 #ifdef PS2CELL_RECOMP_TRACE
@@ -144,10 +144,20 @@ static inline void ps2cell_recomp_call(ps2_cpu_t *ctx, uint8_t *mem, uint32_t gu
     ps2cell_recomp_call_slow(ctx, mem, guest_pc);
 }
 
-/* ---------------- EE BIOS Syscall, VU0 Micro-Mode & Hardware MMIO Entry Points ---------------- */
+/* ---------------- EE BIOS Syscall, VU0 Micro-Mode, DI/EI & Hardware MMIO ---------------- */
 
 void     ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t num);
 void     ps2cell_recomp_vu0_callms(ps2_cpu_t *ctx, uint32_t start_pc);
+void     ps2cell_recomp_di(ps2_cpu_t *ctx);
+void     ps2cell_recomp_ei(ps2_cpu_t *ctx);
+
+/* PS2 Single-Core EE Execution Serialization (prevents concurrent SMT data races between
+ * guest EE threads mutating single-core PS2 C++ heaps/DSG/refcounts during zone streaming!). */
+void     ps2cell_ee_cpu_acquire(void);
+void     ps2cell_ee_cpu_release(void);
+int      ps2cell_ee_cpu_release_all(void);
+void     ps2cell_ee_cpu_reacquire(int depth);
+void     ps2cell_ee_cpu_yield_if_wanted(void);
 
 uint32_t ps2cell_mmio_rd32(uint32_t addr);
 uint64_t ps2cell_mmio_rd64(uint32_t addr);
@@ -161,19 +171,20 @@ void     ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *sr
 void     ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, size_t len);
 
 /* Out-of-line slow-path accessors for uncached mirrors (0x20/0x30), Scratchpad (0x70), and MMIO (0x10-0x12).
- * Keeping these out of line shrinks recompiled .text by >2x and keeps Cell PPU's 32 KB L1 I-cache hot! */
-uint8_t  ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a);
-uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a);
-uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a);
-uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a);
-float    ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a);
-void     ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi);
-void     ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v);
-void     ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v);
-void     ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v);
-void     ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v);
-void     ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v);
-void     ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi);
+ * Marking these __attribute__((cold)) pushes all slow-path call stubs into .text.unlikely,
+ * dramatically shrinking hot .text footprint for Cell PPU's 32 KB L1 I-cache & 512 KB L2! */
+uint8_t  ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
+uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
+uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
+uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
+float    ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
+void     ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi) __attribute__((cold));
+void     ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) __attribute__((cold));
+void     ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) __attribute__((cold));
+void     ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) __attribute__((cold));
+void     ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) __attribute__((cold));
+void     ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) __attribute__((cold));
+void     ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) __attribute__((cold));
 
 /* ---------------- Fast Inline Guest Memory Accessors ----------------
  * Address map (PS2 EE physical / KUSEG / uncached mirrors):
