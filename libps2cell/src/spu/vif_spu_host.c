@@ -71,8 +71,13 @@ static inline void rsx_worker_wake(void) {
 static void rsx_worker_entry(void *arg) {
     (void)arg;
     uint32_t idle_spins = 0u;
+    int low_prio = 0;
     while (!g_rsx_worker_stop) {
         if (g_sh && g_sh->out_head != g_local_out_tail) {
+            if (low_prio) {
+                __asm__ volatile("or 2,2,2" ::: "memory");
+                low_prio = 0;
+            }
             g_rsx_worker_busy = 1;
             __asm__ volatile("lwsync" ::: "memory");
             vif_spu_drain_impl(1);
@@ -81,23 +86,32 @@ static void rsx_worker_entry(void *arg) {
             idle_spins = 0u;
             continue;
         }
-        /* While SPE 1 has in-flight input, yield SMT issue slots to PPE Thread 0 via
-         * Cell's hardware HMT_LOW (`or 1,1,1`) hint for ultra-low wakeup latency! */
+        /* While SPE 1 has in-flight input, stay at Cell HMT_LOW (`or 1,1,1`) so SMT0
+         * (recompiled EE code) keeps ~85-90% of PPE issue slots, and yield via usleep
+         * quickly instead of burning 2048 spin iterations at HMT_MEDIUM! */
         if (g_sh && g_sh->in_tail != g_sh->in_head) {
-            __asm__ volatile("or 1,1,1" ::: "memory");
-            __asm__ volatile("or 2,2,2" ::: "memory");
+            if (!low_prio) {
+                __asm__ volatile("or 1,1,1" ::: "memory");
+                low_prio = 1;
+            }
             idle_spins++;
-            if (idle_spins >= 2048u) {
-                usleep(50);
+            if (idle_spins >= 64u) {
+                usleep(100);
                 idle_spins = 0u;
             }
             continue;
         }
-        if (idle_spins < 256u) {
-            __asm__ volatile("or 1,1,1" ::: "memory");
-            __asm__ volatile("or 2,2,2" ::: "memory");
+        if (idle_spins < 64u) {
+            if (!low_prio) {
+                __asm__ volatile("or 1,1,1" ::: "memory");
+                low_prio = 1;
+            }
             idle_spins++;
             continue;
+        }
+        if (low_prio) {
+            __asm__ volatile("or 2,2,2" ::: "memory");
+            low_prio = 0;
         }
         /* Completely idle (FMV / loading / pause): sleep on condvar for 0.0% PPE overhead */
         sysMutexLock(g_rsx_worker_lock, 0);
@@ -112,6 +126,7 @@ static void rsx_worker_entry(void *arg) {
         sysMutexUnlock(g_rsx_worker_lock);
         idle_spins = 0u;
     }
+    if (low_prio) __asm__ volatile("or 2,2,2" ::: "memory");
     sysThreadExit(0);
 }
 

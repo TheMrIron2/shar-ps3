@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(PS2CELL_PS3)
+#include <sys/thread.h>
+#endif
 #if defined(__ALTIVEC__)
 #include <altivec.h>
 #undef vector
@@ -195,9 +198,21 @@ void ps2cell_recomp_cpu_reset(ps2_cpu_t *ctx, uint32_t entry_pc, uint32_t sp, ui
     ctx->vu0_q       = 1.0f;
 }
 
+/* Clean-room statistical guest-PC profiler & slow-path telemetry */
+volatile uint32_t g_prof_main_state = PS2_PROF_STATE_CODE;
+uint64_t          g_prof_vif_sync_us = 0ULL;
+static uint32_t   g_prof_slow_rd_ram  = 0u;
+static uint32_t   g_prof_slow_rd_mmio = 0u;
+static uint32_t   g_prof_slow_rd_spr  = 0u;
+static uint32_t   g_prof_slow_wr_ram  = 0u;
+static uint32_t   g_prof_slow_wr_mmio = 0u;
+static uint32_t   g_prof_slow_wr_spr  = 0u;
+static uint32_t   g_prof_sys_cnt      = 0u;
+
 /* Out-of-line slow-path memory accessors for uncached mirrors, Scratchpad, and MMIO. */
 uint8_t ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         return ps2_rev_rd8(mem, off);
@@ -205,13 +220,14 @@ uint8_t ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) {
         return mem[off];
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2cell_scratchpad_base()[a & 0x3FFFu];
-    if (ps2_addr_is_mmio(a)) return (uint8_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 3u) * 8u));
+    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2cell_scratchpad_base()[a & 0x3FFFu]; }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return (uint8_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 3u) * 8u)); }
     return 0;
 }
 
 uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         return ps2_rev_rd16(mem, off);
@@ -219,13 +235,14 @@ uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) {
         return ps2_raw_rd16_le(mem + off);
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2_raw_rd16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu));
-    if (ps2_addr_is_mmio(a)) return (uint16_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 2u) * 8u));
+    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2_raw_rd16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu)); }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return (uint16_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 2u) * 8u)); }
     return 0;
 }
 
 uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         return ps2_rev_rd32(mem, off);
@@ -233,13 +250,14 @@ uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) {
         return ps2_raw_rd32_le(mem + off);
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2_raw_rd32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu));
-    if (ps2_addr_is_mmio(a)) return ps2cell_mmio_rd32(a);
+    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2_raw_rd32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu)); }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return ps2cell_mmio_rd32(a); }
     return 0;
 }
 
 uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         return ps2_rev_rd64(mem, off);
@@ -247,13 +265,14 @@ uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) {
         return ps2_raw_rd64_le(mem + off);
 #endif
     }
-    if (ps2_addr_is_spr(a)) return ps2_raw_rd64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu));
-    if (ps2_addr_is_mmio(a)) return ps2cell_mmio_rd64(a);
+    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2_raw_rd64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu)); }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return ps2cell_mmio_rd64(a); }
     return 0;
 }
 
 float ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         return ps2_rev_rdf32(mem, off);
@@ -273,6 +292,7 @@ void ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *
 
 void ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr8(mem, off, v);
@@ -281,12 +301,13 @@ void ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) {
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2cell_scratchpad_base()[a & 0x3FFFu] = v; return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
+    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2cell_scratchpad_base()[a & 0x3FFFu] = v; return; }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
 }
 
 void ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr16(mem, off, v);
@@ -295,12 +316,13 @@ void ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) {
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2_raw_wr16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
+    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2_raw_wr16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
 }
 
 void ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr32(mem, off, v);
@@ -309,12 +331,13 @@ void ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) {
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2_raw_wr32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr32(a, v); }
+    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2_raw_wr32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a, v); }
 }
 
 void ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr64(mem, off, v);
@@ -323,12 +346,13 @@ void ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) {
 #endif
         return;
     }
-    if (ps2_addr_is_spr(a)) { ps2_raw_wr64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { ps2cell_mmio_wr64(a, v); }
+    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2_raw_wr64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr64(a, v); }
 }
 
 void ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) {
     if (ps2_addr_is_ram(a)) {
+        g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wrf32(mem, off, v);
@@ -344,6 +368,7 @@ void ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) {
 
 void ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) {
     if (ps2_addr_is_mmio(qa)) {
+        g_prof_slow_wr_mmio++;
         ps2cell_mmio_wr128(qa, lo, hi);
         return;
     }
@@ -716,8 +741,16 @@ void ps2cell_recomp_ei(ps2_cpu_t *ctx) {
 void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
     int is_main = (GetThreadId() == 1);
     uint64_t ts0 = is_main ? ps2cell_time_us() : 0ULL;
+    uint32_t prev_st = g_prof_main_state;
+    if (is_main) {
+        g_prof_sys_cnt++;
+        g_prof_main_state = PS2_PROF_STATE_SYS;
+    }
     ps2cell_recomp_syscall_impl(ctx, mem, raw_num);
-    if (is_main) g_prof_sys_us += (ps2cell_time_us() - ts0);
+    if (is_main) {
+        g_prof_main_state = prev_st;
+        g_prof_sys_us += (ps2cell_time_us() - ts0);
+    }
     ps2cell_ee_cpu_yield_if_wanted();
 }
 
@@ -1202,4 +1235,170 @@ void ps2cell_recomp_run_microbench(uint32_t iterations, ps2_recomp_bench_result_
     out->checksum_local_rev = bench_local_rev(&cpu, rev_top, iterations);
     t1 = ps2cell_ticks();
     out->ticks_local_rev = t1 - t0;
+}
+
+/* ---------------- Clean-Room 2 kHz Statistical Guest-PC Profiler ---------------- */
+#if defined(PS2CELL_PS3)
+#define PROF_HT_SIZE 4096u
+#define PROF_HT_MASK (PROF_HT_SIZE - 1u)
+
+typedef struct {
+    uint32_t pc;
+    uint32_t hits;
+} prof_bucket_t;
+
+static prof_bucket_t      g_prof_ht[PROF_HT_SIZE];
+static uint32_t           g_prof_state_hits[5];
+static uint32_t           g_prof_total_samples = 0u;
+static const ps2_cpu_t   *g_prof_main_ctx = NULL;
+static sys_ppu_thread_t   g_prof_thr;
+static volatile int       g_prof_active = 0;
+static volatile int       g_prof_stop   = 0;
+static volatile uint32_t  g_prof_dump_req = 0u;
+static volatile uint32_t  g_prof_dump_frame = 0u;
+
+static void prof_record_pc(uint32_t pc) {
+    if (pc == 0u) return;
+    uint32_t idx = ((pc >> 2) * 2654435761u) & PROF_HT_MASK;
+    for (uint32_t p = 0u; p < 32u; ++p) {
+        uint32_t s = (idx + p) & PROF_HT_MASK;
+        if (g_prof_ht[s].pc == pc) {
+            g_prof_ht[s].hits++;
+            return;
+        }
+        if (g_prof_ht[s].pc == 0u) {
+            g_prof_ht[s].pc   = pc;
+            g_prof_ht[s].hits = 1u;
+            return;
+        }
+    }
+}
+
+static void prof_dump_and_clear(uint32_t frame_num) {
+    uint32_t tot = g_prof_total_samples;
+    if (tot < 100u) {
+        memset(g_prof_ht, 0, sizeof(g_prof_ht));
+        memset(g_prof_state_hits, 0, sizeof(g_prof_state_hits));
+        g_prof_total_samples = 0u;
+        return;
+    }
+    prof_bucket_t top[16];
+    memset(top, 0, sizeof(top));
+    for (uint32_t i = 0u; i < PROF_HT_SIZE; ++i) {
+        uint32_t h = g_prof_ht[i].hits;
+        if (h == 0u) continue;
+        if (h > top[15].hits) {
+            top[15] = g_prof_ht[i];
+            for (int j = 15; j > 0 && top[j].hits > top[j - 1].hits; --j) {
+                prof_bucket_t tmp = top[j - 1];
+                top[j - 1] = top[j];
+                top[j] = tmp;
+            }
+        }
+    }
+    uint32_t code_tot = g_prof_state_hits[PS2_PROF_STATE_CODE];
+    ps2cell_log("  [CPU HOTSPOTS #%u] samples=%u (code=%u%% dmac=%u%% sync=%u%% sys=%u%% flip=%u%%)\n",
+                frame_num, tot,
+                (g_prof_state_hits[PS2_PROF_STATE_CODE] * 100u) / tot,
+                (g_prof_state_hits[PS2_PROF_STATE_DMAC] * 100u) / tot,
+                (g_prof_state_hits[PS2_PROF_STATE_SYNC] * 100u) / tot,
+                (g_prof_state_hits[PS2_PROF_STATE_SYS]  * 100u) / tot,
+                (g_prof_state_hits[PS2_PROF_STATE_FLIP] * 100u) / tot);
+    if (code_tot > 0u) {
+        for (int i = 0; i < 15 && top[i].hits > 0u; ++i) {
+            uint32_t pct_x10 = (top[i].hits * 1000u) / tot;
+            uint32_t cpct_x10 = (top[i].hits * 1000u) / code_tot;
+            ps2cell_log("    #%2d  0x%08x  %2u.%u%% total (%2u.%u%% code, %u hits)\n",
+                        i + 1, top[i].pc,
+                        pct_x10 / 10u, pct_x10 % 10u,
+                        cpct_x10 / 10u, cpct_x10 % 10u,
+                        top[i].hits);
+        }
+    }
+    memset(g_prof_ht, 0, sizeof(g_prof_ht));
+    memset(g_prof_state_hits, 0, sizeof(g_prof_state_hits));
+    g_prof_total_samples = 0u;
+}
+
+static void prof_sampler_entry(void *arg) {
+    (void)arg;
+    while (!g_prof_stop) {
+        usleep(500);
+        if (g_prof_stop) break;
+        if (g_prof_dump_req) {
+            uint32_t fn = g_prof_dump_frame;
+            g_prof_dump_req = 0u;
+            prof_dump_and_clear(fn);
+            continue;
+        }
+        uint32_t st = g_prof_main_state;
+        if (st > PS2_PROF_STATE_FLIP) st = PS2_PROF_STATE_CODE;
+        g_prof_state_hits[st]++;
+        g_prof_total_samples++;
+        if (st == PS2_PROF_STATE_CODE && g_prof_main_ctx) {
+            prof_record_pc(g_prof_main_ctx->prof_pc);
+        }
+    }
+    if (g_prof_total_samples >= 200u) {
+        prof_dump_and_clear(g_prof_dump_frame);
+    }
+    sysThreadExit(0);
+}
+#endif
+
+void ps2cell_recomp_prof_start(const ps2_cpu_t *main_ctx) {
+#if defined(PS2CELL_PS3)
+    if (g_prof_active || !main_ctx) return;
+    g_prof_main_ctx = main_ctx;
+    memset(g_prof_ht, 0, sizeof(g_prof_ht));
+    memset(g_prof_state_hits, 0, sizeof(g_prof_state_hits));
+    g_prof_total_samples = 0u;
+    g_prof_stop = 0;
+    g_prof_dump_req = 0u;
+    if (sysThreadCreate(&g_prof_thr, prof_sampler_entry, NULL, 2000, 32768,
+                        THREAD_JOINABLE, (char *)"ps2_pc_prof") == 0) {
+        g_prof_active = 1;
+    }
+#else
+    (void)main_ctx;
+#endif
+}
+
+void ps2cell_recomp_prof_stop(void) {
+#if defined(PS2CELL_PS3)
+    if (!g_prof_active) return;
+    g_prof_stop = 1;
+    __asm__ volatile("sync" ::: "memory");
+    u64 ret = 0;
+    sysThreadJoin(g_prof_thr, &ret);
+    g_prof_active = 0;
+#endif
+}
+
+void ps2cell_recomp_prof_on_frame(uint32_t frame_num, uint32_t verts_per_frame,
+                                  uint32_t pure_cpu_ms_x10, uint32_t sync_ms_x10) {
+    uint32_t rd_ram  = g_prof_slow_rd_ram  / 60u;
+    uint32_t rd_mmio = g_prof_slow_rd_mmio / 60u;
+    uint32_t rd_spr  = g_prof_slow_rd_spr  / 60u;
+    uint32_t wr_ram  = g_prof_slow_wr_ram  / 60u;
+    uint32_t wr_mmio = g_prof_slow_wr_mmio / 60u;
+    uint32_t wr_spr  = g_prof_slow_wr_spr  / 60u;
+    uint32_t sysc    = g_prof_sys_cnt      / 60u;
+    g_prof_slow_rd_ram = g_prof_slow_rd_mmio = g_prof_slow_rd_spr = 0u;
+    g_prof_slow_wr_ram = g_prof_slow_wr_mmio = g_prof_slow_wr_spr = 0u;
+    g_prof_sys_cnt = 0u;
+
+    if (verts_per_frame >= 5000u || rd_ram > 10u || wr_ram > 10u) {
+        ps2cell_log("  [CPU TELEM #%u] cpu=%u.%ums sync=%u.%ums slow_rd=(ram=%u mmio=%u spr=%u)/f slow_wr=(ram=%u mmio=%u spr=%u)/f sys=%u/f\n",
+                    frame_num, pure_cpu_ms_x10 / 10u, pure_cpu_ms_x10 % 10u,
+                    sync_ms_x10 / 10u, sync_ms_x10 % 10u,
+                    rd_ram, rd_mmio, rd_spr, wr_ram, wr_mmio, wr_spr, sysc);
+    }
+#if defined(PS2CELL_PS3)
+    if (g_prof_active && (frame_num % 300u) == 0u && verts_per_frame >= 5000u) {
+        g_prof_dump_frame = frame_num;
+        __asm__ volatile("lwsync" ::: "memory");
+        g_prof_dump_req = 1u;
+    }
+#endif
 }

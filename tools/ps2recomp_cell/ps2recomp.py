@@ -1918,7 +1918,8 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
                     may_write: Dict[int, Tuple[int, int, int]],
                     fast_sigs: Optional[Dict[int, Tuple[List[int], List[int], str]]] = None,
                     vtable_pcs: Optional[Set[int]] = None,
-                    leaf_split_stats: Optional[List[int]] = None) -> str:
+                    leaf_split_stats: Optional[List[int]] = None,
+                    prof_pc: bool = False) -> str:
     st = ir["start_pc"]
     if ir["sdk_hook"] is not None:
         return f"void fn_{st:08x}(ps2_cpu_t *ctx, uint8_t *mem) {{\n    {ir['sdk_hook']}(ctx, mem);\n}}"
@@ -2018,6 +2019,8 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     reload_full = make_reload(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
     reload_jalr = make_reload(JALR_WRITE_R_MASK, JALR_WRITE_F_MASK, ALL_M_MASK)
 
+    prof_restore = f" ctx->prof_pc = 0x{st:08x}U;" if prof_pc else ""
+
     def subst_direct_call(m: re.Match) -> str:
         tgt = int(m.group(1), 16)
         mr_r, mr_f, mr_m = may_read[tgt]
@@ -2026,7 +2029,7 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         if csig is None:
             fl = make_flush(mr_r, mr_f, mr_m, include_fast_args=True)
             rl = make_reload(mw_r, mw_f, mw_m)
-            return f"{fl} fn_{tgt:08x}(ctx, mem); {rl}"
+            return f"{fl} fn_{tgt:08x}(ctx, mem);{prof_restore} {rl}"
         c_fr, c_ff, c_rk = csig
         for k in c_fr:
             mr_r &= ~(1 << k)
@@ -2052,7 +2055,7 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         else:
             call_stmt = f"{call_str};"
         rl = make_reload(mw_r, mw_f, mw_m)
-        return f"{fl} {call_stmt} {rl}"
+        return f"{fl} {call_stmt}{prof_restore} {rl}"
 
     body = _RE_DIRECT_CALL_SITE.sub(subst_direct_call, body)
     if "FLUSH_RET();" in body:
@@ -2060,11 +2063,11 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     if "FLUSH_FULL();" in body:
         body = body.replace("FLUSH_FULL();", flush_full)
     if "RELOAD_FULL();" in body:
-        body = body.replace("RELOAD_FULL();", reload_full)
+        body = body.replace("RELOAD_FULL();", (f"ctx->prof_pc = 0x{st:08x}U; " if prof_pc else "") + reload_full)
     if "FLUSH_JALR();" in body:
         body = body.replace("FLUSH_JALR();", flush_jalr)
     if "RELOAD_JALR();" in body:
-        body = body.replace("RELOAD_JALR();", reload_jalr)
+        body = body.replace("RELOAD_JALR();", (f"ctx->prof_pc = 0x{st:08x}U; " if prof_pc else "") + reload_jalr)
     if "FLUSH_CALL(" in body:
         body = _RE_FLUSH_CALL.sub(
             lambda m: make_flush(*may_read[int(m.group(1), 16)], include_fast_args=True), body
@@ -2097,6 +2100,8 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
             dl.append("    float f_acc = " + ("ctx->f_acc;" if ir["facc_entry_load"] else "0.0f;"))
         if fpc_used:
             dl.append("    uint32_t fp_c = " + ("(ctx->fcr31 >> 23) & 1U;" if ir["fpc_entry_load"] else "0U;"))
+        if prof_pc:
+            dl.append(f"    ctx->prof_pc = 0x{st:08x}U;")
         return dl
 
     def build_indirect_wrapper() -> str:
@@ -2170,6 +2175,7 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="Output directory for generated C chunks (gitignored)")
     ap.add_argument("--chunks", type=int, default=32, help="Number of C compilation units to emit")
     ap.add_argument("--limit", type=int, default=0, help="Optional limit on functions emitted (0=all)")
+    ap.add_argument("--prof-pc", action="store_true", help="Emit zero-LHS ctx->prof_pc stores for 2 kHz statistical PC profiling")
     args = ap.parse_args()
 
     if args.iso:
@@ -2242,7 +2248,8 @@ def main() -> int:
                 cf.write(emit_function_c(irs[st], may_read, may_write,
                                          fast_sigs=fast_sigs,
                                          vtable_pcs=elf.rodata_text_ptrs,
-                                         leaf_split_stats=leaf_split_stats))
+                                         leaf_split_stats=leaf_split_stats,
+                                         prof_pc=args.prof_pc))
                 cf.write("\n\n")
     print(f"ps2recomp_cell: emitted {leaf_split_stats[0]:,} zero-stack-frame RAM leaf fast/slow splits")
 

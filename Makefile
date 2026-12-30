@@ -123,9 +123,10 @@ RECOMP_ISO    ?= reference/Simpsons, The - Hit & Run (USA).iso
 RECOMP_ELF    ?= SLUS_206.24
 RECOMP_DIR    := $(BUILD_DIR)/recomp/shar
 RECOMP_CHUNKS := 32
+RECOMP_PROF_PC ?= 1
 
 recomp-gen:
-	python3 tools/ps2recomp_cell/ps2recomp.py --iso "$(RECOMP_ISO)" --elf "$(RECOMP_ELF)" --out "$(RECOMP_DIR)" --chunks $(RECOMP_CHUNKS)
+	python3 tools/ps2recomp_cell/ps2recomp.py --iso "$(RECOMP_ISO)" --elf "$(RECOMP_ELF)" --out "$(RECOMP_DIR)" --chunks $(RECOMP_CHUNKS) $(if $(filter 1,$(RECOMP_PROF_PC)),--prof-pc,)
 
 RECOMP_SRCS       := $(wildcard $(RECOMP_DIR)/recomp_chunk_*.c) $(RECOMP_DIR)/recomp_table.c $(RECOMP_DIR)/recomp_vu1.c
 RECOMP_HOST_OBJS  := $(patsubst %.c,$(HOST_DIR)/%.o,$(RECOMP_SRCS))

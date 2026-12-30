@@ -90,6 +90,9 @@ typedef struct ps2_cpu {
     uint32_t     vu0_status;
     uint32_t     vu0_clip;
     uint32_t     vu0_cmsar0;
+
+    /* Dedicated cache line for zero-LHS 2 kHz statistical PC profiling */
+    uint32_t     prof_pc __attribute__((aligned(128)));
 } __attribute__((aligned(128))) ps2_cpu_t;
 
 /* Recompiled guest function / native hook signature. */
@@ -372,7 +375,7 @@ static inline float ps2_ee_rdf32(const uint8_t *mem, uint32_t a) {
 }
 
 static inline void ps2_ee_wr8(uint8_t *mem, uint32_t a, uint8_t v) {
-    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
         uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr8(mem, ma, v);
@@ -385,7 +388,7 @@ static inline void ps2_ee_wr8(uint8_t *mem, uint32_t a, uint8_t v) {
 }
 
 static inline void ps2_ee_wr16(uint8_t *mem, uint32_t a, uint16_t v) {
-    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
         uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr16(mem, ma, v);
@@ -398,7 +401,7 @@ static inline void ps2_ee_wr16(uint8_t *mem, uint32_t a, uint16_t v) {
 }
 
 static inline void ps2_ee_wr32(uint8_t *mem, uint32_t a, uint32_t v) {
-    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
         uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wr32(mem, ma, v);
@@ -424,7 +427,7 @@ static inline void ps2_ee_wr64(uint8_t *mem, uint32_t a, uint64_t v) {
 }
 
 static inline void ps2_ee_wrf32(uint8_t *mem, uint32_t a, float v) {
-    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
         uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
         ps2_rev_wrf32(mem, ma, v);
@@ -602,6 +605,22 @@ static inline float ps2_rsqrt_s(float a, float b) {
     }
     return a / sqrtf(fabsf(b));
 }
+
+/* Clean-room statistical guest-PC profiler & slow-path telemetry */
+enum {
+    PS2_PROF_STATE_CODE = 0u,
+    PS2_PROF_STATE_DMAC = 1u,
+    PS2_PROF_STATE_SYNC = 2u,
+    PS2_PROF_STATE_SYS  = 3u,
+    PS2_PROF_STATE_FLIP = 4u
+};
+
+extern volatile uint32_t g_prof_main_state;
+extern uint64_t          g_prof_vif_sync_us;
+void ps2cell_recomp_prof_start(const ps2_cpu_t *main_ctx);
+void ps2cell_recomp_prof_stop(void);
+void ps2cell_recomp_prof_on_frame(uint32_t frame_num, uint32_t verts_per_frame,
+                                  uint32_t pure_cpu_ms_x10, uint32_t sync_ms_x10);
 
 /* Recompiler microbenchmark (measures ctx-> vs C-locals vs reversed-RAM on real PS3 / QEMU) */
 typedef struct ps2_recomp_bench_result {
