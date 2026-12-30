@@ -79,7 +79,8 @@ LIB_CORE_SRCS := \
 	libps2cell/src/ipu/ipu_mpeg2.c \
 	libps2cell/src/recomp/recomp_mmio.c \
 	libps2cell/src/recomp/recomp_runtime.c \
-	libps2cell/src/recomp/recomp_sif_hle.c
+	libps2cell/src/recomp/recomp_sif_hle.c \
+	libps2cell/src/platform/overlay.c
 
 LIB_HOST_SRCS := $(LIB_CORE_SRCS) libps2cell/src/platform/ps2cell_host.c
 LIB_PS3_SRCS  := $(LIB_CORE_SRCS) libps2cell/src/platform/ps2cell_ps3.c

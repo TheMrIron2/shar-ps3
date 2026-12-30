@@ -1,6 +1,7 @@
 #include "ps2cell/cdvd.h"
 #include "ps2cell/iop_rpc.h"
 #include "ps2cell/mem.h"
+#include "ps2cell/overlay.h"
 #include "ps2cell/ps2cell.h"
 #include "sce/eekernel.h"
 #include "sce/libmtap.h"
@@ -14,6 +15,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/mutex.h>
 #include <sys/socket.h>
 #include <sys/systime.h>
 #include <sysmodule/sysmodule.h>
@@ -26,14 +29,32 @@
 static volatile bool g_exit_requested = false;
 static int           g_udp_fd = -1;
 static struct sockaddr_in g_udp_dst;
-static FILE         *g_log_file = NULL;
+static s32           g_log_fd = -1;
+static sys_mutex_t   g_log_lock;
+static bool          g_log_lock_inited = false;
+static uint32_t      g_log_lines = 0u;
 static bool          g_pad_press_set[4] = { false, false, false, false };
+static volatile uint32_t g_pad_sampled_seq = 0u;
+static uint32_t      g_pad_last_polled_seq = 0u;
+
+static void log_close_locked(void) {
+    if (g_log_fd >= 0) {
+        sysLv2FsFsync(g_log_fd);
+        sysLv2FsClose(g_log_fd);
+        g_log_fd = -1;
+    }
+}
 
 static void sysutil_event_cb(u64 status, u64 param, void *usrdata) {
     (void)param;
     (void)usrdata;
     if (status == SYSUTIL_EXIT_GAME) {
         g_exit_requested = true;
+        if (g_log_lock_inited) {
+            sysMutexLock(g_log_lock, 0);
+            if (g_log_fd >= 0) sysLv2FsFsync(g_log_fd);
+            sysMutexUnlock(g_log_lock);
+        }
     }
 }
 
@@ -80,9 +101,46 @@ static void udp_init(const char *host, uint16_t port) {
 
 int ps2cell_init(const ps2cell_config_t *cfg) {
     g_exit_requested = false;
+    if (!g_log_lock_inited) {
+        sys_mutex_attr_t a;
+        sysMutexAttrInitialize(a);
+        if (sysMutexCreate(&g_log_lock, &a) == 0) {
+            g_log_lock_inited = true;
+        }
+    }
     sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, sysutil_event_cb, NULL);
 
-    g_log_file = fopen("/dev_hdd0/tmp/ps2cell.log", "w");
+    /* Direct thread-safe LV2 FS log (avoids non-thread-safe newlib stdio buffering &
+     * ensures /dev_hdd0/tmp exists, is world-readable over FTP, and fsyncs to HDD!) */
+    sysLv2FsMkdir("/dev_hdd0/tmp", 0777);
+    s32 fd = -1;
+    s32 rc = sysLv2FsOpen("/dev_hdd0/tmp/ps2cell.log",
+                          SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC,
+                          &fd, 0666, NULL, 0);
+    if (rc == 0 && fd >= 0) {
+        g_log_fd = fd;
+        sysLv2FsChmod("/dev_hdd0/tmp/ps2cell.log", 0666);
+        ps2cell_overlay_set_log_status("/dev_hdd0/tmp/ps2cell.log (OK)");
+    } else if (cfg && cfg->hdd_root && cfg->hdd_root[0]) {
+        char alt[256];
+        snprintf(alt, sizeof(alt), "%s/ps2cell.log", cfg->hdd_root);
+        rc = sysLv2FsOpen(alt, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC,
+                          &fd, 0666, NULL, 0);
+        if (rc == 0 && fd >= 0) {
+            g_log_fd = fd;
+            sysLv2FsChmod(alt, 0666);
+            ps2cell_overlay_set_log_status("USRDIR/ps2cell.log (OK)");
+        } else {
+            char err[64];
+            snprintf(err, sizeof(err), "OPEN FAILED (rc=0x%x)", (unsigned)rc);
+            ps2cell_overlay_set_log_status(err);
+        }
+    } else {
+        char err[64];
+        snprintf(err, sizeof(err), "/dev_hdd0/tmp FAILED (0x%x)", (unsigned)rc);
+        ps2cell_overlay_set_log_status(err);
+    }
+    g_log_lines = 0u;
     if (cfg && cfg->udp_log_host && cfg->udp_log_port) {
         udp_init(cfg->udp_log_host, cfg->udp_log_port);
     }
@@ -114,9 +172,12 @@ void ps2cell_shutdown(void) {
     ps2cell_cdvd_unmount();
     ps2cell_iop_shutdown();
     ps2cell_mem_shutdown();
-    if (g_log_file) {
-        fclose(g_log_file);
-        g_log_file = NULL;
+    if (g_log_lock_inited) {
+        sysMutexLock(g_log_lock, 0);
+        log_close_locked();
+        sysMutexUnlock(g_log_lock);
+    } else {
+        log_close_locked();
     }
     if (g_udp_fd >= 0) {
         netClose(g_udp_fd);
@@ -143,16 +204,22 @@ void ps2cell_log(const char *fmt, ...) {
     if (n >= (int)sizeof(buf)) {
         n = (int)sizeof(buf) - 1;
     }
+    if (g_log_lock_inited) sysMutexLock(g_log_lock, 0);
     fwrite(buf, 1, (size_t)n, stdout);
     fflush(stdout);
-    if (g_log_file) {
-        fwrite(buf, 1, (size_t)n, g_log_file);
-        fflush(g_log_file);
+    if (g_log_fd >= 0) {
+        u64 written = 0;
+        sysLv2FsWrite(g_log_fd, buf, (u64)n, &written);
+        g_log_lines++;
+        if (g_log_lines <= 6u || (g_log_lines % 25u) == 0u) {
+            sysLv2FsFsync(g_log_fd);
+        }
     }
     if (g_udp_fd >= 0) {
         sendto(g_udp_fd, buf, (size_t)n, 0,
                (const struct sockaddr *)&g_udp_dst, sizeof(g_udp_dst));
     }
+    if (g_log_lock_inited) sysMutexUnlock(g_log_lock);
 }
 
 /* ---------------- Tier 1 SCE System Primitives (PS3) ---------------- */
@@ -223,44 +290,75 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     memset(rdata, 0, 32);
     rdata[0] = 0x00;
     rdata[1] = 0x79; /* DualShock 2 analog + pressure mode ID */
-    /* Active-low PS2 button bitmask synthesized from DualShock 3 */
-    uint16_t btns = 0xFFFFu;
-    if (pd.BTN_SELECT)   btns &= ~(1u << 0);
-    if (pd.BTN_L3)       btns &= ~(1u << 1);
-    if (pd.BTN_R3)       btns &= ~(1u << 2);
-    if (pd.BTN_START)    btns &= ~(1u << 3);
-    if (pd.BTN_UP)       btns &= ~(1u << 4);
-    if (pd.BTN_RIGHT)    btns &= ~(1u << 5);
-    if (pd.BTN_DOWN)     btns &= ~(1u << 6);
-    if (pd.BTN_LEFT)     btns &= ~(1u << 7);
-    if (pd.BTN_L2)       btns &= ~(1u << 8);
-    if (pd.BTN_R2)       btns &= ~(1u << 9);
-    if (pd.BTN_L1)       btns &= ~(1u << 10);
-    if (pd.BTN_R1)       btns &= ~(1u << 11);
-    if (pd.BTN_TRIANGLE) btns &= ~(1u << 12);
-    if (pd.BTN_CIRCLE)   btns &= ~(1u << 13);
-    if (pd.BTN_CROSS)    btns &= ~(1u << 14);
-    if (pd.BTN_SQUARE)   btns &= ~(1u << 15);
+    uint16_t pressed = 0u;
+    if (pd.BTN_SELECT)   pressed |= PS2CELL_BTN_SELECT;
+    if (pd.BTN_L3)       pressed |= PS2CELL_BTN_L3;
+    if (pd.BTN_R3)       pressed |= PS2CELL_BTN_R3;
+    if (pd.BTN_START)    pressed |= PS2CELL_BTN_START;
+    if (pd.BTN_UP)       pressed |= PS2CELL_BTN_UP;
+    if (pd.BTN_RIGHT)    pressed |= PS2CELL_BTN_RIGHT;
+    if (pd.BTN_DOWN)     pressed |= PS2CELL_BTN_DOWN;
+    if (pd.BTN_LEFT)     pressed |= PS2CELL_BTN_LEFT;
+    if (pd.BTN_L2)       pressed |= PS2CELL_BTN_L2;
+    if (pd.BTN_R2)       pressed |= PS2CELL_BTN_R2;
+    if (pd.BTN_L1)       pressed |= PS2CELL_BTN_L1;
+    if (pd.BTN_R1)       pressed |= PS2CELL_BTN_R1;
+    if (pd.BTN_TRIANGLE) pressed |= PS2CELL_BTN_TRIANGLE;
+    if (pd.BTN_CIRCLE)   pressed |= PS2CELL_BTN_CIRCLE;
+    if (pd.BTN_CROSS)    pressed |= PS2CELL_BTN_CROSS;
+    if (pd.BTN_SQUARE)   pressed |= PS2CELL_BTN_SQUARE;
+
+    uint16_t suppress = 0u;
+    if (port == 0) {
+        g_pad_sampled_seq++;
+        suppress = ps2cell_overlay_handle_pad(pressed);
+    }
+    /* Active-low PS2 button bitmask synthesized from DualShock 3 (minus overlay-consumed keys) */
+    uint16_t guest_pressed = (uint16_t)(pressed & (uint16_t)(~suppress));
+    uint16_t btns = (uint16_t)(~guest_pressed);
     rdata[2] = (uint8_t)(btns & 0xFFu);
     rdata[3] = (uint8_t)(btns >> 8);
     rdata[4] = (uint8_t)pd.ANA_R_H;
     rdata[5] = (uint8_t)pd.ANA_R_V;
     rdata[6] = (uint8_t)pd.ANA_L_H;
     rdata[7] = (uint8_t)pd.ANA_L_V;
-    /* DualShock 2 analog pressure bytes (8..19), with digital fallback for non-pressure pads */
-    rdata[8]  = pd.PRE_RIGHT    ? (uint8_t)pd.PRE_RIGHT    : (pd.BTN_RIGHT    ? 0xFFu : 0x00u);
-    rdata[9]  = pd.PRE_LEFT     ? (uint8_t)pd.PRE_LEFT     : (pd.BTN_LEFT     ? 0xFFu : 0x00u);
-    rdata[10] = pd.PRE_UP       ? (uint8_t)pd.PRE_UP       : (pd.BTN_UP       ? 0xFFu : 0x00u);
-    rdata[11] = pd.PRE_DOWN     ? (uint8_t)pd.PRE_DOWN     : (pd.BTN_DOWN     ? 0xFFu : 0x00u);
-    rdata[12] = pd.PRE_TRIANGLE ? (uint8_t)pd.PRE_TRIANGLE : (pd.BTN_TRIANGLE ? 0xFFu : 0x00u);
-    rdata[13] = pd.PRE_CIRCLE   ? (uint8_t)pd.PRE_CIRCLE   : (pd.BTN_CIRCLE   ? 0xFFu : 0x00u);
-    rdata[14] = pd.PRE_CROSS    ? (uint8_t)pd.PRE_CROSS    : (pd.BTN_CROSS    ? 0xFFu : 0x00u);
-    rdata[15] = pd.PRE_SQUARE   ? (uint8_t)pd.PRE_SQUARE   : (pd.BTN_SQUARE   ? 0xFFu : 0x00u);
-    rdata[16] = pd.PRE_L1       ? (uint8_t)pd.PRE_L1       : (pd.BTN_L1       ? 0xFFu : 0x00u);
-    rdata[17] = pd.PRE_R1       ? (uint8_t)pd.PRE_R1       : (pd.BTN_R1       ? 0xFFu : 0x00u);
-    rdata[18] = pd.PRE_L2       ? (uint8_t)pd.PRE_L2       : (pd.BTN_L2       ? 0xFFu : 0x00u);
-    rdata[19] = pd.PRE_R2       ? (uint8_t)pd.PRE_R2       : (pd.BTN_R2       ? 0xFFu : 0x00u);
+    /* DualShock 2 analog pressure bytes (8..19), zeroed for overlay-suppressed buttons */
+    rdata[8]  = (guest_pressed & PS2CELL_BTN_RIGHT)    ? (pd.PRE_RIGHT    ? (uint8_t)pd.PRE_RIGHT    : 0xFFu) : 0x00u;
+    rdata[9]  = (guest_pressed & PS2CELL_BTN_LEFT)     ? (pd.PRE_LEFT     ? (uint8_t)pd.PRE_LEFT     : 0xFFu) : 0x00u;
+    rdata[10] = (guest_pressed & PS2CELL_BTN_UP)       ? (pd.PRE_UP       ? (uint8_t)pd.PRE_UP       : 0xFFu) : 0x00u;
+    rdata[11] = (guest_pressed & PS2CELL_BTN_DOWN)     ? (pd.PRE_DOWN     ? (uint8_t)pd.PRE_DOWN     : 0xFFu) : 0x00u;
+    rdata[12] = (guest_pressed & PS2CELL_BTN_TRIANGLE) ? (pd.PRE_TRIANGLE ? (uint8_t)pd.PRE_TRIANGLE : 0xFFu) : 0x00u;
+    rdata[13] = (guest_pressed & PS2CELL_BTN_CIRCLE)   ? (pd.PRE_CIRCLE   ? (uint8_t)pd.PRE_CIRCLE   : 0xFFu) : 0x00u;
+    rdata[14] = (guest_pressed & PS2CELL_BTN_CROSS)    ? (pd.PRE_CROSS    ? (uint8_t)pd.PRE_CROSS    : 0xFFu) : 0x00u;
+    rdata[15] = (guest_pressed & PS2CELL_BTN_SQUARE)   ? (pd.PRE_SQUARE   ? (uint8_t)pd.PRE_SQUARE   : 0xFFu) : 0x00u;
+    rdata[16] = (guest_pressed & PS2CELL_BTN_L1)       ? (pd.PRE_L1       ? (uint8_t)pd.PRE_L1       : 0xFFu) : 0x00u;
+    rdata[17] = (guest_pressed & PS2CELL_BTN_R1)       ? (pd.PRE_R1       ? (uint8_t)pd.PRE_R1       : 0xFFu) : 0x00u;
+    rdata[18] = (guest_pressed & PS2CELL_BTN_L2)       ? (pd.PRE_L2       ? (uint8_t)pd.PRE_L2       : 0xFFu) : 0x00u;
+    rdata[19] = (guest_pressed & PS2CELL_BTN_R2)       ? (pd.PRE_R2       ? (uint8_t)pd.PRE_R2       : 0xFFu) : 0x00u;
     return 32;
+}
+
+/* Fallback pad sampler called at frame flip when the guest didn't poll libpad (e.g. FMVs) */
+void ps2cell_ps3_poll_overlay_pad(void) {
+    uint32_t cur_seq = g_pad_sampled_seq;
+    if (cur_seq != g_pad_last_polled_seq) {
+        g_pad_last_polled_seq = cur_seq;
+        return;
+    }
+    padData pd;
+    if (ioPadGetData(0, &pd) != 0 || pd.len == 0) {
+        return;
+    }
+    uint16_t pressed = 0u;
+    if (pd.BTN_SELECT)   pressed |= PS2CELL_BTN_SELECT;
+    if (pd.BTN_UP)       pressed |= PS2CELL_BTN_UP;
+    if (pd.BTN_RIGHT)    pressed |= PS2CELL_BTN_RIGHT;
+    if (pd.BTN_DOWN)     pressed |= PS2CELL_BTN_DOWN;
+    if (pd.BTN_LEFT)     pressed |= PS2CELL_BTN_LEFT;
+    if (pd.BTN_L2)       pressed |= PS2CELL_BTN_L2;
+    if (pd.BTN_CIRCLE)   pressed |= PS2CELL_BTN_CIRCLE;
+    if (pd.BTN_CROSS)    pressed |= PS2CELL_BTN_CROSS;
+    ps2cell_overlay_handle_pad(pressed);
 }
 
 int sceMtapInit(void) {

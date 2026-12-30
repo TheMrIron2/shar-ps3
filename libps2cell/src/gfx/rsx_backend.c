@@ -10,6 +10,7 @@
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/gs_state_rsx.h"
 #include "ps2cell/mem.h"
+#include "ps2cell/overlay.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/rsxcmd.h"
 
@@ -21,6 +22,8 @@
 #include <sysutil/video.h>
 #include <malloc.h>
 #include <unistd.h>
+
+extern void ps2cell_ps3_poll_overlay_pad(void);
 
 /* Embedded rsx-cgc NV40 GS vertex & fragment programs (via bin2s -a 128) */
 extern const uint8_t gs_base_vpo[];
@@ -37,7 +40,11 @@ extern const uint8_t gs_base_fpo[];
 #define RSX_FMV_TEX_PITCH     (RSX_FMV_TEX_W * 4u) /* 2560 B (>= 64 B RSX linear pitch floor) */
 #define RSX_FMV_TEX_SIZE      (RSX_FMV_TEX_PITCH * RSX_FMV_TEX_H)
 #define RSX_FMV_TEX_OFS       (20u * 1024u * 1024u)
-#define RSX_TEX_POOL_START    (RSX_FMV_TEX_OFS + ((RSX_FMV_TEX_SIZE + 127u) & ~127u))
+#define RSX_OSD_TEX_PITCH     (PS2CELL_OSD_TEX_W * 4u)
+#define RSX_OSD_TEX_SIZE      (RSX_OSD_TEX_PITCH * PS2CELL_OSD_TEX_H)
+#define RSX_OSD_TEX0_OFS      (RSX_FMV_TEX_OFS + ((RSX_FMV_TEX_SIZE + 127u) & ~127u))
+#define RSX_OSD_TEX1_OFS      (RSX_OSD_TEX0_OFS + ((RSX_OSD_TEX_SIZE + 127u) & ~127u))
+#define RSX_TEX_POOL_START    (RSX_OSD_TEX1_OFS + ((RSX_OSD_TEX_SIZE + 127u) & ~127u))
 #define RSX_NUM_BUFFERS       3u
 #define RSX_LABEL_FLIP        64u
 #define RSX_TEX_CACHE_SLOTS   512u
@@ -88,16 +95,25 @@ static uint32_t        g_seen_fb_tbp[2]   = { 0xFFFFFFFFu, 0xFFFFFFFFu };
 static uint32_t        g_offscreen_rt_tbp[RSX_MAX_OFFSCREEN_RTS];
 static uint32_t        g_offscreen_rt_cnt = 0u;
 
+static uint32_t        g_disp_w = 1280u;
+static uint32_t        g_disp_h = 720u;
 static uint32_t        g_fb_w = 1280u;
 static uint32_t        g_fb_h = 720u;
 static uint32_t        g_fb_h_padded = 768u;
 static uint32_t        g_color_pitch = 0;
 static uint32_t        g_depth_pitch = 0;
+static bool            g_direct_scanout = true;
 
 static void           *g_color_ptr[RSX_NUM_BUFFERS];
 static uint32_t        g_color_ofs[RSX_NUM_BUFFERS];
+static void           *g_off_color_ptr = NULL;
+static uint32_t        g_off_color_ofs = 0;
 static void           *g_depth_ptr = NULL;
 static uint32_t        g_depth_ofs = 0;
+static uint32_t        g_osd_stage[PS2CELL_OSD_TEX_W * PS2CELL_OSD_TEX_H] __attribute__((aligned(128)));
+static uint32_t        g_osd_cur_buf = 0u;
+static bool            g_osd_uploaded = false;
+static uint64_t        g_frame_draw_us_start = 0ULL;
 static uint32_t        g_cur_buf = 0;
 static volatile uint32_t g_flips_done = 0;
 static uint32_t        g_flips_queued = 0;
@@ -227,13 +243,13 @@ static uint32_t rsx_tile_pitch(uint32_t bytes_per_row) {
     return align_up(bytes_per_row, 256u);
 }
 
-static void bind_surface_and_viewport(uint32_t buf_idx) {
+static void bind_render_target(uint32_t color_ofs, uint32_t w, uint32_t h) {
     gcmSurface sf;
     memset(&sf, 0, sizeof(sf));
     sf.colorFormat      = GCM_SURFACE_A8R8G8B8;
     sf.colorTarget      = GCM_SURFACE_TARGET_0;
     sf.colorLocation[0] = GCM_LOCATION_RSX;
-    sf.colorOffset[0]   = g_color_ofs[buf_idx];
+    sf.colorOffset[0]   = color_ofs;
     sf.colorPitch[0]    = g_color_pitch;
     /* Real-PS3 RSX requirement: unused MRT colorPitch[1..3] MUST be >= 64 (0 crashes RSX!) */
     for (int i = 1; i < 4; ++i) {
@@ -248,12 +264,12 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
 
     sf.type             = GCM_SURFACE_TYPE_LINEAR;
     sf.antiAlias        = GCM_SURFACE_CENTER_1;
-    sf.width            = (u16)g_fb_w;
-    sf.height           = (u16)g_fb_h;
+    sf.width            = (u16)w;
+    sf.height           = (u16)h;
 
     rsxSetSurface(g_rsx_ctx, &sf);
     for (u8 i = 0; i < 8u; ++i) {
-        rsxSetViewportClip(g_rsx_ctx, i, (u16)g_fb_w, (u16)g_fb_h);
+        rsxSetViewportClip(g_rsx_ctx, i, (u16)w, (u16)h);
     }
     rsxSetColorMask(g_rsx_ctx, GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A);
     rsxSetColorMaskMrt(g_rsx_ctx, 0u);
@@ -267,10 +283,10 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
     rsxSetFrontFace(g_rsx_ctx, GCM_FRONTFACE_CCW);
 
     /* Full [0, 1] Z window range (matches o.pos.z in [0, 1] and Z-clear 0x00000000) */
-    f32 scale[4]  = { (f32)g_fb_w * 0.5f, (f32)g_fb_h * -0.5f, 1.0f, 0.0f };
-    f32 offset[4] = { (f32)g_fb_w * 0.5f, (f32)g_fb_h *  0.5f, 0.0f, 0.0f };
-    rsxSetViewport(g_rsx_ctx, 0, 0, g_fb_w, g_fb_h, 0.0f, 1.0f, scale, offset);
-    rsxSetScissor(g_rsx_ctx, 0, 0, g_fb_w, g_fb_h);
+    f32 scale[4]  = { (f32)w * 0.5f, (f32)h * -0.5f, 1.0f, 0.0f };
+    f32 offset[4] = { (f32)w * 0.5f, (f32)h *  0.5f, 0.0f, 0.0f };
+    rsxSetViewport(g_rsx_ctx, 0, 0, w, h, 0.0f, 1.0f, scale, offset);
+    rsxSetScissor(g_rsx_ctx, 0, 0, w, h);
     for (u8 a = 0; a < 16u; ++a) {
         rsxBindVertexArrayAttrib(g_rsx_ctx, a, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     }
@@ -286,9 +302,8 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
     g_bound_cmask       = GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A;
     g_bound_sc_x        = 0u;
     g_bound_sc_y        = 0u;
-    g_bound_sc_w        = g_fb_w;
-    g_bound_sc_h        = g_fb_h;
-    g_skipped_fb_self_blit = 0u;
+    g_bound_sc_w        = w;
+    g_bound_sc_h        = h;
     if (g_vp && g_vp_ucode) {
         rsxLoadVertexProgram(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_ucode);
         f32 vp_scale[4] = { 2.0f / 640.0f, -2.0f / 448.0f, 1.0f / 16777215.0f, 0.0f };
@@ -296,6 +311,19 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
         if (g_vp_scale_c) rsxSetVertexProgramParameter(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_scale_c, vp_scale);
         if (g_vp_bias_c)  rsxSetVertexProgramParameter(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_bias_c, vp_bias);
     }
+}
+
+static void bind_surface_and_viewport(uint32_t buf_idx) {
+    uint32_t rw = g_disp_w, rh = g_disp_h;
+    ps2cell_overlay_get_render_size(&rw, &rh);
+    if (rw < 64u || rw > g_disp_w) rw = g_disp_w;
+    if (rh < 64u || rh > g_disp_h) rh = g_disp_h;
+    g_fb_w = rw;
+    g_fb_h = rh;
+    g_direct_scanout = (rw == g_disp_w && rh == g_disp_h) || (g_off_color_ptr == NULL);
+    uint32_t target_ofs = g_direct_scanout ? g_color_ofs[buf_idx] : g_off_color_ofs;
+    bind_render_target(target_ofs, g_fb_w, g_fb_h);
+    g_skipped_fb_self_blit = 0u;
 }
 
 static uint64_t hash_vram_span(uint64_t h, const uint8_t *vram, uint32_t start_byte, uint32_t byte_len) {
@@ -874,8 +902,11 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
         height = 720u;
     }
 
+    g_disp_w      = width;
+    g_disp_h      = height;
     g_fb_w        = width;
     g_fb_h        = height;
+    ps2cell_overlay_set_display_size(g_disp_w, g_disp_h);
     /* Mandatory 64-line real-PS3 render-target height padding! */
     g_fb_h_padded = ps2cell_rsx_pad_height(height);
     g_color_pitch = gcmGetTiledPitchSize(g_fb_w * 4u);
@@ -928,8 +959,19 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
         if (tr == 0 && gcmBindTile(i) == 0) {
             g_tile_bound[i] = true;
         }
-        gcmSetDisplayBuffer(i, g_color_ofs[i], g_color_pitch, g_fb_w, g_fb_h);
+        gcmSetDisplayBuffer(i, g_color_ofs[i], g_color_pitch, g_disp_w, g_disp_h);
     }
+
+    /* Pre-allocate 1 reusable linear VRAM render target for sub-native render resolutions
+     * (zero runtime VRAM fragmentation, 64-line padded, hardware-bilinear upscaled to scanout!) */
+    g_off_color_ptr = rsxMemalign(65536u, color_size);
+    if (g_off_color_ptr) {
+        memset(g_off_color_ptr, 0, color_size);
+        rsxAddressToOffset(g_off_color_ptr, &g_off_color_ofs);
+    }
+    memset(g_osd_stage, 0, sizeof(g_osd_stage));
+    g_osd_cur_buf = 0u;
+    g_osd_uploaded = false;
 
     /* Allocate tiled Z24S8 depth buffer + bind ZCull (slot 0, tile slot 3) */
     uint32_t depth_size = align_up(g_depth_pitch * g_fb_h_padded, 65536u);
@@ -1039,6 +1081,7 @@ void ps2cell_rsx_shutdown(void) {
     for (uint32_t i = 0; i < RSX_NUM_BUFFERS; ++i) {
         if (g_color_ptr[i]) { rsxFree(g_color_ptr[i]); g_color_ptr[i] = NULL; }
     }
+    if (g_off_color_ptr) { rsxFree(g_off_color_ptr); g_off_color_ptr = NULL; }
     if (g_depth_ptr) { rsxFree(g_depth_ptr); g_depth_ptr = NULL; }
     if (g_fp_vram)   { rsxFree(g_fp_vram);   g_fp_vram = NULL; }
     if (g_main_pool) { free(g_main_pool);    g_main_pool = NULL; }
@@ -1179,9 +1222,200 @@ static void rsx_present_direct_vram_fb(void) {
     rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, 6u);
 }
 
+static uint32_t rsx_get_or_alloc_fp_variant(const f32 fp_mode[4]) {
+    for (uint32_t k = 0; k < g_fp_variant_count; ++k) {
+        if (memcmp(g_fp_variants[k].mode, fp_mode, sizeof(f32) * 4u) == 0) {
+            return g_fp_variants[k].vram_ofs;
+        }
+    }
+    if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
+        rsxFinish(g_rsx_ctx, 0x46505652u);
+        g_fp_variant_count = 0u;
+        g_fp_slot_cursor = 0u;
+        g_bound_fp_ofs = 0xFFFFFFFFu;
+    }
+    uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
+    g_fp_slot_cursor++;
+    uint32_t fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
+    if (g_fp_mode_c) {
+        rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c,
+                                       (f32 *)fp_mode, fp_ofs, GCM_LOCATION_RSX);
+    }
+    memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(f32) * 4u);
+    g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
+    g_fp_variants[g_fp_variant_count].valid = 1u;
+    g_fp_variant_count++;
+    return fp_ofs;
+}
+
+static void rsx_emit_quad_vtx(rsx_gs_vtx_t *q, float x0, float y0, float x1, float y1,
+                              float u0, float v0, float u1, float v1) {
+    const float xs[6] = { x0, x1, x1, x0, x1, x0 };
+    const float ys[6] = { y0, y0, y1, y0, y1, y1 };
+    const float us[6] = { u0, u1, u1, u0, u1, u0 };
+    const float vs[6] = { v0, v0, v1, v0, v1, v1 };
+    for (int i = 0; i < 6; ++i) {
+        q[i].x = xs[i]; q[i].y = ys[i]; q[i].z = 0.0f;
+        q[i].s = us[i]; q[i].t = vs[i]; q[i].q = 1.0f;
+        q[i].r = 0x80u; q[i].g = 0x80u; q[i].b = 0x80u; q[i].a = 0x80u;
+        q[i].fog = 0u; q[i].prim_type = 3u; q[i].ctxt = 0u; q[i].flags = 0u;
+    }
+}
+
+static void rsx_upscale_offscreen_to_scanout(void) {
+    if (!g_off_color_ptr || g_direct_scanout) return;
+    /* Flush RSX texture cache so sampling g_off_color_ofs sees completed ROP writes */
+    rsxInvalidateTextureCache(g_rsx_ctx, GCM_INVALIDATE_TEXTURE);
+    bind_render_target(g_color_ofs[g_cur_buf], g_disp_w, g_disp_h);
+    rsxSetBlendEnable(g_rsx_ctx, GCM_FALSE);
+    rsxSetDepthTestEnable(g_rsx_ctx, GCM_FALSE);
+    rsxSetDepthWriteEnable(g_rsx_ctx, GCM_FALSE);
+    rsxSetCullFaceEnable(g_rsx_ctx, GCM_FALSE);
+
+    u8 tex_unit = g_fp_tex0 ? g_fp_tex0->index : 0u;
+    gcmTexture stex;
+    memset(&stex, 0, sizeof(stex));
+    stex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
+    stex.mipmap    = 1;
+    stex.dimension = GCM_TEXTURE_DIMS_2D;
+    stex.cubemap   = GCM_FALSE;
+    stex.remap     = ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
+                      (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
+                      (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
+                      (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
+    stex.width     = (u16)g_fb_w;
+    stex.height    = (u16)g_fb_h;
+    stex.depth     = 1;
+    stex.location  = GCM_LOCATION_RSX;
+    stex.pitch     = g_color_pitch;
+    stex.offset    = g_off_color_ofs;
+    rsxLoadTexture(g_rsx_ctx, tex_unit, &stex);
+    rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+    rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+    rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
+                       GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+
+    f32 fp_mode[4] = { 1.0f, 1.0f, 0.0f, -1.0f }; /* DECAL RGB */
+    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(fp_mode);
+    rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
+
+    uint32_t vofs = rsx_alloc_vtx_ring(6u * (uint32_t)sizeof(rsx_gs_vtx_t));
+    rsx_gs_vtx_t *q = (rsx_gs_vtx_t *)(g_main_pool + vofs);
+    rsx_emit_quad_vtx(q, 0.0f, 0.0f, 640.0f, 448.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+
+    uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
+    uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
+    u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
+    u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
+    u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
+    rsxInvalidateVertexCache(g_rsx_ctx);
+    rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, 6u);
+}
+
+static void rsx_draw_overlay(void) {
+    if (!ps2cell_overlay_is_visible() || !g_vp || !g_fp || !g_main_pool) return;
+
+    uint32_t hud_w = 0u, hud_h = 0u, menu_w = 0u, menu_h = 0u;
+    bool redrawn = ps2cell_overlay_render_argb8(g_osd_stage, &hud_w, &hud_h, &menu_w, &menu_h);
+    if (hud_w == 0u && menu_w == 0u) return;
+
+    if (redrawn || !g_osd_uploaded) {
+        g_osd_cur_buf ^= 1u;
+        uint32_t dst_ofs = g_osd_cur_buf ? RSX_OSD_TEX1_OFS : RSX_OSD_TEX0_OFS;
+        memcpy(g_main_pool + dst_ofs, g_osd_stage, RSX_OSD_TEX_SIZE);
+        rsxInvalidateTextureCache(g_rsx_ctx, GCM_INVALIDATE_TEXTURE);
+        g_osd_uploaded = true;
+    }
+
+    if (g_direct_scanout) {
+        /* Reset scissor/viewport to full native display so guest scissor can't clip HUD */
+        rsxSetScissor(g_rsx_ctx, 0, 0, (u16)g_disp_w, (u16)g_disp_h);
+        rsxSetColorMask(g_rsx_ctx, GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A);
+    }
+    rsxSetDepthTestEnable(g_rsx_ctx, GCM_FALSE);
+    rsxSetDepthWriteEnable(g_rsx_ctx, GCM_FALSE);
+    rsxSetCullFaceEnable(g_rsx_ctx, GCM_FALSE);
+    rsxSetBlendEnable(g_rsx_ctx, GCM_TRUE);
+    rsxSetBlendEquation(g_rsx_ctx, PS2_RSX_FUNC_ADD, PS2_RSX_FUNC_ADD);
+    rsxSetBlendFunc(g_rsx_ctx, PS2_RSX_SRC_ALPHA, PS2_RSX_ONE_MINUS_SRC_ALPHA,
+                    PS2_RSX_ONE, PS2_RSX_ZERO);
+
+    u8 tex_unit = g_fp_tex0 ? g_fp_tex0->index : 0u;
+    uint32_t osd_ofs = g_main_pool_ofs + (g_osd_cur_buf ? RSX_OSD_TEX1_OFS : RSX_OSD_TEX0_OFS);
+    gcmTexture otex;
+    memset(&otex, 0, sizeof(otex));
+    otex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
+    otex.mipmap    = 1;
+    otex.dimension = GCM_TEXTURE_DIMS_2D;
+    otex.cubemap   = GCM_FALSE;
+    otex.remap     = ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
+                      (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
+                      (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
+                      (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
+                      (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
+    otex.width     = (u16)PS2CELL_OSD_TEX_W;
+    otex.height    = (u16)PS2CELL_OSD_TEX_H;
+    otex.depth     = 1;
+    otex.location  = GCM_LOCATION_CELL;
+    otex.pitch     = RSX_OSD_TEX_PITCH;
+    otex.offset    = osd_ofs;
+    rsxLoadTexture(g_rsx_ctx, tex_unit, &otex);
+    rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
+    rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+    rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
+                       GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+
+    f32 fp_mode[4] = { 1.0f, 1.0f, 1.0f, -1.0f }; /* DECAL RGBA (PS2 0x80 == 1.0 alpha) */
+    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(fp_mode);
+    rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
+
+    uint32_t nverts = ((hud_w > 0u) ? 6u : 0u) + ((menu_w > 0u) ? 6u : 0u);
+    uint32_t vofs = rsx_alloc_vtx_ring(nverts * (uint32_t)sizeof(rsx_gs_vtx_t));
+    rsx_gs_vtx_t *q = (rsx_gs_vtx_t *)(g_main_pool + vofs);
+    uint32_t vi = 0u;
+    if (hud_w > 0u) {
+        /* Top-left performance HUD in 640x448 virtual coordinates */
+        rsx_emit_quad_vtx(&q[vi], 18.0f, 14.0f, 274.0f, 82.0f,
+                          0.0f, 0.0f,
+                          (float)hud_w / (float)PS2CELL_OSD_TEX_W,
+                          (float)hud_h / (float)PS2CELL_OSD_TEX_H);
+        vi += 6u;
+    }
+    if (menu_w > 0u) {
+        /* Centered SELECT+L2 overlay menu in 640x448 virtual coordinates */
+        rsx_emit_quad_vtx(&q[vi], 140.0f, 128.0f, 500.0f, 320.0f,
+                          0.0f, (float)PS2CELL_OSD_MENU_Y / (float)PS2CELL_OSD_TEX_H,
+                          (float)menu_w / (float)PS2CELL_OSD_TEX_W,
+                          (float)(PS2CELL_OSD_MENU_Y + menu_h) / (float)PS2CELL_OSD_TEX_H);
+        vi += 6u;
+    }
+
+    uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
+    uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
+    u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
+    u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
+    u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
+    rsxInvalidateVertexCache(g_rsx_ctx);
+    rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, vi);
+}
+
 void ps2cell_rsx_begin_frame(uint32_t clear_argb) {
     if (!g_rsx_inited) return;
     g_draws_this_frame = 0u;
+    g_frame_draw_us_start = g_prof_rsx_draw_us;
     if (g_attached_gs) {
         memcpy(g_vram_gen_at_flip, g_attached_gs->vram_page_gen, sizeof(g_vram_gen_at_flip));
     }
@@ -1196,6 +1430,14 @@ void ps2cell_rsx_begin_frame(uint32_t clear_argb) {
 void ps2cell_rsx_end_frame_and_flip(void) {
     if (!g_rsx_inited) return;
     rsx_present_direct_vram_fb();
+    if (!g_direct_scanout) {
+        rsx_upscale_offscreen_to_scanout();
+    }
+    uint64_t frame_draw_us = (g_prof_rsx_draw_us >= g_frame_draw_us_start)
+                             ? (g_prof_rsx_draw_us - g_frame_draw_us_start) : 0ULL;
+    ps2cell_ps3_poll_overlay_pad();
+    ps2cell_overlay_tick_frame(g_draws_this_frame, frame_draw_us);
+    rsx_draw_overlay();
     g_prof_rsx_frames++;
     if ((g_prof_rsx_frames % 60u) == 0u) {
         ps2cell_log("  [RSX PROF #%u] draws=%u/f l1=%u c_hit=%u dec=%u fp_bind=%u/f fp_vars=%u (draw=%u.%ums hash=%u.%ums dec=%u.%ums)\n",

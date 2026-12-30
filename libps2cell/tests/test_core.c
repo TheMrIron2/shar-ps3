@@ -7,6 +7,7 @@
 #include "ps2cell/iop_rpc.h"
 #include "ps2cell/ipu.h"
 #include "ps2cell/mem.h"
+#include "ps2cell/overlay.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/recomp.h"
 #include "ps2cell/rsxcmd.h"
@@ -1067,6 +1068,63 @@ static void test_ipu_and_fast_vram(void) {
         CHECK(fabsf(ps2_div_s(6.0f, 2.0f) - 3.0f) < 1e-6f &&
               fabsf(ps2_rsqrt_s(2.0f, 4.0f) - 1.0f) < 1e-6f,
               "ps2_div_s and ps2_rsqrt_s normal non-zero paths stay exact");
+    }
+
+    /* 5. libps2cell SELECT+L2 Overlay Menu, Perf HUD & Render Resolution Switcher */
+    {
+        ps2cell_overlay_set_display_size(1920u, 1080u);
+        uint32_t rw = 0u, rh = 0u;
+        ps2cell_overlay_get_render_size(&rw, &rh);
+        CHECK(rw == 1920u && rh == 1080u && !ps2cell_overlay_is_visible(),
+              "Overlay defaults to native 1920x1080 and hidden");
+
+        /* Open with SELECT + L2 */
+        uint16_t sup = ps2cell_overlay_handle_pad(PS2CELL_BTN_SELECT | PS2CELL_BTN_L2);
+        CHECK(ps2cell_overlay_menu_is_open() && (sup & PS2CELL_BTN_SELECT) && (sup & PS2CELL_BTN_L2),
+              "SELECT + L2 opens overlay menu and suppresses combo from guest");
+        /* Holding combo must not flicker-close */
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_SELECT | PS2CELL_BTN_L2);
+        CHECK(ps2cell_overlay_menu_is_open(), "Holding SELECT + L2 stays latched open");
+
+        /* Release combo, press RIGHT on row 0 -> enables Perf Overlay */
+        ps2cell_overlay_handle_pad(0u);
+        sup = ps2cell_overlay_handle_pad(PS2CELL_BTN_RIGHT);
+        CHECK(ps2cell_overlay_perf_is_enabled() && (sup & PS2CELL_BTN_RIGHT),
+              "D-Pad Right on row 0 enables Perf Overlay and masks input from guest");
+
+        /* Move to row 1 (Resolution) and press RIGHT twice -> 1600x900 -> 1280x720 */
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_DOWN);
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_RIGHT);
+        ps2cell_overlay_get_render_size(&rw, &rh);
+        bool ok900 = (rw == 1600u && rh == 900u);
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_RIGHT);
+        ps2cell_overlay_get_render_size(&rw, &rh);
+        CHECK(ok900 && rw == 1280u && rh == 720u,
+              "Resolution switcher cycles 1920x1080 -> 1600x900 -> 1280x720 cleanly");
+
+        /* Rasterize both HUD + Menu into 512x256 ARGB8 buffer and verify non-empty output */
+        static uint32_t osd_buf[PS2CELL_OSD_TEX_W * PS2CELL_OSD_TEX_H];
+        memset(osd_buf, 0, sizeof(osd_buf));
+        uint32_t hw = 0u, hh = 0u, mw = 0u, mh = 0u;
+        bool redrawn = ps2cell_overlay_render_argb8(osd_buf, &hw, &hh, &mw, &mh);
+        uint32_t nz_hud = 0u, nz_menu = 0u;
+        for (uint32_t i = 0; i < PS2CELL_OSD_TEX_W * PS2CELL_OSD_HUD_H; ++i)
+            if (osd_buf[i]) nz_hud++;
+        for (uint32_t i = PS2CELL_OSD_TEX_W * PS2CELL_OSD_MENU_Y;
+             i < PS2CELL_OSD_TEX_W * PS2CELL_OSD_TEX_H; ++i)
+            if (osd_buf[i]) nz_menu++;
+        CHECK(redrawn && hw > 0u && hh > 0u && mw > 0u && mh > 0u && nz_hud > 5000u && nz_menu > 20000u,
+              "Overlay rasterizes both Perf HUD and SELECT+L2 Menu into 512x256 ARGB8 atlas");
+
+        /* Close menu with SELECT + L2; Perf HUD remains enabled */
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_SELECT | PS2CELL_BTN_L2);
+        ps2cell_overlay_handle_pad(0u);
+        CHECK(!ps2cell_overlay_menu_is_open() && ps2cell_overlay_perf_is_enabled(),
+              "SELECT + L2 closes menu while keeping Perf HUD active");
     }
 }
 

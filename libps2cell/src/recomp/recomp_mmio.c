@@ -5,6 +5,7 @@
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/ipu.h"
 #include "ps2cell/mem.h"
+#include "ps2cell/overlay.h"
 #include "ps2cell/ps2cell.h"
 #include "ps2cell/recomp.h"
 #include "ps2cell/spu2.h"
@@ -835,6 +836,19 @@ void ps2cell_mmio_wr64(uint32_t addr, uint64_t val) {
                     spu_x_x10   = (uint32_t)((spu_x_d * 10ULL) / (60ULL * 1000ULL));
                     spu_w_x10   = (uint32_t)((spu_w_d * 10ULL) / (60ULL * 1000ULL));
                     slow_cnt    = g_prof_vif_slow_cnt;
+                    static uint64_t g_last_verts_kicked = 0ULL;
+                    uint64_t cur_v = gs ? gs->verts_kicked : 0ULL;
+                    uint32_t vpf = (cur_v >= g_last_verts_kicked) ? (uint32_t)((cur_v - g_last_verts_kicked) / 60ULL) : 0u;
+                    g_last_verts_kicked = cur_v;
+                    ps2cell_perf_stats_t ps;
+                    memset(&ps, 0, sizeof(ps));
+                    ps.fps_x10         = fps_x10;
+                    ps.cpu_ms_x10      = cpu_ms_x10;
+                    ps.dmac_ms_x10     = dmac_ms_x10;
+                    ps.spu_ms_x10      = spu_ms_x10;
+                    ps.flip_ms_x10     = flip_ms_x10;
+                    ps.verts_per_frame = vpf;
+                    ps2cell_overlay_set_frame_stats(&ps);
                 }
                 if (g_frame_flips == 1u || (g_frame_flips % 60u) == 0u) {
                     g_last_fps_us = now_us;
