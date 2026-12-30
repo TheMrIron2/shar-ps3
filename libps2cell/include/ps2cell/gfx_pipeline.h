@@ -314,9 +314,6 @@ uint32_t ps2cell_vif_spu_get_mark(void);
 void     ps2cell_vif_spu_set_mark(uint32_t mark);
 void     ps2cell_vif_spu_get_stats(uint64_t *vu1_insns, uint32_t *xgkicks, uint64_t *spu_busy_us);
 void     ps2cell_vif_spu_get_prof_us(uint64_t *vu1_us, uint64_t *unp_us, uint64_t *xg_us, uint64_t *wait_us);
-extern volatile uint32_t g_ps2cell_vif1_irq_head;
-extern volatile uint32_t g_ps2cell_vif1_irq_tail;
-void     ps2cell_vif_spu_drain_pending_irqs_locked(void);
 
 /* Exact PS2 GS VRAM Swizzle & CSM1 CLUT Texture Decoders */
 uint32_t ps2_gs_addr_psmct32(uint32_t x, uint32_t y, uint32_t bp, uint32_t bw);

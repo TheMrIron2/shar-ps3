@@ -95,26 +95,41 @@ static int guest_intc_trampoline(int cause, void *arg, void *addr) {
     if (!slot || !slot->used || !slot->func) return 0;
     isr_lock();
     uint8_t *mem = recomp_mem_ptr();
-    /* Reuse a single pre-initialized ISR ps2_cpu_t under isr_lock() to eliminate
-     * 1,536-byte memset() per INTC_VIF1 (600-900 times/frame -> ~1 MB/f saved!). */
-    static ps2_cpu_t s_ictx;
-    static int s_ictx_inited = 0;
-    if (__builtin_expect(!s_ictx_inited, 0)) {
-        ps2cell_recomp_cpu_reset(&s_ictx, slot->func, 0x01FE8000u, g_main_gp);
-        s_ictx_inited = 1;
+    /* Reuse a 4-deep pre-initialized ISR ps2_cpu_t pool under isr_lock() to eliminate
+     * 1,536-byte memset() per INTC_VIF1 while remaining 100% re-entrancy-safe. */
+    static ps2_cpu_t s_ictx_pool[4];
+    static uint8_t   s_ictx_inited[4];
+    static uint32_t  s_ictx_depth = 0u;
+    uint32_t d = s_ictx_depth;
+    ps2_cpu_t stack_ctx;
+    ps2_cpu_t *ictx;
+    uint32_t sp = 0x01FE8000u - d * 0x1000u;
+    if (__builtin_expect(d < 4u, 1)) {
+        ictx = &s_ictx_pool[d];
+        s_ictx_depth = d + 1u;
+        if (__builtin_expect(!s_ictx_inited[d], 0)) {
+            ps2cell_recomp_cpu_reset(ictx, slot->func, sp, g_main_gp);
+            s_ictx_inited[d] = 1u;
+        } else {
+            ictx->pc          = slot->func;
+            ictx->r[28]       = (uint64_t)g_main_gp;
+            ictx->r[29]       = sp;
+            ictx->r[31]       = 0u;
+            ictx->cop0_status = 0x00010001u;
+            ictx->halt        = 0u;
+            ictx->vf[0].f[3]  = 1.0f;
+        }
     } else {
-        s_ictx.pc          = slot->func;
-        s_ictx.r[28]       = (uint64_t)g_main_gp;
-        s_ictx.r[29]       = 0x01FE8000u;
-        s_ictx.r[31]       = 0u;
-        s_ictx.cop0_status = 0x00010001u;
-        s_ictx.halt        = 0u;
-        s_ictx.vf[0].f[3]  = 1.0f;
+        ictx = &stack_ctx;
+        ps2cell_recomp_cpu_reset(ictx, slot->func, 0x01FE4000u, g_main_gp);
     }
-    s_ictx.r[4] = (uint64_t)(uint32_t)cause;
-    s_ictx.r[5] = (uint64_t)slot->arg;
-    ps2cell_recomp_call(&s_ictx, mem, slot->func);
-    int r = (int)(int32_t)s_ictx.r[2];
+    ictx->r[4] = (uint64_t)(uint32_t)cause;
+    ictx->r[5] = (uint64_t)slot->arg;
+    ps2cell_recomp_call(ictx, mem, slot->func);
+    int r = (int)(int32_t)ictx->r[2];
+    if (__builtin_expect(d < 4u, 1)) {
+        s_ictx_depth = d;
+    }
     isr_unlock();
     return r;
 }
@@ -1058,9 +1073,6 @@ void ps2cell_recomp_di(ps2_cpu_t *ctx) {
 void ps2cell_recomp_ei(ps2_cpu_t *ctx) {
     ctx->cop0_status |= 0x00010000u;
     EI();
-    if (__builtin_expect(g_ps2cell_vif1_irq_head != g_ps2cell_vif1_irq_tail, 0)) {
-        ps2cell_vif_spu_drain_pending_irqs_locked();
-    }
     if (__builtin_expect(g_ps2cell_ee_cpu_waiters != 0u, 0)) {
         ps2cell_ee_cpu_yield_if_wanted();
     }
@@ -1078,9 +1090,6 @@ void ps2cell_recomp_syscall(ps2_cpu_t *ctx, uint8_t *mem, uint32_t raw_num) {
     if (is_main) {
         g_prof_main_state = prev_st;
         g_prof_sys_us += (ps2cell_time_us() - ts0);
-    }
-    if (__builtin_expect(g_ps2cell_vif1_irq_head != g_ps2cell_vif1_irq_tail, 0)) {
-        ps2cell_vif_spu_drain_pending_irqs_locked();
     }
     if (__builtin_expect(g_ps2cell_ee_cpu_waiters != 0u, 0)) {
         ps2cell_ee_cpu_yield_if_wanted();

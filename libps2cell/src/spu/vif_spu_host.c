@@ -58,32 +58,6 @@ static volatile int      g_rsx_worker_busy     = 0;
 static volatile int      g_rsx_worker_stage    = 0;
 static volatile uint32_t g_rsx_worker_sleeping = 0u;
 
-/* Lock-free SPSC deferred VIF1 IRQ queue (SMT1 producer -> EE-lock-holder consumer).
- * Eliminates 500-900/frame g_ee_cpu_lock + sysThreadYield() stalls between SMT1 RSX
- * draining and SMT0 DI()/EI() texture binding! Dekker sync with ps2cell_ee_cpu_release_all()
- * guarantees zero lost wakeups when SMT0 sleeps in WaitSema or sync. */
-#define VIF1_IRQ_RING_SZ 512u
-static uint16_t          g_pending_vif1_marks[VIF1_IRQ_RING_SZ];
-volatile uint32_t        g_ps2cell_vif1_irq_head = 0u;
-volatile uint32_t        g_ps2cell_vif1_irq_tail = 0u;
-
-void ps2cell_vif_spu_drain_pending_irqs_locked(void) {
-    if (__builtin_expect(g_ps2cell_vif1_irq_head == g_ps2cell_vif1_irq_tail, 1)) {
-        return;
-    }
-    __asm__ volatile("lwsync" ::: "memory");
-    int prev_drain = g_in_drain;
-    g_in_drain = 1;
-    while (g_ps2cell_vif1_irq_tail != g_ps2cell_vif1_irq_head) {
-        uint16_t mark = g_pending_vif1_marks[g_ps2cell_vif1_irq_tail & (VIF1_IRQ_RING_SZ - 1u)];
-        __asm__ volatile("lwsync" ::: "memory");
-        g_ps2cell_vif1_irq_tail++;
-        g_ppu_vif_mark = mark;
-        ps2cell_intc_raise(INTC_VIF1);
-    }
-    g_in_drain = prev_drain;
-}
-
 static void vif_spu_drain_impl(int from_worker);
 
 static inline void rsx_worker_wake(void) {
@@ -186,8 +160,6 @@ int ps2cell_vif_spu_init(const void *spu_elf_image) {
     g_local_out_tail    = 0u;
     g_ppu_vif_mark      = 0u;
     g_in_drain          = 0;
-    g_ps2cell_vif1_irq_head = 0u;
-    g_ps2cell_vif1_irq_tail = 0u;
     __asm__ volatile("sync" ::: "memory");
 
     const void *elf = spu_elf_image ? spu_elf_image : (const void *)vif_vu1_spu_elf;
@@ -336,10 +308,11 @@ static void vif_spu_drain_impl(int from_worker) {
                 g_ppu_vif_mark = h->param0 & 0xFFFFu;
                 break;
             case PS2_VIF_OUT_IRQ:
-                /* Commit prior draws and advance out_tail BEFORE queueing the guest INTC_VIF1
-                 * handler. On SMT1, queue lock-free so SMT1 never blocks on g_ee_cpu_lock while
-                 * SMT0 is actively running! If SMT0 is asleep (owner==0) or queue is nearly full,
-                 * acquire g_ee_cpu_lock immediately to guarantee zero lost wakeups. */
+                /* Commit prior draws and advance out_tail BEFORE invoking the guest
+                 * INTC_VIF1 handler synchronously! VIF1 I-bit stalls subsequent draws
+                 * until the ISR kicks PATH3 texture uploads, and running the ISR on
+                 * SMT1 while holding g_ee_cpu_lock guarantees zero concurrent g_gs/RSX
+                 * FIFO races between PATH3 uploads and SMT1 draw submission. */
                 if (gs && gs->batch_count > 0u) {
                     ps2_gs_flush_batch(gs);
                 }
@@ -348,33 +321,11 @@ static void vif_spu_drain_impl(int from_worker) {
                 g_local_out_tail = tail;
                 __asm__ volatile("lwsync" ::: "memory");
                 g_sh->out_tail = tail;
-                if (from_worker) {
-                    if ((uint32_t)(g_ps2cell_vif1_irq_head - g_ps2cell_vif1_irq_tail) >= (VIF1_IRQ_RING_SZ - 2u)) {
-                        g_rsx_worker_stage = 3;
-                        ps2cell_ee_cpu_acquire();
-                        g_rsx_worker_stage = 4;
-                        ps2cell_vif_spu_drain_pending_irqs_locked();
-                        ps2cell_ee_cpu_release();
-                        g_rsx_worker_stage = 5;
-                    }
-                    g_pending_vif1_marks[g_ps2cell_vif1_irq_head & (VIF1_IRQ_RING_SZ - 1u)] =
-                        (uint16_t)(h->param0 & 0xFFFFu);
-                    __asm__ volatile("lwsync" ::: "memory");
-                    g_ps2cell_vif1_irq_head++;
-                    __asm__ volatile("sync" ::: "memory");
-                    if (ps2cell_ee_cpu_owner_tid() == 0) {
-                        g_rsx_worker_stage = 3;
-                        ps2cell_ee_cpu_acquire();
-                        g_rsx_worker_stage = 4;
-                        ps2cell_vif_spu_drain_pending_irqs_locked();
-                        ps2cell_ee_cpu_release();
-                        g_rsx_worker_stage = 5;
-                    }
-                } else {
-                    g_in_drain = 1;
-                    ps2cell_intc_raise(INTC_VIF1);
-                    g_in_drain = 0;
-                }
+                g_in_drain = 1;
+                if (from_worker) { g_rsx_worker_stage = 3; ps2cell_ee_cpu_acquire(); g_rsx_worker_stage = 4; }
+                ps2cell_intc_raise(INTC_VIF1);
+                if (from_worker) { ps2cell_ee_cpu_release(); g_rsx_worker_stage = 5; }
+                g_in_drain = 0;
                 head = g_sh->out_head;
                 __asm__ volatile("lwsync" ::: "memory");
                 continue;
@@ -539,7 +490,6 @@ void ps2cell_vif_spu_sync(void) {
     if (g_rsx_worker_active) {
         if (g_sh->in_tail == g_local_in_head && g_sh->out_head == g_local_out_tail && !g_rsx_worker_busy) {
             __asm__ volatile("lwsync" ::: "memory");
-            ps2cell_vif_spu_drain_pending_irqs_locked();
             return;
         }
         rsx_worker_wake();
@@ -572,7 +522,6 @@ void ps2cell_vif_spu_sync(void) {
         }
         __asm__ volatile("lwsync" ::: "memory");
         ps2cell_ee_cpu_reacquire(ee_d);
-        ps2cell_vif_spu_drain_pending_irqs_locked();
         return;
     }
     uint64_t t_wait0 = 0ULL;
@@ -647,10 +596,6 @@ void ps2cell_vif_spu_get_prof_us(uint64_t *vu1_us, uint64_t *unp_us, uint64_t *x
 }
 
 #else /* Host PPC64 QEMU fallback: keep synchronous PPU path */
-
-volatile uint32_t g_ps2cell_vif1_irq_head = 0u;
-volatile uint32_t g_ps2cell_vif1_irq_tail = 0u;
-void     ps2cell_vif_spu_drain_pending_irqs_locked(void) {}
 
 int      ps2cell_vif_spu_init(const void *spu_elf_image) { (void)spu_elf_image; return 0; }
 void     ps2cell_vif_spu_shutdown(void) {}

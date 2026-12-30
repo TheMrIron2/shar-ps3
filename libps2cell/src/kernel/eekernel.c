@@ -404,36 +404,15 @@ void ps2cell_ee_cpu_release(void) {
     }
 }
 
-extern volatile uint32_t g_ps2cell_vif1_irq_head;
-extern volatile uint32_t g_ps2cell_vif1_irq_tail;
-extern void ps2cell_vif_spu_drain_pending_irqs_locked(void);
-
 int ps2cell_ee_cpu_release_all(void) {
     if (tls_in_isr > 0) return 0;
     int d = tls_ee_cpu_held;
     if (d > 0) {
         tls_ee_saved_intr = g_intr_enabled;
-        /* PS2 EE kernel restores interrupts when switching away from a DI() thread;
-         * drain any lock-free deferred VIF1 IRQs with a full Dekker sync before unlock
-         * so SMT1 can never miss a wakeup when this thread sleeps in WaitSema/sync! */
-        g_intr_enabled = 1;
-        if (__builtin_expect(g_ps2cell_vif1_irq_head != g_ps2cell_vif1_irq_tail, 0)) {
-            ps2cell_vif_spu_drain_pending_irqs_locked();
-        }
-        for (;;) {
-            g_ee_cpu_owner = 0;
-#if defined(__powerpc__) || defined(__powerpc64__)
-            __asm__ volatile("sync" ::: "memory");
-#else
-            __sync_synchronize();
-#endif
-            if (__builtin_expect(g_ps2cell_vif1_irq_head == g_ps2cell_vif1_irq_tail, 1)) {
-                break;
-            }
-            g_ee_cpu_owner = tls_ee_tid;
-            ps2cell_vif_spu_drain_pending_irqs_locked();
-        }
         tls_ee_cpu_held = 0;
+        g_ee_cpu_owner = 0;
+        /* PS2 EE kernel restores interrupts when switching away from a DI() thread */
+        g_intr_enabled = 1;
         os_mutex_unlock(&g_ee_cpu_lock);
     }
     return d;

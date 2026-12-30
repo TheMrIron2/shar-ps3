@@ -35,7 +35,7 @@ All timings below are from real PS3 console runs of the clean-room static recomp
 | `578e3fd` → `cfefb00` | `RSX_LABEL_FLIP` VBlank resync + Phase A ABI + Phase B zero-copy + **PPE SMT1** RSX worker | `flip` `15–25 ms → <0.1 ms`; zero-repack verts; lazy linear-hash `TRXDIR`; concurrent SMT0+SMT1+SPE 1 |
 | `9989e6d` → `ae2f903` | Full CFG backward liveness + fast `JALR` register ABI + SMT1 `HMT_LOW` | Cut `ctx->r[]` LHS traffic **−63.6%**; `.text` down to **24.53 MB** |
 | `9da9ef2` | 9-insn leaf `slow` SPR accessors, native `memcpy`/`memset`, 9,847 fused unaligned pairs, VMX128 VU0 `CALLMS` | Level 1 (~510–570 draws): **`cpu` `51.5 ms → 31.4 ms` (−20 ms/f)**, **FPS `15.8 → 21.9` (+37%)**; `.text` **22.56 MB** |
-| `da739de` *(latest)* | Lock-free deferred `PS2_VIF_OUT_IRQ` ring, direct-from-SPR MFIFO, backward SPU `mac_flags` liveness (−89%), batched 16B SPU UNPACK & branchless XGKICK | Built & QEMU-verified (`shar_vif_vu1_spu.elf` = 192.5 KB LS); awaiting real-PS3 measurement |
+| `da739de` → fix *(latest)* | Re-entrant 4-deep static ISR pool, waiter-guarded `EI()` yields, direct-from-SPR MFIFO, backward SPU `mac_flags` liveness, batched 16B SPU UNPACK & branchless XGKICK | Built & QEMU-verified (`shar_vif_vu1_spu.elf` ~192.5 KB LS); awaiting real-PS3 measurement |
 
 ---
 
@@ -120,7 +120,7 @@ Disabling GCC `-O2` cross-function inlining and 16-byte function/loop alignment 
 │  SMT0 (Guest EE Thread)                      │  SMT1 (ps2_rsx_smt1, HMT_LOW during idle polls)    │
 │  • Recompiled MIPS R5900 game logic          │  • Drains SPE 1's 8 MB output ring                 │
 │  • VU0 VMX128 fast-path                      │  • Feeds GS state + zero-repack verts to RSX FIFO  │
-│  • Writes 16B DMA descriptors to SPE 1 ring  │  • Enqueues VIF1 IRQs into lock-free SPSC ring     │
+│  • Writes 16B DMA descriptors to SPE 1 ring  │  • Synchronously runs VIF1 IRQs (PATH3 uploads)    │
 └───────────────────┬──────────────────────────┴─────────────────────────▲──────────────────────────┘
                     │ 4 MB Input Ring (Inline + 16B REV_REF descriptors) │ 8 MB Output Ring (32B verts + MARK/IRQ)
                     ▼                                                    │
@@ -141,10 +141,9 @@ Moving DMAC/VIF1 + VU1 + XGKICK off the PPE onto **SPE 1** freed the PPE from th
 - A dedicated thread (`ps2_rsx_smt1`) runs on the PPE's second hardware thread (SMT1) to consume SPE 1's 8 MB output ring and submit RSX draw calls *concurrently* with guest MIPS code on SMT0.
 - On Cell, a tight spin-loop on SMT1 steals up to 50% of PPE instruction issue slots from SMT0. `ps2_rsx_smt1` therefore executes PowerPC **`or 1,1,1` (`HMT_LOW`)** throughout its SPE 1 idle poll loop and drops to `usleep(100)` after 64 spins (and condvar sleep when completely idle — 0% overhead during FMVs/loading), giving SMT0 **~85–90% of PPE issue slots** while SPE 1 is busy.
 
-### 3.3 Lock-Free Deferred `PS2_VIF_OUT_IRQ` & Static ISR Context (`da739de`)
-- Real-PS3 PC profiling of `9da9ef2` revealed the #1 CPU hotspot (`0x003761f8`, 10–14.5% of code) wrapped VIF1 IRQ submissions in `DI()/EI()`, causing SMT1 to acquire `g_ee_cpu_lock` 500–900 times/frame to fire `PS2_VIF_OUT_IRQ` — stalling both SMT0 (via `sysThreadYield`) and SMT1 (blocking RSX draw submission).
-- `da739de` replaces direct lock acquisition with a **lock-free 512-entry SPSC ring (`g_pending_vif1_marks[]`)** drained inline on SMT0 (in `EI()`, syscalls, `sync`, and `release_all`). A Dekker `sync` check guarantees zero lost wakeups: SMT1 only acquires `g_ee_cpu_lock` if SMT0 is currently idle (`owner_tid == 0`) or the ring is nearly full.
-- `guest_intc_trampoline()` now reuses a pre-initialized `static ps2_cpu_t s_ictx` under `isr_lock()` instead of `memset`ing 1,536 bytes on the stack per IRQ (~1 MB/frame saved).
+### 3.3 Synchronous `PS2_VIF_OUT_IRQ` Ordering, Static ISR Pool & Waiter-Guarded Yields
+- On PS2 hardware, a VIF1 I-bit IRQ (`PS2_VIF_OUT_IRQ`) **synchronously pauses VIF1** so the guest `INTC_VIF1` handler can issue DMAC Ch2 (`GIF PATH3`) texture uploads strictly before subsequent draws consume those textures. Running `INTC_VIF1` synchronously on SMT1 under `g_ee_cpu_lock` preserves both texture-upload ordering and single-writer exclusivity over `g_gs` and the RSX command FIFO (an earlier attempt to defer `PS2_VIF_OUT_IRQ` onto SMT0 caused out-of-order 2D textures and concurrent RSX FIFO corruption).
+- To keep `INTC_VIF_OUT_IRQ` overhead minimal without violating ordering, `guest_intc_trampoline()` reuses a 4-deep pre-initialized `static ps2_cpu_t s_ictx_pool[4]` under `isr_lock()` (eliminating ~1 MB/frame of 1,536-byte stack `memset`s while staying re-entrancy-safe), and `ps2cell_recomp_ei()`/`ps2cell_recomp_syscall()` guard `ps2cell_ee_cpu_yield_if_wanted()` behind an inline `g_ps2cell_ee_cpu_waiters != 0u` check.
 
 ### 3.4 Lock-Free Timers, Fast Timebase & Waiter-Guarded Yields
 - **T0 Timer Seqlock** (`353024d`): Replaced mutex-protected PS2 hardware timer reads with a lock-free seqlock + fixed-point `mftb` conversion and empty-alarm skipping (**52× fewer LV2 `sys_mutex_lock` calls**).

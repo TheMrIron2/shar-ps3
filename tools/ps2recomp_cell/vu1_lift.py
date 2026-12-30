@@ -1741,7 +1741,8 @@ def find_outlineable_loops(dec: List[dict], active_count: int, labels: Set[int],
 
 
 def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
-                     q_in_map: Dict[int, Tuple[Optional[int], int]]) -> str:
+                     q_in_map: Dict[int, Tuple[Optional[int], int]],
+                     mac_live: List[bool]) -> str:
     """Emit a dedicated noinline VMX128 C helper for one natural VU1 hot loop with
     ONLY its minimal live VF/VI register subset (zero VMX register spills!).
     Accepts entry_pc so BAL-return / indirect-JR targets inside the loop re-enter
@@ -1813,8 +1814,8 @@ def emit_loop_helper(code_hash: int, loop: dict, dec: List[dict], has_fs: bool,
                 op = d["lo_op"]
                 ls = d["lo_fs"] & 15
                 lt = d["lo_ft"] & 15
-                c0, q1, i1 = emit_single_cycle(d, has_fs, q_cur, skip_lower_branch=True, known_i=known_i)
-                c1, q2, _  = emit_single_cycle(dec[nxt], has_fs, q1, skip_lower_branch=False, known_i=i1)
+                c0, q1, i1 = emit_single_cycle(d, has_fs, q_cur, skip_lower_branch=True, known_i=known_i, track_mac=mac_live[idx])
+                c1, q2, _  = emit_single_cycle(dec[nxt], has_fs, q1, skip_lower_branch=False, known_i=i1, track_mac=mac_live[nxt])
                 out.append("    {")
                 cond = None
                 if op == "IBEQ":    cond = f"({vi_name(ls)} == {vi_name(lt)})"
@@ -1931,8 +1932,7 @@ def compute_mac_live(dec: List[dict], active_count: int, for_spu: bool) -> List[
             owner = delay_owner[i]
             od = dec[owner]
             if od["e_bit"]:
-                if not for_spu:
-                    exit_live[i] = True
+                exit_live[i] = True
             elif od["is_branch"]:
                 op = od["lo_op"]
                 if op in ("JR", "JALR"):
@@ -2001,7 +2001,7 @@ def lift_vu1_program(code_hash: int, insns: List[int], active_count: int, for_sp
     fn_name = f"ps2_vu1_aot_{code_hash:016x}"
     out: List[str] = []
     for hdr in sorted(loops):
-        out.append(emit_loop_helper(code_hash, loops[hdr], dec, has_fs, q_in_map))
+        out.append(emit_loop_helper(code_hash, loops[hdr], dec, has_fs, q_in_map, mac_live))
 
     out.append(f"int {fn_name}(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {{")
     out.append("    /* Load VU1 register file into Cell-PPU AltiVec VMX128 registers (v0..v31) & GPRs */")
