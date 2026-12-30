@@ -203,6 +203,7 @@ static uint64_t g_prof_rsx_draw_us  = 0ULL;
 static uint32_t g_bound_tex_ofs = 0xFFFFFFFFu;
 static uint8_t  g_bound_wrap_s  = 0xFFu;
 static uint8_t  g_bound_wrap_t  = 0xFFu;
+static uint8_t  g_bound_aniso   = 0xFFu;
 static uint32_t g_bound_fp_ofs  = 0xFFFFFFFFu;
 static uint32_t g_bound_blend_valid = 0u;
 static ps2_rsx_blend_state_t g_bound_blend;
@@ -213,6 +214,7 @@ static uint32_t g_bound_sc_x    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_y    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_w    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_h    = 0xFFFFFFFFu;
+static uint32_t g_skipped_fb_self_blit = 0u;
 
 static uint32_t rsx_tile_pitch(uint32_t bytes_per_row) {
     static const uint32_t k_pitches[] = {
@@ -277,6 +279,7 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
     g_bound_tex_ofs     = 0xFFFFFFFFu;
     g_bound_wrap_s      = 0xFFu;
     g_bound_wrap_t      = 0xFFu;
+    g_bound_aniso       = 0xFFu;
     g_bound_fp_ofs      = 0xFFFFFFFFu;
     g_bound_blend_valid = 0u;
     g_bound_depth_valid = 0u;
@@ -285,6 +288,7 @@ static void bind_surface_and_viewport(uint32_t buf_idx) {
     g_bound_sc_y        = 0u;
     g_bound_sc_w        = g_fb_w;
     g_bound_sc_h        = g_fb_h;
+    g_skipped_fb_self_blit = 0u;
     if (g_vp && g_vp_ucode) {
         rsxLoadVertexProgram(g_rsx_ctx, (rsxVertexProgram *)g_vp, g_vp_ucode);
         f32 vp_scale[4] = { 2.0f / 640.0f, -2.0f / 448.0f, 1.0f / 16777215.0f, 0.0f };
@@ -556,6 +560,7 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
                 g_offscreen_rt_tbp[g_offscreen_rt_cnt % RSX_MAX_OFFSCREEN_RTS] = fb1_tbp;
                 if (g_offscreen_rt_cnt < RSX_MAX_OFFSCREEN_RTS) g_offscreen_rt_cnt++;
             }
+            g_skipped_fb_self_blit = 1u;
             return;
         }
     }
@@ -566,10 +571,14 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     if (tme && (tex_psm == 0u || tex_psm == 1u || tex_psm == 2u || tex_psm == 10u) &&
         tex_tw >= 512u && tex_th >= 512u) {
         if (tex_tbp == g_seen_fb_tbp[0] || tex_tbp == g_seen_fb_tbp[1]) {
+            g_skipped_fb_self_blit = 1u;
             return;
         }
         for (uint32_t k = 0; k < g_offscreen_rt_cnt; ++k) {
-            if (tex_tbp == g_offscreen_rt_tbp[k]) return;
+            if (tex_tbp == g_offscreen_rt_tbp[k]) {
+                g_skipped_fb_self_blit = 1u;
+                return;
+            }
         }
     }
 
@@ -577,6 +586,15 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     ps2_rsx_depth_state_t dstate;
     ps2_gs_translate_blend(active_prim, gs->alpha[ctxt], &bstate);
     ps2_gs_translate_depth(gs->test[ctxt], gs->zbuf[ctxt], &dstate);
+
+    /* When offscreen backbuffer alpha-downsampling self-blits were skipped this frame
+     * (e.g. PS2 dest-alpha occlusion fill), framebuffer Ad holds stale per-pixel alpha
+     * from prior draws instead of a uniform scalar — substitute additive Cs + Cd so
+     * dest-alpha glows/flares never suffer hard rectangular/geometry cutouts! */
+    if (g_skipped_fb_self_blit && bstate.blend_enable &&
+        bstate.src_rgb == PS2_RSX_DST_ALPHA && bstate.dst_rgb == PS2_RSX_ONE) {
+        bstate.src_rgb = PS2_RSX_ONE;
+    }
 
     /* PS2 GS TEST.ATE=1 with ATST=0 (NEVER):
      *   AFAIL=0 (KEEP)    -> all pixels fail & write nothing (skip draw)
@@ -691,16 +709,21 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
 
             u8 wrap_s = ((gs->clamp[ctxt] & 3u) == 0u) ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
             u8 wrap_t = (((gs->clamp[ctxt] >> 2) & 3u) == 0u) ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
+            /* Keep 16x AF on opaque world surfaces, but use 1x on alpha-blended textures so
+             * oblique REPEAT sprites/clouds never smear anisotropic taps across opposite edges! */
+            u8 aniso  = bstate.blend_enable ? GCM_TEXTURE_MAX_ANISO_1 : GCM_TEXTURE_MAX_ANISO_16;
 
-            if (g_bound_tex_ofs != ts->main_offset || g_bound_wrap_s != wrap_s || g_bound_wrap_t != wrap_t) {
+            if (g_bound_tex_ofs != ts->main_offset || g_bound_wrap_s != wrap_s ||
+                g_bound_wrap_t != wrap_t || g_bound_aniso != aniso) {
                 rsxLoadTexture(g_rsx_ctx, tex_unit, &gtex);
-                rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_16);
+                rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, aniso);
                 rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
                 rsxTextureWrapMode(g_rsx_ctx, tex_unit, wrap_s, wrap_t,
                                    GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
                 g_bound_tex_ofs = ts->main_offset;
                 g_bound_wrap_s  = wrap_s;
                 g_bound_wrap_t  = wrap_t;
+                g_bound_aniso   = aniso;
             }
             if (fst) {
                 uv_sx = 1.0f / (f32)ts->width;
@@ -735,13 +758,14 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
             dtex.pitch     = 64u; /* Real-PS3 RSX requires linear texture pitch >= 64 */
             dtex.offset    = dummy_ofs;
             rsxLoadTexture(g_rsx_ctx, tex_unit, &dtex);
-            rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
+            rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
             rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
             rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
                                GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
             g_bound_tex_ofs = dummy_ofs;
             g_bound_wrap_s  = GCM_TEXTURE_CLAMP_TO_EDGE;
             g_bound_wrap_t  = GCM_TEXTURE_CLAMP_TO_EDGE;
+            g_bound_aniso   = GCM_TEXTURE_MAX_ANISO_1;
         }
     }
 
@@ -765,8 +789,11 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     bool ate      = (gs->test[ctxt] & 1u) != 0u;
     uint32_t atst = (uint32_t)((gs->test[ctxt] >> 1) & 7u);
     uint32_t raw_aref = (uint32_t)((gs->test[ctxt] >> 4) & 0xFFu);
+    uint32_t afail = (uint32_t)((gs->test[ctxt] >> 12) & 3u);
     f32 aref      = -1.0f;
-    if (ate) {
+    /* Only discard RGB in fragment shader when AFAIL == 0 (KEEP); AFAIL == 1 (FB_ONLY)
+     * must still write RGB color and only suppress Z writes! */
+    if (ate && afail == 0u) {
         if (atst == 5u || atst == 6u) {
             aref = (f32)raw_aref / 128.0f;
             if (atst == 6u) aref += (0.5f / 128.0f);
@@ -1092,7 +1119,7 @@ static void rsx_present_direct_vram_fb(void) {
     ftex.pitch     = RSX_FMV_TEX_PITCH;
     ftex.offset    = g_main_pool_ofs + RSX_FMV_TEX_OFS;
     rsxLoadTexture(g_rsx_ctx, tex_unit, &ftex);
-    rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
+    rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
     rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
     rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
                        GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);

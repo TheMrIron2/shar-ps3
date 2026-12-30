@@ -12,9 +12,11 @@ float4 main(
     uniform sampler2D u_tex0 : TEXUNIT0,
     uniform float4   u_gs_mode    /* x: tme (0/1), y: tfx (0=MOD,1=DEC,2=HI,3=HI2), z: tcc (0=RGB,1=RGBA), w: ate_ref (-1=off) */
 ) : COLOR {
-    /* PS2 GS treats 0x80 (128) as 1.0 for color & alpha modulation! */
+    /* PS2 GS User's Manual §3.4.3:
+     *   - Untextured (TME == 0): RGBAQ.RGB is [0..255] (0xFF == 1.0); only A uses 0x80 == 1.0!
+     *   - Textured   (TME == 1): MODULATE/HIGHLIGHT treat 0x80 (128) as 1.0 for RGB & A. */
     float4 cf = fin.color * (255.0 / 128.0);
-    float4 out_col = cf;
+    float4 out_col = float4(fin.color.rgb, cf.a);
 
     if (u_gs_mode.x > 0.5) {
         float4 ct = tex2Dproj(u_tex0, fin.stq);
@@ -22,7 +24,7 @@ float4 main(
         float4 ct_ps2 = float4(ct.rgb, ct.a * (255.0 / 128.0));
 
         if (u_gs_mode.y < 0.5) {
-            /* TFX 0 = MODULATE: Ct * Cf (already 2x scaled in VP) */
+            /* TFX 0 = MODULATE: Ct * Cf (0x80 == 1.0) */
             out_col.rgb = ct_ps2.rgb * cf.rgb;
             out_col.a   = (u_gs_mode.z > 0.5) ? (ct_ps2.a * cf.a) : cf.a;
         } else if (u_gs_mode.y < 1.5) {
@@ -30,9 +32,13 @@ float4 main(
             out_col.rgb = ct_ps2.rgb;
             out_col.a   = (u_gs_mode.z > 0.5) ? ct_ps2.a : cf.a;
         } else {
-            /* TFX 2/3 = HIGHLIGHT / HIGHLIGHT2 */
-            out_col.rgb = ct_ps2.rgb * cf.rgb + cf.aaa;
-            out_col.a   = (u_gs_mode.z > 0.5 && u_gs_mode.y < 2.5) ? (cf.a + ct_ps2.a) : ct_ps2.a;
+            /* TFX 2/3 = HIGHLIGHT / HIGHLIGHT2: RGB = Ct*Cf + Af ([0..255]) */
+            out_col.rgb = ct_ps2.rgb * cf.rgb + fin.color.aaa;
+            if (u_gs_mode.z > 0.5) {
+                out_col.a = (u_gs_mode.y < 2.5) ? (cf.a + ct_ps2.a) : ct_ps2.a;
+            } else {
+                out_col.a = cf.a;
+            }
         }
     }
 

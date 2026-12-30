@@ -1052,6 +1052,22 @@ static void test_ipu_and_fast_vram(void) {
         ps2_gs_shutdown(&gs_lazy);
         ps2_gs_shutdown(&gs_eager);
     }
+
+    /* 4. PS2 R5900 COP1 zero-division & RSQRT.S hardware semantics (no NaN/Inf!) */
+    {
+        float d00 = ps2_div_s(0.0f, 0.0f);
+        float dn0 = ps2_div_s(-1.0f, 0.0f);
+        float r0  = ps2_rsqrt_s(1.0f, 0.0f);
+        float rn0 = ps2_rsqrt_s(-1.0f, 0.0f);
+        float znorm = 0.0f * r0;
+        CHECK(isfinite(d00) && d00 > 3.4e38f && isfinite(dn0) && dn0 < -3.4e38f,
+              "ps2_div_s zero-divisor returns signed finite FLT_MAX (never NaN/Inf)");
+        CHECK(isfinite(r0) && r0 > 3.4e38f && isfinite(rn0) && rn0 < -3.4e38f && znorm == 0.0f,
+              "ps2_rsqrt_s(1,0) yields +FLT_MAX and 0*rsqrt(0)==0 (prevents camera NaN)");
+        CHECK(fabsf(ps2_div_s(6.0f, 2.0f) - 3.0f) < 1e-6f &&
+              fabsf(ps2_rsqrt_s(2.0f, 4.0f) - 1.0f) < 1e-6f,
+              "ps2_div_s and ps2_rsqrt_s normal non-zero paths stay exact");
+    }
 }
 
 int main(void) {

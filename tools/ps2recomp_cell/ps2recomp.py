@@ -936,7 +936,7 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             if fn == 0x39:  # DI
                 return "ps2cell_recomp_di(ctx);", None
             if fn == 0x18:  # ERET
-                return "return;", None
+                return "RET_TAIL;", None
         return f"/* cop0 rs=0x{rs:x} fn=0x{fn:x} */", None
 
     # ---------------- COP1 FPU (op == 0x11) ----------------
@@ -956,12 +956,12 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             if fn == 0x00: return f"f[{fd}] = f[{fs}] + f[{ft}];", None
             if fn == 0x01: return f"f[{fd}] = f[{fs}] - f[{ft}];", None
             if fn == 0x02: return f"f[{fd}] = f[{fs}] * f[{ft}];", None
-            if fn == 0x03: return f"f[{fd}] = f[{fs}] / f[{ft}];", None
+            if fn == 0x03: return f"f[{fd}] = ps2_div_s(f[{fs}], f[{ft}]);", None
             if fn == 0x04: return f"f[{fd}] = sqrtf(fabsf(f[{ft}]));", None
             if fn == 0x05: return f"f[{fd}] = fabsf(f[{fs}]);", None
             if fn == 0x06: return f"f[{fd}] = f[{fs}];", None
             if fn == 0x07: return f"f[{fd}] = -f[{fs}];", None
-            if fn == 0x16: return f"f[{fd}] = f[{fs}] / sqrtf(fabsf(f[{ft}]));", None  # RSQRT.S
+            if fn == 0x16: return f"f[{fd}] = ps2_rsqrt_s(f[{fs}], f[{ft}]);", None  # RSQRT.S
             if fn == 0x18: return f"f_acc = f[{fs}] + f[{ft}];", None  # ADDA.S
             if fn == 0x19: return f"f_acc = f[{fs}] - f[{ft}];", None  # SUBA.S
             if fn == 0x1A: return f"f_acc = f[{fs}] * f[{ft}];", None  # MULA.S
@@ -1244,14 +1244,14 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
             if sp2 == 0x38:  # VDIV
                 fsf = (w >> 21) & 3
                 ftf = (w >> 23) & 3
-                return f"ctx->vu0_q = (ctx->vf[{ft}].f[{ftf}] == 0.0f) ? 3.4e38f : (ctx->vf[{fs}].f[{fsf}] / ctx->vf[{ft}].f[{ftf}]);", None
+                return f"ctx->vu0_q = ps2_div_s(ctx->vf[{fs}].f[{fsf}], ctx->vf[{ft}].f[{ftf}]);", None
             if sp2 == 0x39:  # VSQRT
                 ftf = (w >> 23) & 3
                 return f"ctx->vu0_q = sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}]));", None
             if sp2 == 0x3A:  # VRSQRT
                 fsf = (w >> 21) & 3
                 ftf = (w >> 23) & 3
-                return f"{{ float _d = sqrtf(fabsf(ctx->vf[{ft}].f[{ftf}])); ctx->vu0_q = (_d == 0.0f) ? 3.4e38f : (ctx->vf[{fs}].f[{fsf}] / _d); }}", None
+                return f"ctx->vu0_q = ps2_rsqrt_s(ctx->vf[{fs}].f[{fsf}], ctx->vf[{ft}].f[{ftf}]);", None
             if sp2 == 0x3B:  # VWAITQ
                 return "/* vwaitq */", None
             if sp2 == 0x3C:  # VMTIR

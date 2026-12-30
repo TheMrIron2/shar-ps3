@@ -22,6 +22,7 @@
 
 #include "ps2cell/mem.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -562,6 +563,28 @@ static inline void ps2_ram_wr128(uint8_t *mem, uint32_t a, uint64_t lo, uint64_t
     ps2_raw_wr64_le(mem + qa, lo);
     ps2_raw_wr64_le(mem + qa + 8u, hi);
 #endif
+}
+
+/* PS2 R5900 COP1 / VU0 hardware-accurate float division & reciprocal sqrt:
+ * R5900 has no NaN/Inf — dividing or RSQRT by ±0.0f yields ±FLT_MAX (0x7F7FFFFF / 0xFF7FFFFF)
+ * so 0.0f * rsqrt(0.0f) == 0.0f instead of IEEE-754 0.0f * Inf == NaN (prevents camera/physics
+ * NaN poisoning on zero-length Vector::Normalize()). Hot non-zero path is one predicted fcmpu. */
+static inline float ps2_div_s(float a, float b) {
+    if (__builtin_expect(b == 0.0f, 0)) {
+        union { float f; uint32_t u; } ua = { a }, ub = { b }, ur;
+        ur.u = ((ua.u ^ ub.u) & 0x80000000u) | 0x7F7FFFFFu;
+        return ur.f;
+    }
+    return a / b;
+}
+
+static inline float ps2_rsqrt_s(float a, float b) {
+    if (__builtin_expect(b == 0.0f, 0)) {
+        union { float f; uint32_t u; } ua = { a }, ur;
+        ur.u = (ua.u & 0x80000000u) | 0x7F7FFFFFu;
+        return ur.f;
+    }
+    return a / sqrtf(fabsf(b));
 }
 
 /* Recompiler microbenchmark (measures ctx-> vs C-locals vs reversed-RAM on real PS3 / QEMU) */

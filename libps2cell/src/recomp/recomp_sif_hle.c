@@ -23,21 +23,28 @@
 #if defined(PS2CELL_PS3)
 #include <sys/mutex.h>
 static sys_mutex_t g_sif_lock;
+static sys_mutex_t g_sif_io_lock;
 static int g_sif_lock_inited = 0;
-static void sif_lock(void) {
+static void sif_init_locks(void) {
     if (!g_sif_lock_inited) {
         sys_mutex_attr_t a; sysMutexAttrInitialize(a);
         sysMutexCreate(&g_sif_lock, &a);
+        sysMutexCreate(&g_sif_io_lock, &a);
         g_sif_lock_inited = 1;
     }
-    sysMutexLock(g_sif_lock, 0);
 }
-static void sif_unlock(void) { sysMutexUnlock(g_sif_lock); }
+static void sif_lock(void)      { sif_init_locks(); sysMutexLock(g_sif_lock, 0); }
+static void sif_unlock(void)    { sysMutexUnlock(g_sif_lock); }
+static void sif_io_lock(void)   { sif_init_locks(); sysMutexLock(g_sif_io_lock, 0); }
+static void sif_io_unlock(void) { sysMutexUnlock(g_sif_io_lock); }
 #else
 #include <pthread.h>
-static pthread_mutex_t g_sif_lock = PTHREAD_MUTEX_INITIALIZER;
-static void sif_lock(void)   { pthread_mutex_lock(&g_sif_lock); }
-static void sif_unlock(void) { pthread_mutex_unlock(&g_sif_lock); }
+static pthread_mutex_t g_sif_lock    = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_sif_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static void sif_lock(void)      { pthread_mutex_lock(&g_sif_lock); }
+static void sif_unlock(void)    { pthread_mutex_unlock(&g_sif_lock); }
+static void sif_io_lock(void)   { pthread_mutex_lock(&g_sif_io_lock); }
+static void sif_io_unlock(void) { pthread_mutex_unlock(&g_sif_io_lock); }
 #endif
 
 /* Standard Sony PS2 IOP SIF RPC Server IDs (public PS2SDK specification) */
@@ -860,11 +867,7 @@ static int hle_rpc_lgdev(uint32_t sid, uint32_t fno, void *send_buf, int send_si
 
 void ps2cell_hle_sif_init(void) {
 #if defined(PS2CELL_PS3)
-    if (!g_sif_lock_inited) {
-        sys_mutex_attr_t a; sysMutexAttrInitialize(a);
-        sysMutexCreate(&g_sif_lock, &a);
-        g_sif_lock_inited = 1;
-    }
+    sif_init_locks();
 #endif
     g_next_mod_id = 16u;
     iop_heap_reset();
@@ -965,12 +968,13 @@ void ps2cell_hle_sceSifCallRpc(ps2_cpu_t *ctx, uint8_t *mem) {
     g_ps2cell_last_rpc_sid = sid;
     g_ps2cell_last_rpc_fno = fno;
     /* Release EE single-core execution lock around slow blocking host I/O (CDVD/MC)
-     * so tid=1 stays smooth while background I/O threads read ISO/MC files! */
+     * and serialize slow I/O on a separate mutex so tid=1 PADMAN/RADSOUND RPCs never
+     * stall waiting for background ISO/HDD reads! */
     int slow_io = (sid == SIF_SID_CDVD_NCMD || sid == SIF_SID_CDVD_SEARCHFILE || sid == SIF_SID_MCMAN);
     int ee_d = slow_io ? ps2cell_ee_cpu_release_all() : 0;
-    sif_lock();
+    if (slow_io) sif_io_lock(); else sif_lock();
     int rc = ps2cell_iop_call_rpc_by_sid(sid, fno, sbuf, send_size, rbuf, recv_size);
-    sif_unlock();
+    if (slow_io) sif_io_unlock(); else sif_unlock();
     if (ee_d > 0) ps2cell_ee_cpu_reacquire(ee_d);
     if (rc < 0 && g_rpc_log_count < 80u) {
         g_rpc_log_count++;
