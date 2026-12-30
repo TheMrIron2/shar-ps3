@@ -147,7 +147,9 @@ static os_mutex_t   g_kern_lock;
 static os_mutex_t   g_timer_lock;
 static os_mutex_t   g_ee_cpu_lock;
 static volatile uint32_t g_ee_cpu_waiters = 0u;
+static volatile int      g_ee_cpu_owner   = 0;
 static __thread int tls_ee_cpu_held = 0;
+static __thread int tls_ee_saved_intr = 1;
 static int          g_kern_inited = 0;
 static volatile int g_intr_enabled = 1;
 static ee_thread_t  g_threads[MAX_EE_THREADS];
@@ -380,12 +382,15 @@ void ps2cell_ee_cpu_acquire(void) {
         __sync_fetch_and_add(&g_ee_cpu_waiters, 1u);
         os_mutex_lock(&g_ee_cpu_lock);
         __sync_fetch_and_sub(&g_ee_cpu_waiters, 1u);
+        g_ee_cpu_owner = tls_ee_tid;
     }
 }
 
 void ps2cell_ee_cpu_release(void) {
     if (tls_ee_cpu_held <= 0) return;
     if (--tls_ee_cpu_held == 0) {
+        g_ee_cpu_owner = 0;
+        g_intr_enabled = 1;
         os_mutex_unlock(&g_ee_cpu_lock);
     }
 }
@@ -393,7 +398,11 @@ void ps2cell_ee_cpu_release(void) {
 int ps2cell_ee_cpu_release_all(void) {
     int d = tls_ee_cpu_held;
     if (d > 0) {
+        tls_ee_saved_intr = g_intr_enabled;
         tls_ee_cpu_held = 0;
+        g_ee_cpu_owner = 0;
+        /* PS2 EE kernel restores interrupts when switching away from a DI() thread */
+        g_intr_enabled = 1;
         os_mutex_unlock(&g_ee_cpu_lock);
     }
     return d;
@@ -406,7 +415,12 @@ void ps2cell_ee_cpu_reacquire(int depth) {
     os_mutex_lock(&g_ee_cpu_lock);
     __sync_fetch_and_sub(&g_ee_cpu_waiters, 1u);
     tls_ee_cpu_held = depth;
+    g_ee_cpu_owner = tls_ee_tid;
+    g_intr_enabled = tls_ee_saved_intr;
 }
+
+int ps2cell_ee_cpu_owner_tid(void) { return g_ee_cpu_owner; }
+int ps2cell_intr_enabled(void)     { return g_intr_enabled; }
 
 void ps2cell_ee_cpu_yield_if_wanted(void) {
     if (__builtin_expect(g_ee_cpu_waiters == 0u || !g_intr_enabled || tls_ee_cpu_held <= 0, 1)) {
@@ -693,7 +707,7 @@ int SleepThread(void) {
     return 0;
 }
 
-int WakeupThread(int tid) {
+static int wakeup_thread_impl(int tid, int allow_yield) {
     ensure_kernel_init();
     if (tid <= 0 || tid >= MAX_EE_THREADS || !g_threads[tid].used) return -1;
     ee_thread_t *t = &g_threads[tid];
@@ -703,7 +717,7 @@ int WakeupThread(int tid) {
     if (t->status == THS_WAIT) woken = 1;
     os_cond_signal(&t->wake_cv);
     os_mutex_unlock(&t->lock);
-    if (woken && g_intr_enabled && tls_ee_cpu_held > 0) {
+    if (allow_yield && woken && g_intr_enabled && tls_ee_cpu_held > 0) {
         int my_tid = GetThreadId();
         if (my_tid > 0 && my_tid < MAX_EE_THREADS && t->priority < g_threads[my_tid].priority) {
             int d = ps2cell_ee_cpu_release_all();
@@ -714,8 +728,13 @@ int WakeupThread(int tid) {
     return 0;
 }
 
+int WakeupThread(int tid) {
+    return wakeup_thread_impl(tid, 1);
+}
+
 int iWakeupThread(int tid) {
-    return WakeupThread(tid);
+    /* ISR-context wakeup: NEVER release g_ee_cpu_lock or yield mid-ISR! */
+    return wakeup_thread_impl(tid, 0);
 }
 
 int CancelWakeupThread(int tid) {
@@ -805,7 +824,7 @@ int DeleteSema(int sid) {
     return 0;
 }
 
-int SignalSema(int sid) {
+static int signal_sema_impl(int sid, int allow_yield) {
     ensure_kernel_init();
     if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
     ee_sema_t *s = &g_semas[sid];
@@ -822,7 +841,7 @@ int SignalSema(int sid) {
         s->count++;
     }
     os_mutex_unlock(&s->lock);
-    if (woke_waiter && g_intr_enabled && tls_ee_cpu_held > 0) {
+    if (allow_yield && woke_waiter && g_intr_enabled && tls_ee_cpu_held > 0) {
         int d = ps2cell_ee_cpu_release_all();
         os_yield();
         ps2cell_ee_cpu_reacquire(d);
@@ -830,8 +849,13 @@ int SignalSema(int sid) {
     return 0;
 }
 
+int SignalSema(int sid) {
+    return signal_sema_impl(sid, 1);
+}
+
 int iSignalSema(int sid) {
-    return SignalSema(sid);
+    /* ISR-context signal: NEVER release g_ee_cpu_lock or yield mid-ISR! */
+    return signal_sema_impl(sid, 0);
 }
 
 int WaitSema(int sid) {

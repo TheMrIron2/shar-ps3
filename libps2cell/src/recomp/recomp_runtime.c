@@ -909,8 +909,10 @@ static void ps2cell_recomp_syscall_impl(ps2_cpu_t *ctx, uint8_t *mem, uint32_t r
             ret = SleepThread();
             break;
         case 0x33u: /* WakeupThread */
-        case 0x34u: /* iWakeupThread */
             ret = WakeupThread((int)a0);
+            break;
+        case 0x34u: /* iWakeupThread (ISR - never yield mid-ISR!) */
+            ret = iWakeupThread((int)a0);
             break;
         case 0x35u: /* CancelWakeupThread */
         case 0x36u: /* iCancelWakeupThread */
@@ -947,8 +949,10 @@ static void ps2cell_recomp_syscall_impl(ps2_cpu_t *ctx, uint8_t *mem, uint32_t r
             ret = DeleteSema((int)a0);
             break;
         case 0x42u: /* SignalSema */
-        case 0x43u: /* iSignalSema */
             ret = SignalSema((int)a0);
+            break;
+        case 0x43u: /* iSignalSema (ISR - never yield mid-ISR!) */
+            ret = iSignalSema((int)a0);
             break;
         case 0x44u: { /* WaitSema */
             int r = PollSema((int)a0);

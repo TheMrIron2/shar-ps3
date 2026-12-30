@@ -28,6 +28,9 @@
 #include <unistd.h>
 #include "ps2cell/recomp.h"
 
+extern int ps2cell_ee_cpu_owner_tid(void);
+extern int ps2cell_intr_enabled(void);
+
 extern const uint8_t vif_vu1_spu_elf[];
 
 static ps2_vif_shared_t *g_sh       = NULL;
@@ -52,6 +55,7 @@ static sys_cond_t        g_rsx_worker_cv;
 static volatile int      g_rsx_worker_active   = 0;
 static volatile int      g_rsx_worker_stop     = 0;
 static volatile int      g_rsx_worker_busy     = 0;
+static volatile int      g_rsx_worker_stage    = 0;
 static volatile uint32_t g_rsx_worker_sleeping = 0u;
 
 static void vif_spu_drain_impl(int from_worker);
@@ -166,18 +170,19 @@ int ps2cell_vif_spu_init(const void *spu_elf_image) {
         sysSpuThreadGroupStart(g_spu_grp) == 0)
     {
         g_spu_active = 1;
-        /* Launch dedicated PPE SMT1 RSX submission worker (prio 1064 = matches main tid=1
-         * so LV2 co-schedules both on Cell's two hardware PPE SMT threads simultaneously!) */
+        /* Launch dedicated PPE SMT1 RSX submission worker (prio 1010: above loader tid=3
+         * 1031 & main tid=1 1064 so SMT1 RSX draining is never starved during sync!) */
         sys_mutex_attr_t ma;
         sys_cond_attr_t  ca;
         sysMutexAttrInitialize(ma);
         sysCondAttrInitialize(ca);
         g_rsx_worker_stop     = 0;
         g_rsx_worker_busy     = 0;
+        g_rsx_worker_stage    = 0;
         g_rsx_worker_sleeping = 0u;
         if (sysMutexCreate(&g_rsx_worker_lock, &ma) == 0 &&
             sysCondCreate(&g_rsx_worker_cv, g_rsx_worker_lock, &ca) == 0 &&
-            sysThreadCreate(&g_rsx_worker_thr, rsx_worker_entry, NULL, 1064, 262144,
+            sysThreadCreate(&g_rsx_worker_thr, rsx_worker_entry, NULL, 1010, 262144,
                             THREAD_JOINABLE, (char *)"ps2_rsx_smt1") == 0)
         {
             g_rsx_worker_active = 1;
@@ -262,11 +267,13 @@ static void vif_spu_drain_impl(int from_worker) {
 
         switch (h->type) {
             case PS2_VIF_OUT_DIRECT_GIF:
+                if (from_worker) g_rsx_worker_stage = 1;
                 if (gs && h->param0 > 0u) {
                     ps2_gs_feed_gif(gs, payload, h->param0);
                 }
                 break;
             case PS2_VIF_OUT_DRAW_VERTS:
+                if (from_worker) g_rsx_worker_stage = 2;
                 if (gs && h->param0 > 0u) {
                     ps2_gs_submit_spu_verts(gs, (const ps2_gs_vertex_t *)payload,
                                             h->param0, (uint8_t)h->param1);
@@ -297,9 +304,9 @@ static void vif_spu_drain_impl(int from_worker) {
                 __asm__ volatile("lwsync" ::: "memory");
                 g_sh->out_tail = tail;
                 g_in_drain = 1;
-                if (from_worker) ps2cell_ee_cpu_acquire();
+                if (from_worker) { g_rsx_worker_stage = 3; ps2cell_ee_cpu_acquire(); g_rsx_worker_stage = 4; }
                 ps2cell_intc_raise(INTC_VIF1);
-                if (from_worker) ps2cell_ee_cpu_release();
+                if (from_worker) { ps2cell_ee_cpu_release(); g_rsx_worker_stage = 5; }
                 g_in_drain = 0;
                 head = g_sh->out_head;
                 __asm__ volatile("lwsync" ::: "memory");
@@ -458,17 +465,24 @@ void ps2cell_vif_spu_sync(void) {
          * PS2_VIF_OUT_IRQ guest handler without deadlocking! */
         int ee_d = ps2cell_ee_cpu_release_all();
         uint64_t t_wait0 = 0ULL;
+        uint32_t spins = 0u;
         while (g_sh->in_tail != g_local_in_head || g_sh->out_head != g_local_out_tail || g_rsx_worker_busy) {
             rsx_worker_wake();
-            __asm__ volatile("or 1,1,1" ::: "memory");
-            __asm__ volatile("or 2,2,2" ::: "memory");
+            if (++spins < 128u) {
+                __asm__ volatile("or 1,1,1" ::: "memory");
+                __asm__ volatile("or 2,2,2" ::: "memory");
+            } else {
+                usleep(20);
+                spins = 0u;
+            }
             if (t_wait0 == 0ULL) t_wait0 = ps2cell_time_us();
             else if (ps2cell_time_us() - t_wait0 > 2000000ULL) {
                 uint32_t ofs = g_local_out_tail & (PS2_VIF_OUT_RING_BYTES - 1u);
                 const ps2_vif_out_hdr_t *h = (const ps2_vif_out_hdr_t *)(g_out_ring + ofs);
-                ps2cell_log("ps2cell_vif_spu: SYNC(SMT1) STALL >2s in_head=%u in_tail=%u out_head=%u out_tail=%u busy=%d xg=%u vu1=%llu mark=0x%x next_hdr=(%u,%u,%u,%u)\n",
+                ps2cell_log("ps2cell_vif_spu: SYNC(SMT1) STALL >2s in=%u/%u out=%u/%u busy=%d stg=%d ee_own=%d intr=%d xg=%u vu1=%llu mark=0x%x next=(%u,%u,%u,%u)\n",
                             g_local_in_head, g_sh->in_tail, g_sh->out_head, (unsigned)g_local_out_tail,
-                            g_rsx_worker_busy, g_sh->xgkicks_done, (unsigned long long)g_sh->vu1_insns,
+                            g_rsx_worker_busy, g_rsx_worker_stage, ps2cell_ee_cpu_owner_tid(), ps2cell_intr_enabled(),
+                            g_sh->xgkicks_done, (unsigned long long)g_sh->vu1_insns,
                             g_sh->vif_mark, h->type, h->size, h->param0, h->param1);
                 t_wait0 = ps2cell_time_us();
                 if (!ps2cell_poll_system()) break;
