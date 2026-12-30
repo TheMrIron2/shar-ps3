@@ -141,7 +141,9 @@ static uint32_t rsx_alloc_vtx_ring(uint32_t vbytes) {
             volatile u32 *lbl = (volatile u32 *)gcmGetLabelAddress(RSX_LABEL_FLIP);
             if ((int32_t)(g_vtx_wrap_flip - *lbl) > 0) {
                 rsxFlushBuffer(g_rsx_ctx);
-                while ((int32_t)(g_vtx_wrap_flip - *lbl) > 0 && ps2cell_poll_system()) {
+                uint64_t tw0 = ps2cell_time_us();
+                while ((int32_t)(g_vtx_wrap_flip - *lbl) > 0 && g_rsx_inited) {
+                    if (ps2cell_time_us() - tw0 > 2000000ULL) break;
                     usleep(50);
                 }
             }
