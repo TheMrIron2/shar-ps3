@@ -315,7 +315,39 @@ static void test_eekernel_and_mc(void) {
     sceMcSync(0, &cmd, &res);
     CHECK(res >= 1, "sceMcGetDir enumerates virtual Memory Card directory");
 
+    /* Verify maxent=-1 existence check, sceMcRename, and incremental mode=0/1 enumeration */
+    sceMcOpen(0, 0, "BASLUS-20624/tmpIconSys", SCE_CREAT | SCE_RDWR);
+    sceMcSync(0, &cmd, &res);
+    int fd2 = res;
+    if (fd2 > 0) {
+        sceMcWrite(fd2, "PS2D", 4);
+        sceMcSync(0, &cmd, &res);
+        sceMcClose(fd2);
+        sceMcSync(0, &cmd, &res);
+    }
+    sceMcGetDir(0, 0, "BASLUS-20624/tmpIconSys", 0, -1, &tbl[0]);
+    sceMcSync(0, &cmd, &res);
+    CHECK(res == 1, "sceMcGetDir(maxent=-1) reports existing entry count");
+
+    sceMcRename(0, 0, "BASLUS-20624/tmpIconSys", "icon.sys");
+    sceMcSync(0, &cmd, &res);
+    CHECK(res == sceMcResSucceed, "sceMcRename atomically renames basename inside parent directory");
+
+    int seen_inc = 0;
+    sceMcGetDir(0, 0, "BASLUS-20624/*", 0, 1, &tbl[0]);
+    sceMcSync(0, &cmd, &res);
+    if (res == 1) seen_inc++;
+    sceMcGetDir(0, 0, "BASLUS-20624/*", 1, 1, &tbl[1]);
+    sceMcSync(0, &cmd, &res);
+    if (res == 1) seen_inc++;
+    sceMcGetDir(0, 0, "BASLUS-20624/*", 2, 1, &tbl[2]);
+    sceMcSync(0, &cmd, &res);
+    CHECK(seen_inc == 2 && res == 0,
+          "sceMcGetDir incremental mode=0/1/2 enumerates all entries cleanly");
+
     sceMcDelete(0, 0, "BASLUS-20624/save0.bin");
+    sceMcSync(0, &cmd, &res);
+    sceMcDelete(0, 0, "BASLUS-20624/icon.sys");
     sceMcSync(0, &cmd, &res);
 }
 
@@ -898,6 +930,29 @@ static void test_tier1b_recomp_layer(void) {
             free(elf_buf);
         }
         ps2cell_cdvd_unmount();
+    }
+
+    /* Verify sceSifGetOtherData IOP -> EE transfer (used by streaming music CopyIopToIop) */
+    {
+        uint8_t *iop = ps2cell_iop_ram_base();
+        uint8_t *ee_base = ps2cell_ee_ram_base();
+#if PS2CELL_RECOMP_REV_MEM
+        uint8_t *rmem = ee_base + ps2cell_ee_ram_size();
+#else
+        uint8_t *rmem = ee_base;
+#endif
+        for (uint32_t i = 0; i < 96u; ++i) iop[0x0017E000u + i] = (uint8_t)(0xA5u ^ i);
+        ps2_cpu_t gctx;
+        memset(&gctx, 0, sizeof(gctx));
+        gctx.r[4] = 0x00240000u; /* rd */
+        gctx.r[5] = 0x0017E000u; /* src IOP */
+        gctx.r[6] = 0x00240100u; /* dst EE */
+        gctx.r[7] = 96u;         /* size */
+        ps2cell_hle_sceSifGetOtherData(&gctx, rmem);
+        uint8_t out_ee[96];
+        ps2cell_recomp_mem_read(rmem, 0x00240100u, out_ee, sizeof(out_ee));
+        CHECK(gctx.r[2] == 0ULL && memcmp(out_ee, iop + 0x0017E000u, 96u) == 0,
+              "ps2cell_hle_sceSifGetOtherData copies IOP RAM payload accurately into EE RAM");
     }
 
     ps2cell_recomp_shutdown();

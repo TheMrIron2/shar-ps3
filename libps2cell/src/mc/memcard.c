@@ -21,6 +21,12 @@ static FILE *g_mc_fds[MAX_MC_HANDLES];
 static int   g_last_cmd = 0;
 static int   g_last_res = sceMcResSucceed;
 
+/* Incremental GetDir enumeration cache (supports PS2 mode==0 start / mode!=0 continue) */
+#define MAX_MC_DIR_CACHE 128
+static sceMcTblGetDir g_mc_dir_cache[MAX_MC_DIR_CACHE];
+static int            g_mc_dir_count  = 0;
+static int            g_mc_dir_cursor = 0;
+
 void ps2cell_mc_set_root(const char *root_dir) {
     if (root_dir && root_dir[0]) {
         snprintf(g_mc_root, sizeof(g_mc_root), "%s", root_dir);
@@ -28,7 +34,18 @@ void ps2cell_mc_set_root(const char *root_dir) {
 }
 
 static void ensure_dir_exists(const char *path) {
-    mkdir(path, 0777);
+    if (!path || !path[0]) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+            mkdir(tmp, 0777);
+            *p = saved;
+        }
+    }
+    mkdir(tmp, 0777);
 }
 
 static int mc_wildcard_match(const char *pat, const char *str) {
@@ -76,6 +93,8 @@ int sceMcInit(void) {
     ensure_dir_exists(g_mc_root);
     memset(g_mc_fds, 0, sizeof(g_mc_fds));
     g_mc_cwd[0] = '\0';
+    g_mc_dir_count = 0;
+    g_mc_dir_cursor = 0;
     g_last_cmd = 0;
     g_last_res = sceMcResSucceed;
     return 0;
@@ -229,67 +248,128 @@ int sceMcChdir(int port, int slot, const char *name, char *pwd) {
 
 int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
                 int maxent, sceMcTblGetDir *table) {
-    (void)mode;
     g_last_cmd = sceMcFuncNoGetDir;
-    if (port != 0 || slot != 0 || !table || maxent <= 0) {
+    if (port != 0 || slot != 0) {
         g_last_res = sceMcResNoEntry;
         return 0;
     }
     ensure_dir_exists(g_mc_root);
 
-    char clean[256];
-    snprintf(clean, sizeof(clean), "%s", name ? name : "*");
-    for (char *p = clean; *p; ++p) {
-        if (*p == '\\') *p = '/';
-    }
-    const char *pattern = "*";
-    char dir_part[256] = "";
-    char *slash = strrchr(clean, '/');
-    if (slash) {
-        size_t dlen = (size_t)(slash - clean);
-        if (dlen >= sizeof(dir_part)) dlen = sizeof(dir_part) - 1u;
-        memcpy(dir_part, clean, dlen);
-        dir_part[dlen] = '\0';
-        pattern = (slash[1] != '\0') ? (slash + 1) : "*";
-        if (dir_part[0] == '\0') {
-            dir_part[0] = '/';
-            dir_part[1] = '\0';
+    if (mode == 0u) {
+        g_mc_dir_count  = 0;
+        g_mc_dir_cursor = 0;
+
+        char clean[256];
+        snprintf(clean, sizeof(clean), "%s", name ? name : "*");
+        for (char *p = clean; *p; ++p) {
+            if (*p == '\\') *p = '/';
         }
-    } else if (clean[0] != '\0') {
-        pattern = clean;
+        const char *pattern = "*";
+        char dir_part[256] = "";
+        char *slash = strrchr(clean, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - clean);
+            if (dlen >= sizeof(dir_part)) dlen = sizeof(dir_part) - 1u;
+            memcpy(dir_part, clean, dlen);
+            dir_part[dlen] = '\0';
+            pattern = (slash[1] != '\0') ? (slash + 1) : "*";
+            if (dir_part[0] == '\0') {
+                dir_part[0] = '/';
+                dir_part[1] = '\0';
+            }
+        } else if (clean[0] != '\0') {
+            pattern = clean;
+        }
+
+        char dirpath[512];
+        build_mc_path(dirpath, sizeof(dirpath), dir_part);
+
+        DIR *d = opendir(dirpath);
+        if (d) {
+            struct dirent *de;
+            while (g_mc_dir_count < MAX_MC_DIR_CACHE && (de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                if (!mc_wildcard_match(pattern, de->d_name)) continue;
+                sceMcTblGetDir *e = &g_mc_dir_cache[g_mc_dir_count];
+                memset(e, 0, sizeof(*e));
+                snprintf((char *)e->EntryName, sizeof(e->EntryName), "%.*s",
+                         (int)(sizeof(e->EntryName) - 1), de->d_name);
+                char full[800];
+                snprintf(full, sizeof(full), "%.500s/%.255s", dirpath, de->d_name);
+                struct stat st;
+                if (stat(full, &st) == 0) {
+                    e->FileSizeByte = (unsigned int)st.st_size;
+                    e->AttrFile = S_ISDIR(st.st_mode) ? sceMcFileAttrSubdir : sceMcFileAttrFile;
+                    e->AttrFile |= sceMcFileAttrReadable | sceMcFileAttrWriteable | 0x8000u;
+                    e->_Create.Year = 2026u; e->_Create.Month = 12u; e->_Create.Day = 27u;
+                    e->_Modify.Year = 2026u; e->_Modify.Month = 12u; e->_Modify.Day = 27u;
+                }
+                g_mc_dir_count++;
+            }
+            closedir(d);
+        }
     }
 
-    char dirpath[512];
-    build_mc_path(dirpath, sizeof(dirpath), dir_part);
-
-    DIR *d = opendir(dirpath);
-    if (!d) {
+    int rem = g_mc_dir_count - g_mc_dir_cursor;
+    if (rem <= 0) {
         g_last_res = 0;
         return 0;
     }
-    int count = 0;
-    struct dirent *de;
-    while (count < maxent && (de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (!mc_wildcard_match(pattern, de->d_name)) continue;
-        sceMcTblGetDir *e = &table[count];
-        memset(e, 0, sizeof(*e));
-        snprintf((char *)e->EntryName, sizeof(e->EntryName), "%.*s",
-                 (int)(sizeof(e->EntryName) - 1), de->d_name);
-        char full[800];
-        snprintf(full, sizeof(full), "%.500s/%.255s", dirpath, de->d_name);
-        struct stat st;
-        if (stat(full, &st) == 0) {
-            e->FileSizeByte = (unsigned int)st.st_size;
-            e->AttrFile = S_ISDIR(st.st_mode) ? sceMcFileAttrSubdir : sceMcFileAttrFile;
-            e->AttrFile |= sceMcFileAttrReadable | sceMcFileAttrWriteable | 0x8000u;
-            e->_Create.Year = 2026u; e->_Create.Month = 12u; e->_Create.Day = 27u;
-            e->_Modify.Year = 2026u; e->_Modify.Month = 12u; e->_Modify.Day = 27u;
+
+    /* PS2 libmc convention: maxent < 0 returns total matching count (used for existence
+     * checks with a 1-entry table buffer); maxent > 0 returns up to maxent entries. */
+    if (maxent < 0) {
+        if (table) {
+            table[0] = g_mc_dir_cache[g_mc_dir_cursor];
         }
-        count++;
+        g_mc_dir_cursor = g_mc_dir_count;
+        g_last_res = rem;
+        return 0;
     }
-    closedir(d);
-    g_last_res = count;
+    if (maxent == 0) {
+        g_last_res = 0;
+        return 0;
+    }
+
+    int take = (rem < maxent) ? rem : maxent;
+    if (table) {
+        for (int i = 0; i < take; ++i) {
+            table[i] = g_mc_dir_cache[g_mc_dir_cursor + i];
+        }
+    }
+    g_mc_dir_cursor += take;
+    g_last_res = take;
+    return 0;
+}
+
+int sceMcRename(int port, int slot, const char *org, const char *new_name) {
+    g_last_cmd = sceMcFuncNoRename;
+    if (port != 0 || slot != 0 || !org || !org[0] || !new_name || !new_name[0]) {
+        g_last_res = sceMcResNoEntry;
+        return 0;
+    }
+    ensure_dir_exists(g_mc_root);
+    char old_path[512];
+    char new_path[512];
+    build_mc_path(old_path, sizeof(old_path), org);
+    if (strchr(new_name, '/') || strchr(new_name, '\\')) {
+        build_mc_path(new_path, sizeof(new_path), new_name);
+    } else {
+        /* PS2 sceMcRename takes a bare basename in the same parent directory as org */
+        snprintf(new_path, sizeof(new_path), "%s", old_path);
+        char *slash = strrchr(new_path, '/');
+        if (slash) {
+            snprintf(slash + 1, sizeof(new_path) - (size_t)(slash + 1 - new_path), "%s", new_name);
+        } else {
+            snprintf(new_path, sizeof(new_path), "%s", new_name);
+        }
+    }
+    /* Overwrite target if it exists (POSIX rename is atomic, remove first for safety on CellOS) */
+    if (strcmp(old_path, new_path) != 0) {
+        unlink(new_path);
+    }
+    int r = rename(old_path, new_path);
+    g_last_res = (r == 0) ? sceMcResSucceed : sceMcResNoEntry;
     return 0;
 }
 
@@ -333,19 +413,6 @@ int sceMcGetEntSpace(int port, int slot, const char *path) {
     (void)port;(void)slot;(void)path;
     g_last_cmd = sceMcFuncNoEntSpace;
     g_last_res = 256;
-    return 0;
-}
-
-int sceMcRename(int port, int slot, const char *org, const char *new_name) {
-    g_last_cmd = sceMcFuncNoRename;
-    if (port != 0 || slot != 0 || !org || !new_name) {
-        g_last_res = sceMcResNoEntry;
-        return 0;
-    }
-    char p1[512], p2[512];
-    build_mc_path(p1, sizeof(p1), org);
-    build_mc_path(p2, sizeof(p2), new_name);
-    g_last_res = (rename(p1, p2) == 0) ? sceMcResSucceed : sceMcResNoEntry;
     return 0;
 }
 

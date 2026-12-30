@@ -80,6 +80,9 @@ static uint32_t        g_tex_alloc_cursor = RSX_TEX_POOL_START;
 static uint32_t        g_draws_this_frame = 0u;
 static uint32_t        g_last_fmv_fbp     = 0xFFFFFFFFu;
 static uint32_t        g_seen_fb_tbp[2]   = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+#define RSX_MAX_OFFSCREEN_RTS 8u
+static uint32_t        g_offscreen_rt_tbp[RSX_MAX_OFFSCREEN_RTS];
+static uint32_t        g_offscreen_rt_cnt = 0u;
 
 static uint32_t        g_fb_w = 1280u;
 static uint32_t        g_fb_h = 720u;
@@ -374,11 +377,14 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
 
     uint32_t ofs = align_up(g_tex_alloc_cursor, 128u);
     if (ofs + bytes > RSX_MAIN_POOL_SIZE) {
-        /* Wrap texture pool cleanly without touching VTX ring, dummy, or FMV texture */
+        /* Drain in-flight RSX draws BEFORE wrapping texture pool memory so RSX never
+         * samples overwritten Main-Memory textures (prevents 1-frame texture/font flashes!) */
+        rsxFinish(g_rsx_ctx, 0x54455857u);
         ofs = RSX_TEX_POOL_START;
         memset(g_tex_cache, 0, sizeof(g_tex_cache));
         memset(g_content_cache, 0, sizeof(g_content_cache));
         memset(g_content_rr, 0, sizeof(g_content_rr));
+        g_bound_tex_ofs = 0xFFFFFFFFu;
     }
     /* Decode tightly packed into scratch end of buffer or directly when pitch == tw*4 */
     uint8_t *dst_bytes = g_main_pool + ofs;
@@ -453,19 +459,32 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     bool fst = (verts[0].flags & 1u) != 0u;
     uint64_t tex0 = gs->tex0[ctxt];
 
-    /* Skip PS2 backbuffer->frontbuffer VRAM self-blit / SwapBuffers / blur copy passes:
-     * RSX renders straight into the native display surface (and rsx_present_direct_vram_fb
-     * handles fresh TRXDIR FMV uploads in < 1 ms without hashing/decoding a 2 MB 1024x512
-     * PSMCT32 copy quad through get_or_upload_gs_texture!). */
+    /* Track primary front/back framebuffer TBPs (low VRAM display slots < 8192 blocks).
+     * Skip offscreen render-to-texture passes (e.g. FRAME_2 DownsampleBackbuffer / blur
+     * scratch targets) and self-blits sampling those unrendered GS VRAM targets — prevents
+     * drawing offscreen blur passes onto the main screen AND eliminates 4 MB/draw pool wraps! */
     if (gs->frame[0] != 0ULL) {
         uint32_t fb0_tbp = (uint32_t)((gs->frame[0] & 0x1FFu) << 5);
-        if (g_seen_fb_tbp[0] == 0xFFFFFFFFu) {
-            g_seen_fb_tbp[0] = fb0_tbp;
-        } else if (fb0_tbp != g_seen_fb_tbp[0] && g_seen_fb_tbp[1] == 0xFFFFFFFFu) {
-            g_seen_fb_tbp[1] = fb0_tbp;
-        } else if (fb0_tbp != g_seen_fb_tbp[0] && fb0_tbp != g_seen_fb_tbp[1]) {
-            g_seen_fb_tbp[1] = g_seen_fb_tbp[0];
-            g_seen_fb_tbp[0] = fb0_tbp;
+        if (fb0_tbp < 8192u) {
+            if (g_seen_fb_tbp[0] == 0xFFFFFFFFu) {
+                g_seen_fb_tbp[0] = fb0_tbp;
+            } else if (fb0_tbp != g_seen_fb_tbp[0] && g_seen_fb_tbp[1] == 0xFFFFFFFFu) {
+                g_seen_fb_tbp[1] = fb0_tbp;
+            }
+        }
+    }
+    if (ctxt == 1u && gs->frame[1] != 0ULL && g_seen_fb_tbp[0] != 0xFFFFFFFFu) {
+        uint32_t fb1_tbp = (uint32_t)((gs->frame[1] & 0x1FFu) << 5);
+        if (fb1_tbp != g_seen_fb_tbp[0] && fb1_tbp != g_seen_fb_tbp[1]) {
+            bool known = false;
+            for (uint32_t k = 0; k < g_offscreen_rt_cnt; ++k) {
+                if (g_offscreen_rt_tbp[k] == fb1_tbp) { known = true; break; }
+            }
+            if (!known) {
+                g_offscreen_rt_tbp[g_offscreen_rt_cnt % RSX_MAX_OFFSCREEN_RTS] = fb1_tbp;
+                if (g_offscreen_rt_cnt < RSX_MAX_OFFSCREEN_RTS) g_offscreen_rt_cnt++;
+            }
+            return;
         }
     }
     uint32_t tex_tbp = (uint32_t)(tex0 & 0x3FFFu);
@@ -473,9 +492,13 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     uint32_t tex_tw  = 1u << ((tex0 >> 26) & 0xFu);
     uint32_t tex_th  = 1u << ((tex0 >> 30) & 0xFu);
     if (tme && (tex_psm == 0u || tex_psm == 1u || tex_psm == 2u || tex_psm == 10u) &&
-        tex_tw >= 512u && tex_th >= 512u &&
-        (tex_tbp == g_seen_fb_tbp[0] || tex_tbp == g_seen_fb_tbp[1])) {
-        return;
+        tex_tw >= 512u && tex_th >= 512u) {
+        if (tex_tbp == g_seen_fb_tbp[0] || tex_tbp == g_seen_fb_tbp[1]) {
+            return;
+        }
+        for (uint32_t k = 0; k < g_offscreen_rt_cnt; ++k) {
+            if (tex_tbp == g_offscreen_rt_tbp[k]) return;
+        }
     }
 
     ps2_rsx_blend_state_t bstate;
@@ -934,6 +957,12 @@ static bool rsx_fb_slot_has_fresh_trxdir(const ps2_gs_t *gs, uint32_t fb_pg) {
  * 2D software framebuffer writes straight into DISPFB2 / backbuffer without slow 1024x512 copy). */
 static void rsx_present_direct_vram_fb(void) {
     if (!g_rsx_inited || !g_attached_gs || !g_attached_gs->vram || !g_vp || !g_fp) return;
+    /* Only run direct-VRAM presentation on frames with zero 2D/3D GS geometry draws (FMVs /
+     * software-blitted screens) so texture/font VRAM uploads can NEVER overwrite a live scene! */
+    if (g_draws_this_frame > 0u) {
+        g_last_fmv_fbp = 0xFFFFFFFFu;
+        return;
+    }
     uint32_t fb_pg = g_attached_gs->disp_fbp & 511u;
     bool fresh_blit = rsx_fb_slot_has_fresh_trxdir(g_attached_gs, fb_pg);
     if (!fresh_blit && g_seen_fb_tbp[0] != 0xFFFFFFFFu &&
@@ -945,9 +974,8 @@ static void rsx_present_direct_vram_fb(void) {
         fb_pg = (g_seen_fb_tbp[1] >> 5) & 511u;
         fresh_blit = true;
     }
-    bool hold_blit = (!fresh_blit && g_draws_this_frame == 0u && g_last_fmv_fbp == fb_pg);
+    bool hold_blit = (!fresh_blit && g_last_fmv_fbp == fb_pg);
     if (!fresh_blit && !hold_blit) {
-        if (g_draws_this_frame > 0u) g_last_fmv_fbp = 0xFFFFFFFFu;
         return;
     }
 
@@ -1077,14 +1105,15 @@ void ps2cell_rsx_end_frame_and_flip(void) {
         g_prof_rsx_draws = g_prof_rsx_l1_hit = g_prof_rsx_c_hit = g_prof_rsx_tex_dec = g_prof_rsx_fp_bind = 0u;
         g_prof_rsx_draw_us = g_prof_rsx_hash_us = g_prof_rsx_dec_us = 0ULL;
     }
-    /* Triple-buffered wait: only stall while 2 flips are still pending, always pumping XMB! */
-    while ((int32_t)(g_flips_queued - g_flips_done) > 1 && ps2cell_poll_system()) {
-        usleep(200);
-    }
     gcmSetFlip(g_rsx_ctx, g_cur_buf);
     rsxFlushBuffer(g_rsx_ctx);
     g_flips_queued++;
     g_cur_buf = (g_cur_buf + 1u) % RSX_NUM_BUFFERS;
+    /* Wait AFTER queuing flip so the NEXT g_cur_buf is guaranteed off-screen (not currently
+     * scanning out or queued!) before ps2cell_rsx_begin_frame() clears and draws into it! */
+    while ((int32_t)(g_flips_queued - g_flips_done) >= (int32_t)(RSX_NUM_BUFFERS - 1u) && ps2cell_poll_system()) {
+        usleep(200);
+    }
 }
 
 #else

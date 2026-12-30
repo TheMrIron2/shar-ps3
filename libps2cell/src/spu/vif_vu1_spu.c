@@ -47,7 +47,7 @@ static ps2_vu1_t        g_vu1 __attribute__((aligned(128)));
 static ps2_vif1_t       g_vif1 __attribute__((aligned(128)));
 
 /* Double-buffered 128-byte-aligned input & output DMA buffers in Local Store */
-static uint8_t g_in_buf[2][IN_CHUNK_BYTES + 32u] __attribute__((aligned(128)));
+static uint8_t g_in_buf[2][IN_CHUNK_BYTES + 64u] __attribute__((aligned(128)));
 static uint8_t g_out_buf[2][OUT_BUF_BYTES]       __attribute__((aligned(128)));
 static ps2_vif_out_hdr_t g_wrap_hdr              __attribute__((aligned(16)));
 

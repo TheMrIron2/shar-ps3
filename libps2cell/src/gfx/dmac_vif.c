@@ -22,6 +22,122 @@ extern uint64_t g_spu_unp_ticks;
 
 #include <string.h>
 
+#if defined(__SPU__)
+/* ---------------- SPU-SIMD Arbitrary-Alignment LE UNPACK Loaders ----------------
+ * Exploits Cell SPU shufb property: bytes 0x80..0xBF all emit 0x00, so adding
+ * al (0..15) via 32-bit spu_add(base, splats(al*0x01010101)) never carries across
+ * bytes (0..15+15 <= 30, 0x80+15 <= 0x8F) and compiles to a single SPU `a` insn!
+ * Caller guarantees pa+16 is readable (g_in_buf has +64 B tail padding). */
+static inline vector unsigned char spu_shuf_add_al(vector unsigned char base, uint32_t al) {
+    return (vector unsigned char)spu_add((vector unsigned int)base, spu_splats(al * 0x01010101u));
+}
+
+static inline vector unsigned int spu_ld_le_v4_32(const uint8_t *p) {
+    static const vector unsigned char k_base = {
+        3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_base, al));
+}
+
+static inline vector unsigned int spu_ld_le_v3_32(const uint8_t *p) {
+    static const vector unsigned char k_base = {
+        3,2,1,0, 7,6,5,4, 11,10,9,8, 0x80,0x80,0x80,0x80
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_base, al));
+}
+
+static inline vector unsigned int spu_ld_le_v2_32(const uint8_t *p) {
+    static const vector unsigned char k_base = {
+        3,2,1,0, 7,6,5,4, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_base, al));
+}
+
+static inline vector unsigned int spu_ld_le_v4_8(const uint8_t *p, bool usn) {
+    static const vector unsigned char k_u8 = {
+        0x80,0x80,0x80,0, 0x80,0x80,0x80,1, 0x80,0x80,0x80,2, 0x80,0x80,0x80,3
+    };
+    static const vector unsigned char k_s8 = {
+        0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    if (usn) {
+        return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_u8, al));
+    }
+    vector signed int s = (vector signed int)spu_shuffle(q0, q1, spu_shuf_add_al(k_s8, al));
+    return (vector unsigned int)spu_rlmaska(s, -24);
+}
+
+static inline vector unsigned int spu_ld_le_v4_16(const uint8_t *p, bool usn) {
+    static const vector unsigned char k_u16 = {
+        0x80,0x80,1,0, 0x80,0x80,3,2, 0x80,0x80,5,4, 0x80,0x80,7,6
+    };
+    static const vector unsigned char k_s16 = {
+        1,0,0x80,0x80, 3,2,0x80,0x80, 5,4,0x80,0x80, 7,6,0x80,0x80
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    if (usn) {
+        return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_u16, al));
+    }
+    vector signed int s = (vector signed int)spu_shuffle(q0, q1, spu_shuf_add_al(k_s16, al));
+    return (vector unsigned int)spu_rlmaska(s, -16);
+}
+
+static inline vector unsigned int spu_ld_le_v3_16(const uint8_t *p, bool usn) {
+    static const vector unsigned char k_u16 = {
+        0x80,0x80,1,0, 0x80,0x80,3,2, 0x80,0x80,5,4, 0x80,0x80,0x80,0x80
+    };
+    static const vector unsigned char k_s16 = {
+        1,0,0x80,0x80, 3,2,0x80,0x80, 5,4,0x80,0x80, 0x80,0x80,0x80,0x80
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    if (usn) {
+        return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_u16, al));
+    }
+    vector signed int s = (vector signed int)spu_shuffle(q0, q1, spu_shuf_add_al(k_s16, al));
+    return (vector unsigned int)spu_rlmaska(s, -16);
+}
+
+static inline vector unsigned int spu_ld_le_v2_16(const uint8_t *p, bool usn) {
+    static const vector unsigned char k_u16 = {
+        0x80,0x80,1,0, 0x80,0x80,3,2, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80
+    };
+    static const vector unsigned char k_s16 = {
+        1,0,0x80,0x80, 3,2,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80
+    };
+    uint32_t al = (uint32_t)((uintptr_t)p & 15u);
+    const uint8_t *pa = (const uint8_t *)((uintptr_t)p & ~(uintptr_t)15u);
+    vector unsigned char q0 = *(const vector unsigned char *)pa;
+    vector unsigned char q1 = *(const vector unsigned char *)(pa + 16u);
+    if (usn) {
+        return (vector unsigned int)spu_shuffle(q0, q1, spu_shuf_add_al(k_u16, al));
+    }
+    vector signed int s = (vector signed int)spu_shuffle(q0, q1, spu_shuf_add_al(k_s16, al));
+    return (vector unsigned int)spu_rlmaska(s, -16);
+}
+#endif
+
 /* ---------------- VIF1 Helpers ---------------- */
 
 static inline uint32_t read_u32_le(const uint32_t *words_le, uint32_t idx) {
@@ -161,52 +277,37 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 0u && vn == 2u) { /* V3-32 */
-                for (uint32_t i = 0; i < num; ++i, p += 12u) {
 #if defined(__SPU__)
-                    vector unsigned int v = { ps2_rd_le32(p + 0u), ps2_rd_le32(p + 4u), ps2_rd_le32(p + 8u), 0u };
-                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = v;
+                for (uint32_t i = 0; i < num; ++i, p += 12u) {
+                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = spu_ld_le_v3_32(p);
+                }
 #else
+                for (uint32_t i = 0; i < num; ++i, p += 12u) {
                     uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
                     du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
                     du[2] = ps2_rd_le32(p + 8u);  du[3] = 0u;
-#endif
                 }
+#endif
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 0u && vn == 1u) { /* V2-32 */
-                for (uint32_t i = 0; i < num; ++i, p += 8u) {
 #if defined(__SPU__)
-                    vector unsigned int v = { ps2_rd_le32(p + 0u), ps2_rd_le32(p + 4u), 0u, 0u };
-                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = v;
+                for (uint32_t i = 0; i < num; ++i, p += 8u) {
+                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = spu_ld_le_v2_32(p);
+                }
 #else
+                for (uint32_t i = 0; i < num; ++i, p += 8u) {
                     uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
                     du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
                     du[2] = 0u;                   du[3] = 0u;
-#endif
                 }
+#endif
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 2u && vn == 3u) { /* V4-8 (signed or unsigned) */
 #if defined(__SPU__)
-                if (usn) {
-                    static const vector unsigned char k_u8_4 = {
-                        0x80,0x80,0x80,0, 0x80,0x80,0x80,1, 0x80,0x80,0x80,2, 0x80,0x80,0x80,3
-                    };
-                    for (uint32_t i = 0; i < num; ++i, p += 4u) {
-                        uint32_t w; memcpy(&w, p, 4u);
-                        vector unsigned char q = (vector unsigned char)spu_splats(w);
-                        *(vector unsigned char *)vdata[(out_qw + i) & 0x3FFu].u = spu_shuffle(q, q, k_u8_4);
-                    }
-                } else {
-                    static const vector unsigned char k_s8_4 = {
-                        0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80
-                    };
-                    for (uint32_t i = 0; i < num; ++i, p += 4u) {
-                        uint32_t w; memcpy(&w, p, 4u);
-                        vector unsigned char q = (vector unsigned char)spu_splats(w);
-                        vector signed int s = (vector signed int)spu_shuffle(q, q, k_s8_4);
-                        *(vector signed int *)vdata[(out_qw + i) & 0x3FFu].u = spu_rlmaska(s, -24);
-                    }
+                for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = spu_ld_le_v4_8(p, usn);
                 }
 #else
                 if (usn) {
@@ -225,6 +326,11 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 1u && vn == 1u) { /* V2-16 */
+#if defined(__SPU__)
+                for (uint32_t i = 0; i < num; ++i, p += 4u) {
+                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = spu_ld_le_v2_16(p, usn);
+                }
+#else
                 if (usn) {
                     for (uint32_t i = 0; i < num; ++i, p += 4u) {
                         uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
@@ -239,9 +345,15 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                         du[2] = 0u; du[3] = 0u;
                     }
                 }
+#endif
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 1u && vn == 2u) { /* V3-16 */
+#if defined(__SPU__)
+                for (uint32_t i = 0; i < num; ++i, p += 6u) {
+                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = spu_ld_le_v3_16(p, usn);
+                }
+#else
                 if (usn) {
                     for (uint32_t i = 0; i < num; ++i, p += 6u) {
                         uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
@@ -257,9 +369,15 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                         du[3] = 0u;
                     }
                 }
+#endif
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 1u && vn == 3u) { /* V4-16 */
+#if defined(__SPU__)
+                for (uint32_t i = 0; i < num; ++i, p += 8u) {
+                    *(vector unsigned int *)vdata[(out_qw + i) & 0x3FFu].u = spu_ld_le_v4_16(p, usn);
+                }
+#else
                 if (usn) {
                     for (uint32_t i = 0; i < num; ++i, p += 8u) {
                         uint32_t *du = vdata[(out_qw + i) & 0x3FFu].u;
@@ -275,6 +393,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                         du[3] = (uint32_t)(int32_t)(int16_t)ps2_rd_le16(p + 6u);
                     }
                 }
+#endif
                 vif->unpacks_executed++;
                 return payload_words;
             }
@@ -323,8 +442,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
             } else if (vl == 0u && vn == 2u) {
                 for (uint32_t i = 0; i < num; ++i, p += 12u) {
 #if defined(__SPU__)
-                    vector unsigned int v = { ps2_rd_le32(p + 0u), ps2_rd_le32(p + 4u), ps2_rd_le32(p + 8u), 0u };
-                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = v;
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_ld_le_v3_32(p);
 #else
                     uint32_t *du = vdata[out_qw & 0x3FFu].u;
                     du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
@@ -337,8 +455,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
             } else if (vl == 0u && vn == 1u) {
                 for (uint32_t i = 0; i < num; ++i, p += 8u) {
 #if defined(__SPU__)
-                    vector unsigned int v = { ps2_rd_le32(p + 0u), ps2_rd_le32(p + 4u), 0u, 0u };
-                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = v;
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_ld_le_v2_32(p);
 #else
                     uint32_t *du = vdata[out_qw & 0x3FFu].u;
                     du[0] = ps2_rd_le32(p + 0u);  du[1] = ps2_rd_le32(p + 4u);
@@ -350,20 +467,8 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                 return payload_words;
             } else if (vl == 2u && vn == 3u) {
 #if defined(__SPU__)
-                static const vector unsigned char k_u8_4 = {
-                    0x80,0x80,0x80,0, 0x80,0x80,0x80,1, 0x80,0x80,0x80,2, 0x80,0x80,0x80,3
-                };
-                static const vector unsigned char k_s8_4 = {
-                    0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80
-                };
                 for (uint32_t i = 0; i < num; ++i, p += 4u) {
-                    uint32_t w; memcpy(&w, p, 4u);
-                    vector unsigned char q = (vector unsigned char)spu_splats(w);
-                    if (usn) {
-                        *(vector unsigned char *)vdata[out_qw & 0x3FFu].u = spu_shuffle(q, q, k_u8_4);
-                    } else {
-                        *(vector signed int *)vdata[out_qw & 0x3FFu].u = spu_rlmaska((vector signed int)spu_shuffle(q, q, k_s8_4), -24);
-                    }
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_ld_le_v4_8(p, usn);
                     out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
                 }
 #else
@@ -382,29 +487,40 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                 return payload_words;
             } else if (vl == 1u && vn == 1u) {
                 for (uint32_t i = 0; i < num; ++i, p += 4u) {
+#if defined(__SPU__)
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_ld_le_v2_16(p, usn);
+#else
                     uint32_t *du = vdata[out_qw & 0x3FFu].u;
                     uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u);
                     du[0] = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
                     du[1] = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
                     du[2] = 0u; du[3] = 0u;
+#endif
                     out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
                 }
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 1u && vn == 2u) { /* V3-16 skipping */
                 for (uint32_t i = 0; i < num; ++i, p += 6u) {
+#if defined(__SPU__)
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_ld_le_v3_16(p, usn);
+#else
                     uint32_t *du = vdata[out_qw & 0x3FFu].u;
                     uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u), u2 = ps2_rd_le16(p + 4u);
                     du[0] = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
                     du[1] = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
                     du[2] = usn ? (uint32_t)u2 : (uint32_t)(int32_t)(int16_t)u2;
                     du[3] = 0u;
+#endif
                     out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
                 }
                 vif->unpacks_executed++;
                 return payload_words;
             } else if (vl == 1u && vn == 3u) { /* V4-16 skipping */
                 for (uint32_t i = 0; i < num; ++i, p += 8u) {
+#if defined(__SPU__)
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_ld_le_v4_16(p, usn);
+#else
                     uint32_t *du = vdata[out_qw & 0x3FFu].u;
                     uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u);
                     uint16_t u2 = ps2_rd_le16(p + 4u), u3 = ps2_rd_le16(p + 6u);
@@ -412,6 +528,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                     du[1] = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
                     du[2] = usn ? (uint32_t)u2 : (uint32_t)(int32_t)(int16_t)u2;
                     du[3] = usn ? (uint32_t)u3 : (uint32_t)(int32_t)(int16_t)u3;
+#endif
                     out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
                 }
                 vif->unpacks_executed++;
@@ -420,17 +537,28 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
         }
     }
 
-    /* Fast path for unmasked STMOD=1 (OFFSET) V4-8 skipping/linear UNPACKs (e.g. biased vertex colors/normals) */
+    /* Fast path for unmasked STMOD=1 (OFFSET) V4-8 skipping/linear UNPACKs (e.g. biased vertex colors/normals/skin indices) */
     if (!use_mask && vif->mode == 1u && vl == 2u && vn == 3u && (wl == 0u || cl >= wl) && vif->vu1 &&
         (uint64_t)num * elem_bytes <= (uint64_t)payload_words * 4u)
     {
         ps2_vu1_qword_t * const vdata = vif->vu1->data;
         const uint32_t stride_skip = (wl > 0u && cl > wl) ? (cl - wl) : 0u;
         const uint32_t step = (wl == 1u) ? cl : ((stride_skip == 0u) ? 1u : 0u);
-        const int32_t r0 = (int32_t)vif->row[0], r1 = (int32_t)vif->row[1];
-        const int32_t r2 = (int32_t)vif->row[2], r3 = (int32_t)vif->row[3];
         const uint8_t *p = in_bytes;
         uint32_t cyc = 0u;
+#if defined(__SPU__)
+        const vector signed int v_row = {
+            (int32_t)vif->row[0], (int32_t)vif->row[1],
+            (int32_t)vif->row[2], (int32_t)vif->row[3]
+        };
+        for (uint32_t i = 0; i < num; ++i, p += 4u) {
+            vector signed int v = (vector signed int)spu_ld_le_v4_8(p, usn);
+            *(vector signed int *)vdata[out_qw & 0x3FFu].u = spu_add(v, v_row);
+            out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
+        }
+#else
+        const int32_t r0 = (int32_t)vif->row[0], r1 = (int32_t)vif->row[1];
+        const int32_t r2 = (int32_t)vif->row[2], r3 = (int32_t)vif->row[3];
         if (usn) {
             for (uint32_t i = 0; i < num; ++i, p += 4u) {
                 uint32_t *du = vdata[out_qw & 0x3FFu].u;
@@ -446,21 +574,131 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                 out_qw = (step ? (out_qw + step) : (out_qw + 1u + ((++cyc == wl) ? (cyc = 0u, stride_skip) : 0u))) & 0x3FFu;
             }
         }
+#endif
         vif->unpacks_executed++;
         return payload_words;
     }
 
-    /* Fast path for masked normal-mode UNPACKs (e.g. STMASK filling W=ROW/COL on V4-32/V3-32/V4-8/V2-16) */
+    /* Fast path for masked normal-mode UNPACKs (e.g. STMASK filling W/Z=ROW/COL on V4/V3/V2-32, V4/V3/V2-16, V4-8) */
     if (use_mask && vif->mode == 0u && (wl == 0u || cl >= wl) && vif->vu1 &&
         (uint64_t)num * elem_bytes <= (uint64_t)payload_words * 4u &&
-        ((vl == 0u && vn >= 1u) || (vl == 1u && (vn == 1u || vn == 3u)) || (vl == 2u && vn == 3u)))
+        ((vl == 0u && vn >= 1u) || (vl == 1u && vn >= 1u) || (vl == 2u && vn == 3u)))
     {
         ps2_vu1_qword_t * const vdata = vif->vu1->data;
         const uint32_t stride_skip = (wl > 0u && cl > wl) ? (cl - wl) : 0u;
         const uint32_t mask = vif->mask;
+        const uint8_t *p = in_bytes;
+#if defined(__SPU__)
+        /* Precompute per-cycle branchless SPU selection vectors (4 cycles max) */
+        vector unsigned int k_fill[4];
+        vector unsigned int k_use_fill[4];
+        vector unsigned int k_preserve[4];
+        uint8_t k_any_pres[4];
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            uint32_t mc = (mask >> (c << 3)) & 0xFFu;
+            uint32_t col_c = vif->col[c];
+            uint32_t fv[4], uf[4], pr[4];
+            uint8_t anyp = 0u;
+            for (uint32_t l = 0u; l < 4u; ++l) {
+                uint32_t m = (mc >> (l << 1)) & 3u;
+                fv[l] = (m == 1u) ? vif->row[l] : col_c;
+                uf[l] = (m == 1u || m == 2u) ? 0xFFFFFFFFu : 0u;
+                pr[l] = (m == 3u) ? 0xFFFFFFFFu : 0u;
+                if (m == 3u) anyp = 1u;
+            }
+            k_fill[c]     = (vector unsigned int){ fv[0], fv[1], fv[2], fv[3] };
+            k_use_fill[c] = (vector unsigned int){ uf[0], uf[1], uf[2], uf[3] };
+            k_preserve[c] = (vector unsigned int){ pr[0], pr[1], pr[2], pr[3] };
+            k_any_pres[c] = anyp;
+        }
+
+        if (wl == 1u && !k_any_pres[0]) {
+            /* Hottest 3D path (WL=1, STMASK fills ROW/COL with zero write-masked lanes:
+             * every 3D position V3-32, normal V3-32/V3-16, and UV V2-32!) */
+            const vector unsigned int fill0 = k_fill[0];
+            const vector unsigned int sel0  = k_use_fill[0];
+            const uint32_t step = cl;
+            if (vl == 0u && vn == 2u) {
+                for (uint32_t i = 0u; i < num; ++i, p += 12u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v3_32(p), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            } else if (vl == 0u && vn == 1u) {
+                for (uint32_t i = 0u; i < num; ++i, p += 8u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v2_32(p), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            } else if (vl == 0u && vn == 3u) {
+                for (uint32_t i = 0u; i < num; ++i, p += 16u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v4_32(p), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            } else if (vl == 2u && vn == 3u) {
+                for (uint32_t i = 0u; i < num; ++i, p += 4u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v4_8(p, usn), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            } else if (vl == 1u && vn == 2u) {
+                for (uint32_t i = 0u; i < num; ++i, p += 6u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v3_16(p, usn), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            } else if (vl == 1u && vn == 1u) {
+                for (uint32_t i = 0u; i < num; ++i, p += 4u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v2_16(p, usn), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            } else { /* V4-16 */
+                for (uint32_t i = 0u; i < num; ++i, p += 8u) {
+                    *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = spu_sel(spu_ld_le_v4_16(p, usn), fill0, sel0);
+                    out_qw = (out_qw + step) & 0x3FFu;
+                }
+            }
+            vif->unpacks_executed++;
+            return payload_words;
+        }
+
+        /* General multi-cycle masked SPU SIMD loop (handles WL>1, streamed V4-32, write-masked lanes) */
+        const uint32_t step = (wl == 1u) ? cl : ((stride_skip == 0u) ? 1u : 0u);
+        uint32_t cyc = 0u;
+        for (uint32_t i = 0u; i < num; ++i) {
+            uint32_t cc = (cyc > 3u) ? 3u : cyc;
+            vector unsigned int v;
+            if (vl == 0u) {
+                if (vn == 3u)      { v = spu_ld_le_v4_32(p); p += 16u; }
+                else if (vn == 2u) { v = spu_ld_le_v3_32(p); p += 12u; }
+                else               { v = spu_ld_le_v2_32(p); p += 8u;  }
+            } else if (vl == 2u) {
+                v = spu_ld_le_v4_8(p, usn); p += 4u;
+            } else {
+                if (vn == 3u)      { v = spu_ld_le_v4_16(p, usn); p += 8u; }
+                else if (vn == 2u) { v = spu_ld_le_v3_16(p, usn); p += 6u; }
+                else               { v = spu_ld_le_v2_16(p, usn); p += 4u; }
+            }
+            v = spu_sel(v, k_fill[cc], k_use_fill[cc]);
+            if (k_any_pres[cc]) {
+                vector unsigned int oldv = *(const vector unsigned int *)vdata[out_qw & 0x3FFu].u;
+                v = spu_sel(v, oldv, k_preserve[cc]);
+            }
+            *(vector unsigned int *)vdata[out_qw & 0x3FFu].u = v;
+
+            if (wl > 0u) {
+                if (++cyc == wl) {
+                    cyc = 0u;
+                    out_qw = (out_qw + 1u + stride_skip) & 0x3FFu;
+                } else {
+                    out_qw = (out_qw + 1u) & 0x3FFu;
+                }
+            } else {
+                out_qw = (out_qw + 1u) & 0x3FFu;
+            }
+            (void)step;
+        }
+        vif->unpacks_executed++;
+        return payload_words;
+#else
         const uint32_t r0 = vif->row[0], r1 = vif->row[1], r2 = vif->row[2], r3 = vif->row[3];
         const uint32_t * const cols = vif->col;
-        const uint8_t *p = in_bytes;
         uint32_t cyc = 0u;
 
         for (uint32_t i = 0u; i < num; ++i) {
@@ -505,6 +743,13 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
                 v1 = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
                 v2 = 0u; v3 = 0u;
                 p += 4u;
+            } else if (vn == 2u) { /* V3-16 */
+                uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u), u2 = ps2_rd_le16(p + 4u);
+                v0 = usn ? (uint32_t)u0 : (uint32_t)(int32_t)(int16_t)u0;
+                v1 = usn ? (uint32_t)u1 : (uint32_t)(int32_t)(int16_t)u1;
+                v2 = usn ? (uint32_t)u2 : (uint32_t)(int32_t)(int16_t)u2;
+                v3 = 0u;
+                p += 6u;
             } else { /* V4-16 */
                 uint16_t u0 = ps2_rd_le16(p + 0u), u1 = ps2_rd_le16(p + 2u);
                 uint16_t u2 = ps2_rd_le16(p + 4u), u3 = ps2_rd_le16(p + 6u);
@@ -540,6 +785,7 @@ static uint32_t vif1_unpack_impl(ps2_vif1_t *vif, uint32_t vifcode,
         }
         vif->unpacks_executed++;
         return payload_words;
+#endif
     }
 
     g_prof_vif_slow_cnt++;

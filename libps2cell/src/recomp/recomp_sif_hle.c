@@ -625,15 +625,16 @@ static int hle_rpc_mcman(uint32_t sid, uint32_t fno, void *send_buf, int send_si
                 if (maxn >= sizeof(path)) maxn = sizeof(path) - 1u;
                 memcpy(path, in + 20, maxn);
                 path[maxn] = '\0';
-                if (mode != 0u) {
-                    res = 0; /* All entries already returned on mode=0 */
-                } else if (maxent > 0 && maxent <= 256 && mct_ea >= 0x00100000u) {
-                    sceMcTblGetDir *tbl = (sceMcTblGetDir *)calloc((size_t)maxent, sizeof(sceMcTblGetDir));
+
+                int alloc_ent = (maxent < 0) ? 1 : (maxent > 256 ? 256 : maxent);
+                if (alloc_ent > 0) {
+                    sceMcTblGetDir *tbl = (sceMcTblGetDir *)calloc((size_t)alloc_ent, sizeof(sceMcTblGetDir));
                     if (tbl) {
                         sceMcGetDir(port, slot, path, mode, maxent, tbl);
                         sceMcSync(0, NULL, &res);
-                        if (res > 0) {
-                            for (int i = 0; i < res && i < maxent; ++i) {
+                        int copy_cnt = (maxent < 0) ? ((res > 0) ? 1 : 0) : ((res < alloc_ent) ? res : alloc_ent);
+                        if (copy_cnt > 0 && mct_ea >= 0x00100000u && mct_ea < ps2cell_ee_ram_size() - 64u) {
+                            for (int i = 0; i < copy_cnt; ++i) {
                                 uint8_t ent[64];
                                 memset(ent, 0, sizeof(ent));
                                 ent[0] = tbl[i]._Create.Resv2; ent[1] = tbl[i]._Create.Sec;
@@ -655,13 +656,41 @@ static int hle_rpc_mcman(uint32_t sid, uint32_t fno, void *send_buf, int send_si
                         }
                         free(tbl);
                     }
+                } else {
+                    res = 0;
+                }
+                static uint32_t mc_dir_log = 0u;
+                if (mc_dir_log < 16u) {
+                    mc_dir_log++;
+                    ps2cell_log("ps2cell_sif_hle: MCMAN GetDir(p=%d s=%d mode=%u max=%d '%s') -> %d\n",
+                                port, slot, mode, maxent, path, res);
                 }
             }
             break;
 
-        case 0x7Cu: /* MCSERV SET_INFO */
+        case 0x7Cu: /* MCSERV SET_INFO (also sceMcRename when flags & 0x10!) */
         case 0x0Eu: /* XMCSERV SET_INFO */
             res = sceMcResSucceed;
+            if (in && send_size >= 24) {
+                int port        = (int)ps2_rd_le32(in + 0);
+                int slot        = (int)ps2_rd_le32(in + 4);
+                uint32_t valid  = ps2_rd_le32(in + 8);
+                uint32_t mct_ea = ps2_rd_le32(in + 16);
+                if ((valid & 0x10u) != 0u && mct_ea >= 0x00100000u && mct_ea < ps2cell_ee_ram_size() - 64u) {
+                    char old_path[256];
+                    char new_name[36];
+                    size_t maxn = (size_t)(send_size - 20);
+                    if (maxn >= sizeof(old_path)) maxn = sizeof(old_path) - 1u;
+                    memcpy(old_path, in + 20, maxn);
+                    old_path[maxn] = '\0';
+                    memset(new_name, 0, sizeof(new_name));
+                    ps2cell_recomp_mem_read(mem, mct_ea + 32u, new_name, 32u);
+                    new_name[32] = '\0';
+                    sceMcRename(port, slot, old_path, new_name);
+                    sceMcSync(0, NULL, &res);
+                    ps2cell_log("ps2cell_sif_hle: MCMAN Rename('%s' -> '%s') -> %d\n", old_path, new_name, res);
+                }
+            }
             break;
 
         case 0x79u: /* MCSERV DELETE */
@@ -889,7 +918,30 @@ void ps2cell_hle_sceSifCheckStatRpc(ps2_cpu_t *ctx, uint8_t *mem) {
 }
 
 void ps2cell_hle_sceSifGetOtherData(ps2_cpu_t *ctx, uint8_t *mem) {
-    (void)mem;
+    /* int sceSifGetOtherData(sceSifReceiveData *rd, void *src_iop, void *dst_ee, int size, int mode) */
+    uint32_t rd_ea   = (uint32_t)ctx->r[4];
+    uint32_t src_iop = (uint32_t)ctx->r[5];
+    uint32_t dst_ee  = (uint32_t)ctx->r[6];
+    int32_t  size    = (int32_t)ctx->r[7];
+    uint8_t *iop_ram = ps2cell_iop_ram_base();
+
+    if (iop_ram && dst_ee != 0u && size > 0 && size <= (int32_t)PS2_IOP_RAM_SIZE) {
+        uint32_t src_off = src_iop & (PS2_IOP_RAM_SIZE - 1u);
+        uint32_t copy_n  = (uint32_t)size;
+        if (src_off + copy_n > PS2_IOP_RAM_SIZE) {
+            copy_n = PS2_IOP_RAM_SIZE - src_off;
+        }
+        ps2cell_recomp_mem_write(mem, dst_ee, iop_ram + src_off, (size_t)copy_n);
+        static uint32_t s_god_log = 0u;
+        if (s_god_log < 4u) {
+            s_god_log++;
+            ps2cell_log("ps2cell_sif_hle: sceSifGetOtherData #%u iop=0x%08x -> ee=0x%08x (%u B)\n",
+                        s_god_log, src_iop, dst_ee, copy_n);
+        }
+    }
+    if (rd_ea != 0u) {
+        ps2_ee_wr32(mem, rd_ea + 0u, 0u); /* rpcd.paddr = 0 (transfer complete) */
+    }
     ctx->r[2] = 0ULL;
 }
 
