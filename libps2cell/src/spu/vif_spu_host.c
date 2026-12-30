@@ -405,11 +405,16 @@ uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) {
     return g_in_ring + ofs + 16u;
 }
 
-void ps2cell_vif_spu_commit_in(uint32_t bytes) {
+void ps2cell_vif_spu_commit_in_deferred(uint32_t bytes) {
     if (!g_spu_active || bytes == 0u) return;
     uint32_t rec_sz = g_pending_in_rec_sz ? g_pending_in_rec_sz : (16u + ((bytes + 15u) & ~15u));
     g_pending_in_rec_sz = 0u;
     g_local_in_head += rec_sz;
+}
+
+void ps2cell_vif_spu_flush_in(void) {
+    if (!g_spu_active) return;
+    if (g_sh->in_head == g_local_in_head) return;
     __asm__ volatile("lwsync" ::: "memory");
     g_sh->in_head = g_local_in_head;
     if (g_rsx_worker_active) {
@@ -419,7 +424,12 @@ void ps2cell_vif_spu_commit_in(uint32_t bytes) {
     }
 }
 
-void ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len) {
+void ps2cell_vif_spu_commit_in(uint32_t bytes) {
+    ps2cell_vif_spu_commit_in_deferred(bytes);
+    ps2cell_vif_spu_flush_in();
+}
+
+void ps2cell_vif_spu_push_rev_ref_deferred(uint32_t ee_off, uint32_t byte_len) {
     if (!g_spu_active || byte_len == 0u) return;
     uint32_t ofs = vif_spu_prepare_in_rec(16u);
     ps2_vif_in_hdr_t *h = (ps2_vif_in_hdr_t *)(g_in_ring + ofs);
@@ -428,16 +438,14 @@ void ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len) {
     h->param0 = ee_off;
     h->param1 = byte_len;
     g_local_in_head += 16u;
-    __asm__ volatile("lwsync" ::: "memory");
-    g_sh->in_head = g_local_in_head;
-    if (g_rsx_worker_active) {
-        rsx_worker_wake();
-    } else if ((g_sh->out_head - g_local_out_tail) >= (PS2_VIF_OUT_RING_BYTES >> 2)) {
-        ps2cell_vif_spu_drain_available();
-    }
 }
 
-void ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) {
+void ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len) {
+    ps2cell_vif_spu_push_rev_ref_deferred(ee_off, byte_len);
+    ps2cell_vif_spu_flush_in();
+}
+
+void ps2cell_vif_spu_push_words_deferred(const void *le_words, uint32_t word_count) {
     if (!g_spu_active || !le_words || word_count == 0u) return;
     const uint8_t *src = (const uint8_t *)le_words;
     uint32_t rem = word_count * 4u;
@@ -445,10 +453,15 @@ void ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) {
         uint32_t chunk = 0u;
         uint8_t *dst = ps2cell_vif_spu_reserve_in(rem, &chunk);
         memcpy(dst, src, chunk);
-        ps2cell_vif_spu_commit_in(chunk);
+        ps2cell_vif_spu_commit_in_deferred(chunk);
         src += chunk;
         rem -= chunk;
     }
+}
+
+void ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) {
+    ps2cell_vif_spu_push_words_deferred(le_words, word_count);
+    ps2cell_vif_spu_flush_in();
 }
 
 void ps2cell_vif_spu_sync(void) {
@@ -574,6 +587,10 @@ void     ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) {
 void     ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len) { (void)ee_off; (void)byte_len; }
 uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) { (void)bytes; if (out_contig) *out_contig = 0u; return NULL; }
 void     ps2cell_vif_spu_commit_in(uint32_t bytes) { (void)bytes; }
+void     ps2cell_vif_spu_commit_in_deferred(uint32_t bytes) { (void)bytes; }
+void     ps2cell_vif_spu_push_rev_ref_deferred(uint32_t ee_off, uint32_t byte_len) { (void)ee_off; (void)byte_len; }
+void     ps2cell_vif_spu_push_words_deferred(const void *le_words, uint32_t word_count) { (void)le_words; (void)word_count; }
+void     ps2cell_vif_spu_flush_in(void) {}
 void     ps2cell_vif_spu_drain_available(void) {}
 void     ps2cell_vif_spu_sync(void) {}
 void     ps2cell_vif_spu_sync_gs_state(const ps2_gs_t *gs) { (void)gs; }

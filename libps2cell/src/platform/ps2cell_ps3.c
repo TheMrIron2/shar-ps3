@@ -338,11 +338,18 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     return 32;
 }
 
-/* Fallback pad sampler called at frame flip when the guest didn't poll libpad (e.g. FMVs) */
+/* Fallback pad sampler called at frame flip ONLY when the guest has not polled libpad
+ * for >= 4 consecutive frames (e.g. early boot / unpolled screens), so it never steals
+ * an ioPadGetData sample from scePadRead during FMVs or gameplay! */
 void ps2cell_ps3_poll_overlay_pad(void) {
+    static uint32_t s_idle_frames = 0u;
     uint32_t cur_seq = g_pad_sampled_seq;
     if (cur_seq != g_pad_last_polled_seq) {
         g_pad_last_polled_seq = cur_seq;
+        s_idle_frames = 0u;
+        return;
+    }
+    if (++s_idle_frames < 4u) {
         return;
     }
     padData pd;

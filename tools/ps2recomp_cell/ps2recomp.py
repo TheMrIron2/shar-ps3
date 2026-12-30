@@ -487,6 +487,15 @@ def analyze_preserved_regs(elf: PS2Elf, start_pc: int, end_pc: int, labels: Set[
     if n_insns <= 0:
         return set(), set()
 
+    # Strip trailing 0x00000000 alignment NOPs after the last instruction/delay-slot
+    # (PS2 GCC pads functions to 8/16-byte boundaries, which otherwise hid ~7,700 functions!)
+    eff_end = end_pc
+    while eff_end > start_pc + 4 and elf.insn_at(eff_end - 4) == 0:
+        eff_end -= 4
+    if eff_end < end_pc and eff_end >= start_pc + 4 and is_control_flow(elf.insn_at(eff_end - 4)):
+        eff_end += 4
+    end_pc = eff_end
+
     # Check if any external tail-call (j / jr non-ra / fallthrough) exists; if so, bail safely
     jr_ra_pcs: List[int] = []
     sp_writes: List[Tuple[int, int]] = []  # (pc, imm_or_None)
@@ -506,8 +515,8 @@ def analyze_preserved_regs(elf: PS2Elf, start_pc: int, end_pc: int, labels: Set[
             tgt = (pc & 0xF0000000) | ((w & 0x03FFFFFF) << 2)
             if not (start_pc <= tgt < end_pc):
                 return set(), set()  # external tail call
-        # Track all writes to $sp (r29)
-        if op in (0x08, 0x09) and rs == 29 and rt == 29:
+        # Track all writes to $sp (r29) — both 32-bit ADDI/ADDIU and 64-bit DADDI/DADDIU
+        if op in (0x08, 0x09, 0x18, 0x19) and rs == 29 and rt == 29:
             sp_writes.append((pc, s16(w)))
         elif (op == 0x00 and rd == 29 and fn not in (0x08, 0x0C, 0x0D, 0x0F, 0x11, 0x13, 0x1A, 0x1B, 0x29)) or \
              (op in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19, 0x1A, 0x1B, 0x1E, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37) and rt == 29) or \
@@ -1420,6 +1429,7 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             "end_pc": end_pc,
             "sdk_hook": sdk_hooks[start_pc],
             "has_unknown": True,
+            "has_jalr": False,
             "direct_callees": set(),
             "r_used": [], "r_written": [], "r_entry_load": [], "r_killed": set(),
             "f_used": [], "f_written": [], "f_entry_load": [], "f_killed": set(),
@@ -1470,6 +1480,7 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
     body_lines: List[str] = []
     direct_callees: Set[int] = set()
     has_unknown = False
+    has_jalr = False
 
     pc = start_pc
     deferred_delay_labels: List[Tuple[int, str, int]] = []
@@ -1588,13 +1599,13 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             bb_ram_regs = {28, 29} if ram_sp_gp else set()
         elif op == 0x00 and fn == 0x09:  # JALR
             stats.indirect_calls += 1
-            has_unknown = True
+            has_jalr = True
             lines.append(f"    {{ uint32_t _tgt = {u32_expr(rs)};")
             if rd:
                 lines.append(f"      r[{rd}] = 0x{pc + 8:08x}ULL;")
             if delay_stmt:
                 lines.append(f"      {delay_stmt}")
-            lines.append("      FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RELOAD_FULL();")
+            lines.append("      FLUSH_JALR(); ps2cell_recomp_call(ctx, mem, _tgt); RELOAD_JALR();")
             lines.append("    }")
             bb_ram_regs = {28, 29} if ram_sp_gp else set()
         else:
@@ -1748,6 +1759,7 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
         "end_pc": end_pc,
         "sdk_hook": None,
         "has_unknown": has_unknown,
+        "has_jalr": has_jalr,
         "direct_callees": direct_callees,
         "r_used": r_used, "r_written": r_written, "r_entry_load": r_entry_load, "r_killed": r_killed,
         "f_used": f_used, "f_written": f_written, "f_entry_load": f_entry_load, "f_killed": f_killed,
@@ -1761,11 +1773,22 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
     }
 
 
+# Standard MIPS EABI callee-saved masks across indirect JALR calls (C++ vtable methods / callbacks):
+# Callee-saved: s0..s7 (r16..r23), gp (r28), sp (r29), fp (r30), and f20..f31.
+# Caller must still flush gp/sp if modified before JALR, but NEVER needs to flush/reload s0..s7/fp/f20..f31
+# or reload gp/sp after JALR — eliminating hundreds of thousands of 40-cycle Cell PPU LHS stalls!
+JALR_CALLEE_SAVED_R = (0xFF << 16) | (1 << 28) | (1 << 29) | (1 << 30)
+JALR_READ_R_MASK    = ALL_R_MASK & ~((0xFF << 16) | (1 << 30))
+JALR_WRITE_R_MASK   = ALL_R_MASK & ~JALR_CALLEE_SAVED_R
+JALR_READ_F_MASK    = 0x000FFFFF  # f0..f19
+JALR_WRITE_F_MASK   = 0x000FFFFF  # f0..f19
+
+
 def compute_interprocedural_summaries(irs: Dict[int, dict]) -> Tuple[Dict[int, Tuple[int, int, int]], Dict[int, Tuple[int, int, int]]]:
     """Sound whole-program fixed-point callee may_read / may_write bitmask summary.
     Statically proven prologue/epilogue stack-preserved registers (s0..s7, sp, fp, ra, f20..f31)
-    are subtracted from may_write even for functions with indirect calls, preventing
-    transitive ALL_R_MASK poisoning and eliminating 40-cycle Cell PPU LHS reload stalls!"""
+    and MIPS callee-saved JALR contracts prevent transitive ALL_R_MASK poisoning and eliminate
+    40-cycle Cell PPU LHS reload stalls!"""
     may_read: Dict[int, Tuple[int, int, int]] = {}
     may_write: Dict[int, Tuple[int, int, int]] = {}
     killed_masks: Dict[int, Tuple[int, int, int]] = {}
@@ -1779,6 +1802,18 @@ def compute_interprocedural_summaries(irs: Dict[int, dict]) -> Tuple[Dict[int, T
             may_read[st] = (ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
             may_write[st] = (ALL_R_MASK & ~pr_r, ALL_F_MASK & ~pr_f, ALL_M_MASK)
             killed_masks[st] = (0, 0, 0)
+        elif ir["has_jalr"]:
+            kr = _to_mask(ir["r_killed"])
+            kf = _to_mask(ir["f_killed"])
+            km = (1 if ir["facc_killed"] else 0) | (2 if ir["fpc_killed"] else 0)
+            rm = _to_mask(ir["r_entry_load"]) | (JALR_READ_R_MASK & ~kr)
+            fm = _to_mask(ir["f_entry_load"]) | (JALR_READ_F_MASK & ~kf)
+            may_read[st] = (rm, fm, ALL_M_MASK)
+
+            wm_r = (_to_mask(ir["r_written"]) | JALR_WRITE_R_MASK) & ~pr_r
+            wm_f = (_to_mask(ir["f_written"]) | JALR_WRITE_F_MASK) & ~pr_f
+            may_write[st] = (wm_r, wm_f, ALL_M_MASK)
+            killed_masks[st] = (kr, kf, km)
         else:
             rm = _to_mask(ir["r_entry_load"])
             fm = _to_mask(ir["f_entry_load"])
@@ -1951,6 +1986,9 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     if "FLUSH_FULL();" in body:
         int_flush_r |= ALL_R_MASK
         int_flush_f |= ALL_F_MASK
+    if "FLUSH_JALR();" in body:
+        int_flush_r |= JALR_READ_R_MASK
+        int_flush_f |= JALR_READ_F_MASK
     for m in _RE_DIRECT_CALL_SITE.finditer(body):
         tgt = int(m.group(1), 16)
         mr_r, mr_f, _ = may_read[tgt]
@@ -1975,8 +2013,10 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         ret_f_mask &= ~(1 << 0)
 
     flush_full = make_flush(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK, include_fast_args=True)
+    flush_jalr = make_flush(JALR_READ_R_MASK, JALR_READ_F_MASK, ALL_M_MASK, include_fast_args=True)
     flush_ret  = make_flush(ret_r_mask, ret_f_mask, ALL_M_MASK, include_fast_args=False)
     reload_full = make_reload(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
+    reload_jalr = make_reload(JALR_WRITE_R_MASK, JALR_WRITE_F_MASK, ALL_M_MASK)
 
     def subst_direct_call(m: re.Match) -> str:
         tgt = int(m.group(1), 16)
@@ -2021,6 +2061,10 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         body = body.replace("FLUSH_FULL();", flush_full)
     if "RELOAD_FULL();" in body:
         body = body.replace("RELOAD_FULL();", reload_full)
+    if "FLUSH_JALR();" in body:
+        body = body.replace("FLUSH_JALR();", flush_jalr)
+    if "RELOAD_JALR();" in body:
+        body = body.replace("RELOAD_JALR();", reload_jalr)
     if "FLUSH_CALL(" in body:
         body = _RE_FLUSH_CALL.sub(
             lambda m: make_flush(*may_read[int(m.group(1), 16)], include_fast_args=True), body
@@ -2073,8 +2117,8 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     # Eliminates all `bl ps2_ee_*_slow` calls from pure leaf functions, allowing GCC on
     # PowerPC64 to keep them as TRUE zero-stack-frame leaves (zero stdu, zero mflr/mtlr,
     # zero callee-saved spills) and shrinking hot code by ~4-6x!
-    if (not ir["has_unknown"] and not ir["direct_callees"] and
-            (ir["end_pc"] - st) <= 320 and
+    if (not ir["has_unknown"] and not ir["has_jalr"] and not ir["direct_callees"] and
+            (ir["end_pc"] - st) <= 640 and
             "ps2_ee_" in body and "ps2cell_recomp_" not in body):
         all_ee_count = body.count("ps2_ee_")
         matches = list(_RE_EE_MEM_ACCESS.finditer(body))

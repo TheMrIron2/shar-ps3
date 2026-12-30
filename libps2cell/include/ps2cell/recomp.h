@@ -305,56 +305,64 @@ static inline void ps2_rev_wrf32(uint8_t *top, uint32_t a, float v) {
 }
 
 /* Unified Tier 1B Guest Memory Accessors (1-compare fast path for 0x00000000-0x01FFFFFF!) */
+/* Single-instruction test covering BOTH cached (0x00xxxxxx) AND uncached (0x20xxxxxx)
+ * Main EE RAM mirrors (bit 29 allowed, bits 31,30,28..25 must be 0 — strictly excludes
+ * MMIO 0x10..0x12 and Scratchpad 0x70!). Eliminates out-of-line slow calls on 0x20xxxxxx! */
 static inline uint8_t ps2_ee_rd8(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd8(mem, a);
+        return ps2_rev_rd8(mem, ma);
 #else
-        return mem[a];
+        return mem[ma];
 #endif
     }
     return ps2_ee_rd8_slow(mem, a);
 }
 
 static inline uint16_t ps2_ee_rd16(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd16(mem, a);
+        return ps2_rev_rd16(mem, ma);
 #else
-        return ps2_raw_rd16_le(mem + a);
+        return ps2_raw_rd16_le(mem + ma);
 #endif
     }
     return ps2_ee_rd16_slow(mem, a);
 }
 
 static inline uint32_t ps2_ee_rd32(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd32(mem, a);
+        return ps2_rev_rd32(mem, ma);
 #else
-        return ps2_raw_rd32_le(mem + a);
+        return ps2_raw_rd32_le(mem + ma);
 #endif
     }
     return ps2_ee_rd32_slow(mem, a);
 }
 
 static inline uint64_t ps2_ee_rd64(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rd64(mem, a);
+        return ps2_rev_rd64(mem, ma);
 #else
-        return ps2_raw_rd64_le(mem + a);
+        return ps2_raw_rd64_le(mem + ma);
 #endif
     }
     return ps2_ee_rd64_slow(mem, a);
 }
 
 static inline float ps2_ee_rdf32(const uint8_t *mem, uint32_t a) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        return ps2_rev_rdf32(mem, a);
+        return ps2_rev_rdf32(mem, ma);
 #else
-        uint32_t bits = ps2_raw_rd32_le(mem + a);
+        uint32_t bits = ps2_raw_rd32_le(mem + ma);
         float f;
         memcpy(&f, &bits, 4);
         return f;
@@ -364,11 +372,12 @@ static inline float ps2_ee_rdf32(const uint8_t *mem, uint32_t a) {
 }
 
 static inline void ps2_ee_wr8(uint8_t *mem, uint32_t a, uint8_t v) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr8(mem, a, v);
+        ps2_rev_wr8(mem, ma, v);
 #else
-        mem[a] = v;
+        mem[ma] = v;
 #endif
         return;
     }
@@ -376,11 +385,12 @@ static inline void ps2_ee_wr8(uint8_t *mem, uint32_t a, uint8_t v) {
 }
 
 static inline void ps2_ee_wr16(uint8_t *mem, uint32_t a, uint16_t v) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr16(mem, a, v);
+        ps2_rev_wr16(mem, ma, v);
 #else
-        ps2_raw_wr16_le(mem + a, v);
+        ps2_raw_wr16_le(mem + ma, v);
 #endif
         return;
     }
@@ -388,11 +398,12 @@ static inline void ps2_ee_wr16(uint8_t *mem, uint32_t a, uint16_t v) {
 }
 
 static inline void ps2_ee_wr32(uint8_t *mem, uint32_t a, uint32_t v) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr32(mem, a, v);
+        ps2_rev_wr32(mem, ma, v);
 #else
-        ps2_raw_wr32_le(mem + a, v);
+        ps2_raw_wr32_le(mem + ma, v);
 #endif
         return;
     }
@@ -400,11 +411,12 @@ static inline void ps2_ee_wr32(uint8_t *mem, uint32_t a, uint32_t v) {
 }
 
 static inline void ps2_ee_wr64(uint8_t *mem, uint32_t a, uint64_t v) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr64(mem, a, v);
+        ps2_rev_wr64(mem, ma, v);
 #else
-        ps2_raw_wr64_le(mem + a, v);
+        ps2_raw_wr64_le(mem + ma, v);
 #endif
         return;
     }
@@ -412,13 +424,14 @@ static inline void ps2_ee_wr64(uint8_t *mem, uint32_t a, uint64_t v) {
 }
 
 static inline void ps2_ee_wrf32(uint8_t *mem, uint32_t a, float v) {
-    if (__builtin_expect(a < 0x02000000u, 1)) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = a & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wrf32(mem, a, v);
+        ps2_rev_wrf32(mem, ma, v);
 #else
         uint32_t bits;
         memcpy(&bits, &v, 4);
-        ps2_raw_wr32_le(mem + a, bits);
+        ps2_raw_wr32_le(mem + ma, bits);
 #endif
         return;
     }
@@ -427,13 +440,14 @@ static inline void ps2_ee_wrf32(uint8_t *mem, uint32_t a, float v) {
 
 static inline void ps2_ee_rd128(const uint8_t *mem, uint32_t a, uint64_t *lo, uint64_t *hi) {
     uint32_t qa = a & ~15u;
-    if (__builtin_expect(qa < 0x02000000u, 1)) {
+    if (__builtin_expect((qa & 0xDE000000u) == 0u, 1)) {
+        uint32_t ma = qa & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        *lo = ps2_rev_rd64(mem, qa);
-        *hi = ps2_rev_rd64(mem, qa + 8u);
+        *lo = ps2_rev_rd64(mem, ma);
+        *hi = ps2_rev_rd64(mem, ma + 8u);
 #else
-        *lo = ps2_raw_rd64_le(mem + qa);
-        *hi = ps2_raw_rd64_le(mem + qa + 8u);
+        *lo = ps2_raw_rd64_le(mem + ma);
+        *hi = ps2_raw_rd64_le(mem + ma + 8u);
 #endif
         return;
     }
@@ -442,13 +456,15 @@ static inline void ps2_ee_rd128(const uint8_t *mem, uint32_t a, uint64_t *lo, ui
 
 static inline void ps2_ee_wr128(uint8_t *mem, uint32_t a, uint64_t lo, uint64_t hi) {
     uint32_t qa = a & ~15u;
-    if (__builtin_expect(qa < 0x02000000u, 1)) {
+    /* Handle cached (0x00), uncached (0x20), AND UCAB (0x30) MFIFO/DMA quadword writes inline! */
+    if (__builtin_expect(((qa & 0xFE000000u) == 0u) || ((qa & 0xEE000000u) == 0x20000000u), 1)) {
+        uint32_t ma = qa & PS2_EE_RAM_MASK;
 #if PS2CELL_RECOMP_REV_MEM
-        ps2_rev_wr64(mem, qa, lo);
-        ps2_rev_wr64(mem, qa + 8u, hi);
+        ps2_rev_wr64(mem, ma, lo);
+        ps2_rev_wr64(mem, ma + 8u, hi);
 #else
-        ps2_raw_wr64_le(mem + qa, lo);
-        ps2_raw_wr64_le(mem + qa + 8u, hi);
+        ps2_raw_wr64_le(mem + ma, lo);
+        ps2_raw_wr64_le(mem + ma + 8u, hi);
 #endif
         return;
     }
