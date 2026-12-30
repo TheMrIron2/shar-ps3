@@ -13,6 +13,7 @@
 | **[SHAR_PORT_PLAN.md](./SHAR_PORT_PLAN.md)** | Concrete engineering plan for *The Simpsons: Hit & Run* (`SLUS_206.24`): forensic findings from all 1,256 source files and the retail PS2 ISO, C++98/LP64/big-endian modernization checklist, Two-Stage rendering (Tier 1 universal proof → Tier 2 native PDDI-RSX fast-path), 60 FPS & 1080p showcase enhancements, memory map, and 16.67 ms frame budget. |
 | **[STATIC_RECOMP_FEASIBILITY.md](./STATIC_RECOMP_FEASIBILITY.md)** | Independent desk study + measured real-PS3 Cell PPU hardware benchmarks (`6.81×` byte-reversed EE RAM speedup) assessing `libps2cell` as a backend for PS2 static recompilation on PS3. |
 | **[PSL1GHT.md](./PSL1GHT.md)** | Hardening log and upstream patch tracker (`upstream/psl1ght/`, `upstream/ps3toolchain/`) documenting real-PS3 RSX/Cell/GCC/PSL1GHT bugs, header traps, and hardware proofs. |
+| **[optimisations.md](./optimisations.md)** | Low-level Cell PPE/SPE/RSX optimisation catalogue covering every memory, recompiler, SMT/SPE, VU0/VU1 AOT, DMAC/VIF1/XGKICK, RSX, and IPU optimisation with measured real-PS3 speedups. |
 | **[TOOLCHAIN_AND_VERIFICATION.md](./TOOLCHAIN_AND_VERIFICATION.md)** | Dockerized open-source PSL1GHT/GCC 13.2.0 toolchain, critical upstream PSL1GHT/ps3dev bug fixes inherited from `fzgx-ps3`, host-first deterministic QEMU/software-RSX/VU1/SPU2 verification suite, PGO workflow, real-PS3 telemetry/profiling, risk register, and phased P0–P9 roadmap. |
 
 ---
