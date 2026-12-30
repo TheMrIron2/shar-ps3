@@ -143,9 +143,71 @@ static void guest_alarm_trampoline(int aid, uint16_t time_ticks, void *arg) {
     isr_unlock();
 }
 
-ps2_recomp_fn_t *g_ps2_recomp_table = NULL;
-uint32_t         g_ps2_recomp_base  = 0;
-uint32_t         g_ps2_recomp_slots = 0;
+ps2_recomp_fast_fn_t *g_ps2_recomp_table = NULL;
+uint32_t              g_ps2_recomp_base  = 0;
+uint32_t              g_ps2_recomp_slots = 0;
+
+/* Legacy (ctx, mem) hook/fn trampolines (supports up to 64 registered legacy hooks) */
+#define MAX_LEGACY_HOOKS 64
+static ps2_recomp_fn_t g_legacy_hooks[MAX_LEGACY_HOOKS];
+static uint32_t        g_legacy_hook_pcs[MAX_LEGACY_HOOKS];
+static uint32_t        g_legacy_hook_cnt = 0u;
+
+#define DEFINE_LEGACY_TRAMP(N) \
+    static uint64_t legacy_hook_tramp_##N(ps2_cpu_t *ctx, uint8_t *mem, \
+                                          uint64_t a0, uint64_t a1, uint64_t a2, \
+                                          uint64_t a3, uint64_t sp) { \
+        ctx->r[4] = a0; ctx->r[5] = a1; ctx->r[6] = a2; ctx->r[7] = a3; ctx->r[29] = sp; \
+        if (g_legacy_hooks[N]) g_legacy_hooks[N](ctx, mem); \
+        return ctx->r[2]; \
+    }
+
+#define DEFINE_LEGACY_TRAMP_8(a,b,c,d,e,f,g,h) \
+    DEFINE_LEGACY_TRAMP(a) DEFINE_LEGACY_TRAMP(b) DEFINE_LEGACY_TRAMP(c) DEFINE_LEGACY_TRAMP(d) \
+    DEFINE_LEGACY_TRAMP(e) DEFINE_LEGACY_TRAMP(f) DEFINE_LEGACY_TRAMP(g) DEFINE_LEGACY_TRAMP(h)
+
+DEFINE_LEGACY_TRAMP_8(0,1,2,3,4,5,6,7)
+DEFINE_LEGACY_TRAMP_8(8,9,10,11,12,13,14,15)
+DEFINE_LEGACY_TRAMP_8(16,17,18,19,20,21,22,23)
+DEFINE_LEGACY_TRAMP_8(24,25,26,27,28,29,30,31)
+DEFINE_LEGACY_TRAMP_8(32,33,34,35,36,37,38,39)
+DEFINE_LEGACY_TRAMP_8(40,41,42,43,44,45,46,47)
+DEFINE_LEGACY_TRAMP_8(48,49,50,51,52,53,54,55)
+DEFINE_LEGACY_TRAMP_8(56,57,58,59,60,61,62,63)
+
+static ps2_recomp_fast_fn_t const g_legacy_tramps[MAX_LEGACY_HOOKS] = {
+    legacy_hook_tramp_0,  legacy_hook_tramp_1,  legacy_hook_tramp_2,  legacy_hook_tramp_3,
+    legacy_hook_tramp_4,  legacy_hook_tramp_5,  legacy_hook_tramp_6,  legacy_hook_tramp_7,
+    legacy_hook_tramp_8,  legacy_hook_tramp_9,  legacy_hook_tramp_10, legacy_hook_tramp_11,
+    legacy_hook_tramp_12, legacy_hook_tramp_13, legacy_hook_tramp_14, legacy_hook_tramp_15,
+    legacy_hook_tramp_16, legacy_hook_tramp_17, legacy_hook_tramp_18, legacy_hook_tramp_19,
+    legacy_hook_tramp_20, legacy_hook_tramp_21, legacy_hook_tramp_22, legacy_hook_tramp_23,
+    legacy_hook_tramp_24, legacy_hook_tramp_25, legacy_hook_tramp_26, legacy_hook_tramp_27,
+    legacy_hook_tramp_28, legacy_hook_tramp_29, legacy_hook_tramp_30, legacy_hook_tramp_31,
+    legacy_hook_tramp_32, legacy_hook_tramp_33, legacy_hook_tramp_34, legacy_hook_tramp_35,
+    legacy_hook_tramp_36, legacy_hook_tramp_37, legacy_hook_tramp_38, legacy_hook_tramp_39,
+    legacy_hook_tramp_40, legacy_hook_tramp_41, legacy_hook_tramp_42, legacy_hook_tramp_43,
+    legacy_hook_tramp_44, legacy_hook_tramp_45, legacy_hook_tramp_46, legacy_hook_tramp_47,
+    legacy_hook_tramp_48, legacy_hook_tramp_49, legacy_hook_tramp_50, legacy_hook_tramp_51,
+    legacy_hook_tramp_52, legacy_hook_tramp_53, legacy_hook_tramp_54, legacy_hook_tramp_55,
+    legacy_hook_tramp_56, legacy_hook_tramp_57, legacy_hook_tramp_58, legacy_hook_tramp_59,
+    legacy_hook_tramp_60, legacy_hook_tramp_61, legacy_hook_tramp_62, legacy_hook_tramp_63
+};
+
+static ps2_recomp_fast_fn_t alloc_legacy_tramp(uint32_t guest_pc, ps2_recomp_fn_t fn) {
+    if (!fn) return NULL;
+    for (uint32_t i = 0u; i < g_legacy_hook_cnt; ++i) {
+        if (g_legacy_hook_pcs[i] == guest_pc) {
+            g_legacy_hooks[i] = fn;
+            return g_legacy_tramps[i];
+        }
+    }
+    if (g_legacy_hook_cnt >= MAX_LEGACY_HOOKS) return NULL;
+    uint32_t s = g_legacy_hook_cnt++;
+    g_legacy_hook_pcs[s] = guest_pc;
+    g_legacy_hooks[s]    = fn;
+    return g_legacy_tramps[s];
+}
 
 /* Track which slots have an installed native hook so bulk registration won't clobber them. */
 static uint8_t  *g_hook_flags = NULL;
@@ -157,7 +219,7 @@ int ps2cell_recomp_init(uint32_t text_base, uint32_t text_size) {
     if (text_size == 0u || (text_base & 3u) != 0u) return -1;
 
     uint32_t slots = (text_size + 3u) >> 2;
-    g_ps2_recomp_table = (ps2_recomp_fn_t *)calloc(slots, sizeof(ps2_recomp_fn_t));
+    g_ps2_recomp_table = (ps2_recomp_fast_fn_t *)calloc(slots, sizeof(ps2_recomp_fast_fn_t));
     g_hook_flags       = (uint8_t *)calloc(slots, sizeof(uint8_t));
     if (!g_ps2_recomp_table || !g_hook_flags) {
         ps2cell_recomp_shutdown();
@@ -165,6 +227,9 @@ int ps2cell_recomp_init(uint32_t text_base, uint32_t text_size) {
     }
     g_ps2_recomp_base  = text_base;
     g_ps2_recomp_slots = slots;
+    g_legacy_hook_cnt  = 0u;
+    memset(g_legacy_hooks, 0, sizeof(g_legacy_hooks));
+    memset(g_legacy_hook_pcs, 0, sizeof(g_legacy_hook_pcs));
     memset(g_sif_regs, 0, sizeof(g_sif_regs));
     memset(g_guest_threads, 0, sizeof(g_guest_threads));
     memset(g_guest_intcs, 0, sizeof(g_guest_intcs));
@@ -589,7 +654,7 @@ int ps2cell_recomp_load_elf(const void *elf_bytes, size_t elf_size,
     return 0;
 }
 
-int ps2cell_recomp_register_fn(uint32_t guest_pc, ps2_recomp_fn_t fn) {
+int ps2cell_recomp_register_fast_fn(uint32_t guest_pc, ps2_recomp_fast_fn_t fn) {
     if (!g_ps2_recomp_table || (guest_pc & 3u) != 0u) return -1;
     uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
     if (idx >= g_ps2_recomp_slots) return -1;
@@ -599,11 +664,21 @@ int ps2cell_recomp_register_fn(uint32_t guest_pc, ps2_recomp_fn_t fn) {
     return 0;
 }
 
+int ps2cell_recomp_register_fn(uint32_t guest_pc, ps2_recomp_fn_t fn) {
+    if (!g_ps2_recomp_table || (guest_pc & 3u) != 0u) return -1;
+    uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
+    if (idx >= g_ps2_recomp_slots) return -1;
+    if (!g_hook_flags[idx]) {
+        g_ps2_recomp_table[idx] = alloc_legacy_tramp(guest_pc, fn);
+    }
+    return 0;
+}
+
 int ps2cell_recomp_register_hook(uint32_t guest_pc, ps2_recomp_fn_t hook) {
     if (!g_ps2_recomp_table || (guest_pc & 3u) != 0u) return -1;
     uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
     if (idx >= g_ps2_recomp_slots) return -1;
-    g_ps2_recomp_table[idx] = hook;
+    g_ps2_recomp_table[idx] = alloc_legacy_tramp(guest_pc, hook);
     g_hook_flags[idx]       = (hook != NULL) ? 1u : 0u;
     return 0;
 }
@@ -615,14 +690,21 @@ void ps2cell_recomp_register_table(const ps2_recomp_entry_t *entries, size_t cou
     }
 }
 
+void ps2cell_recomp_register_fast_table(const ps2_recomp_fast_entry_t *entries, size_t count) {
+    if (!entries) return;
+    for (size_t i = 0; i < count; ++i) {
+        ps2cell_recomp_register_fast_fn(entries[i].pc, entries[i].fn);
+    }
+}
+
 void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
     (void)mem;
     if (guest_pc == 0u) {
         static uint32_t zero_call_log = 0u;
         if (zero_call_log < 8u) {
             zero_call_log++;
-            ps2cell_log("ps2cell_recomp: ZERO indirect call #%u tid=%d ra=0x%08x r4=0x%08x r16=0x%08x r17=0x%08x r18=0x%08x sp=0x%08x\n",
-                        zero_call_log, GetThreadId(), (uint32_t)ctx->r[31], (uint32_t)ctx->r[4],
+            ps2cell_log("ps2cell_recomp: ZERO indirect call #%u tid=%d prof_pc=0x%08x ra=0x%08x r4=0x%08x r16=0x%08x r17=0x%08x r18=0x%08x sp=0x%08x\n",
+                        zero_call_log, GetThreadId(), ctx->prof_pc, (uint32_t)ctx->r[31], (uint32_t)ctx->r[4],
                         (uint32_t)ctx->r[16], (uint32_t)ctx->r[17], (uint32_t)ctx->r[18], (uint32_t)ctx->r[29]);
         }
         ctx->halt = 1u;

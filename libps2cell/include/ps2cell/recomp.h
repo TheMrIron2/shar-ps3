@@ -95,8 +95,14 @@ typedef struct ps2_cpu {
     uint32_t     prof_pc __attribute__((aligned(128)));
 } __attribute__((aligned(128))) ps2_cpu_t;
 
-/* Recompiled guest function / native hook signature. */
+/* Recompiled guest function / native hook signatures.
+ * Legacy hooks use (ctx, mem); fast-indirect functions receive (a0..a3, sp) in PPC64
+ * hardware registers r5..r9 and return v0 (r2) in r3, eliminating 5x 40-cycle Cell PPU
+ * Load-Hit-Store stalls across ctx->r[] on every virtual JALR call! */
 typedef void (*ps2_recomp_fn_t)(ps2_cpu_t *ctx, uint8_t *mem);
+typedef uint64_t (*ps2_recomp_fast_fn_t)(ps2_cpu_t *ctx, uint8_t *mem,
+                                         uint64_t a0, uint64_t a1,
+                                         uint64_t a2, uint64_t a3, uint64_t sp);
 
 /* ---------------- Tier 1B Runtime Lifecycle & Dispatch ---------------- */
 
@@ -113,6 +119,7 @@ int  ps2cell_recomp_load_elf(const void *elf_bytes, size_t elf_size,
 
 /* Register a recompiled function (does not overwrite an installed native hook). */
 int  ps2cell_recomp_register_fn(uint32_t guest_pc, ps2_recomp_fn_t fn);
+int  ps2cell_recomp_register_fast_fn(uint32_t guest_pc, ps2_recomp_fast_fn_t fn);
 
 /* Register a native C hook at guest_pc (overrides any recompiled function at that PC). */
 int  ps2cell_recomp_register_hook(uint32_t guest_pc, ps2_recomp_fn_t hook);
@@ -123,29 +130,44 @@ typedef struct ps2_recomp_entry {
     ps2_recomp_fn_t fn;
 } ps2_recomp_entry_t;
 
+typedef struct ps2_recomp_fast_entry {
+    uint32_t             pc;
+    ps2_recomp_fast_fn_t fn;
+} ps2_recomp_fast_entry_t;
+
 void ps2cell_recomp_register_table(const ps2_recomp_entry_t *entries, size_t count);
+void ps2cell_recomp_register_fast_table(const ps2_recomp_fast_entry_t *entries, size_t count);
 
 /* Fast direct-indexed dispatch table globals (for inline indirect calls). */
-extern ps2_recomp_fn_t *g_ps2_recomp_table;
-extern uint32_t         g_ps2_recomp_base;
-extern uint32_t         g_ps2_recomp_slots;
+extern ps2_recomp_fast_fn_t *g_ps2_recomp_table;
+extern uint32_t              g_ps2_recomp_base;
+extern uint32_t              g_ps2_recomp_slots;
 
 /* Out-of-line slow fallback when indirect target is outside table or unregistered. */
 void ps2cell_recomp_call_slow(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) __attribute__((cold));
 
-static inline void ps2cell_recomp_call(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
+static inline uint64_t ps2cell_recomp_call_fast(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc,
+                                                uint64_t a0, uint64_t a1, uint64_t a2,
+                                                uint64_t a3, uint64_t sp) {
 #ifdef PS2CELL_RECOMP_TRACE
     ctx->indirect_calls++;
 #endif
     uint32_t idx = (guest_pc - g_ps2_recomp_base) >> 2;
     if (__builtin_expect(idx < g_ps2_recomp_slots && ((guest_pc & 3u) == 0u), 1)) {
-        ps2_recomp_fn_t fn = g_ps2_recomp_table[idx];
+        ps2_recomp_fast_fn_t fn = g_ps2_recomp_table[idx];
         if (__builtin_expect(fn != NULL, 1)) {
-            fn(ctx, mem);
-            return;
+            return fn(ctx, mem, a0, a1, a2, a3, sp);
         }
     }
+    ctx->r[4] = a0; ctx->r[5] = a1; ctx->r[6] = a2; ctx->r[7] = a3; ctx->r[29] = sp;
     ps2cell_recomp_call_slow(ctx, mem, guest_pc);
+    return ctx->r[2];
+}
+
+static inline void ps2cell_recomp_call(ps2_cpu_t *ctx, uint8_t *mem, uint32_t guest_pc) {
+    ctx->r[2] = ps2cell_recomp_call_fast(ctx, mem, guest_pc,
+                                         ctx->r[4], ctx->r[5], ctx->r[6],
+                                         ctx->r[7], ctx->r[29]);
 }
 
 /* ---------------- EE BIOS Syscall, VU0 Micro-Mode, DI/EI & Hardware MMIO ---------------- */
