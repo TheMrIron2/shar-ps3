@@ -348,6 +348,14 @@ $(HOST_DIR)/libps2cell/src/gfx/gif_gs.o: libps2cell/src/gfx/gif_gs.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(HOST_CC) -mcpu=970 $(HOST_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
 
+$(PS3_DIR)/libps2cell/src/gfx/vu1_exec.o: libps2cell/src/gfx/vu1_exec.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(PPU_CC) $(PPU_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
+
+$(HOST_DIR)/libps2cell/src/gfx/vu1_exec.o: libps2cell/src/gfx/vu1_exec.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -mcpu=970 $(HOST_CFLAGS) -maltivec -mabi=altivec -c $< -o $@
+
 $(PS3_DIR)/%.o: %.c $(LIB_HDRS)
 	@mkdir -p $(dir $@)
 	$(PPU_CC) $(PPU_CFLAGS) -c $< -o $@

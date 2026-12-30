@@ -22,6 +22,13 @@
 #if !defined(__SPU__)
 #include <stdio.h>
 #endif
+#if defined(__ALTIVEC__) && !defined(__SPU__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#define bool _Bool
+#endif
 #if !defined(PS2CELL_PS3) && !defined(__SPU__)
 #include <stdlib.h>
 #endif
@@ -542,6 +549,226 @@ int ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
     }
     return ps2_vu1_run_interp(vu, start_pc, max_cycles);
 }
+
+#if !defined(__SPU__) && !defined(PS2_VU1_SPU_AOT_ONLY)
+/* Clean-room, game-agnostic VU0 microprogram fast-path analyzer & VMX128 executor.
+ * Detects straight-line 1..4-row MULAbc/MADDAbc/MADDbc matrix/vector transforms on any
+ * VF registers and executes them directly on the caller's ctx->vf[] using Cell Altivec
+ * VMX128 (zero 1 KB register copy, zero interpreter overhead). For all other VU0 micro-
+ * programs (e.g. RTZ trig routines), computes the exact bitmask of touched VF registers
+ * so the caller only syncs live registers instead of all 32x16 = 512 bytes each way. */
+typedef struct {
+    ps2_vu1_t *vu;
+    uint64_t   code_hash;
+    uint16_t   start_pc;
+    uint8_t    valid;
+    uint8_t    kind;     /* 0 = masked interp fallback, 1 = direct VMX128 mat(N x 4) */
+    uint8_t    num_rows; /* 1..4 */
+    uint8_t    row_dst[4];
+    uint8_t    row_a[4];
+    uint8_t    mat_b[4];
+    uint32_t   vf_rd_mask;
+    uint32_t   vf_wr_mask;
+    uint32_t   insn_count;
+} vu0_fast_entry_t;
+
+#define VU0_FAST_CACHE_SZ 16u
+static vu0_fast_entry_t g_vu0_fast_cache[VU0_FAST_CACHE_SZ];
+static uint32_t         g_vu0_fast_next = 0u;
+
+static void vu0_analyze_entry(ps2_vu1_t *vu0, uint16_t start_pc, vu0_fast_entry_t *e) {
+    memset(e, 0, sizeof(*e));
+    e->vu        = vu0;
+    e->code_hash = vu0->code_hash;
+    e->start_pc  = start_pc;
+    e->valid     = 1u;
+    e->kind      = 0u;
+    e->vf_rd_mask = 0xFFFFFFFFu;
+    e->vf_wr_mask = 0xFFFFFFFEu;
+
+    /* Scan straight-line sequence [start_pc .. E-bit + 1 delay slot] (max 64 insns) */
+    ps2_vu1_dec_t seq[64];
+    uint32_t seq_n = 0u;
+    uint32_t raw_n = 0u;
+    int saw_end = 0;
+    int has_branch_or_complex = 0;
+    uint32_t rd_m = 0u, wr_m = 0u;
+
+    for (uint32_t step = 0u; step < 64u; ++step) {
+        uint16_t pc = (uint16_t)((start_pc + step) & 0x1FFu);
+        const ps2_vu1_dec_t *d = &vu0->dec[pc];
+        raw_n++;
+
+        /* Track VF read/write masks conservatively for straight-line code */
+        if (d->up_op != UP_NOP) {
+            rd_m |= (1u << d->up_fs) | (1u << d->up_ft);
+            if (d->flags & VU_FLG_UP_VF) {
+                wr_m |= (1u << d->up_fd);
+            }
+        }
+        if (d->lo_op != LO_NOP) {
+            if (d->lo_op >= LO_B && d->lo_op <= LO_IBGEZ) {
+                has_branch_or_complex = 1;
+            } else {
+                rd_m |= (1u << d->lo_fs) | (1u << d->lo_ft);
+                wr_m |= (1u << d->lo_fs) | (1u << d->lo_ft);
+            }
+            has_branch_or_complex = 1;
+        }
+        if (d->flags & VU_FLG_I) {
+            has_branch_or_complex = 1;
+        }
+        if (d->up_op != UP_NOP && seq_n < 64u) {
+            seq[seq_n++] = *d;
+        }
+        if (saw_end) {
+            break;
+        }
+        if (d->flags & VU_FLG_E) {
+            saw_end = 1;
+        }
+    }
+
+    e->insn_count = raw_n;
+    if (saw_end && !has_branch_or_complex) {
+        e->vf_rd_mask = rd_m | 1u;          /* Always include VF00 */
+        e->vf_wr_mask = wr_m & 0xFFFFFFFEu; /* Never overwrite VF00 */
+    }
+
+    /* Check for pure straight-line 1..4-row matrix/vector multiply:
+     * Each row is 4 full-xyzw ops: MULAx(b0, a_r) + MADDy(b1, a_r) + MADDz(b2, a_r) + MADDw(b3, a_r) -> d_r */
+    if (!saw_end || has_branch_or_complex || seq_n == 0u || (seq_n & 3u) != 0u || seq_n > 16u) {
+        return;
+    }
+    uint32_t nrows = seq_n >> 2;
+    uint8_t b0 = seq[0].up_fs, b1 = seq[1].up_fs, b2 = seq[2].up_fs, b3 = seq[3].up_fs;
+    uint8_t r_a[4] = {0}, r_d[4] = {0};
+
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        const ps2_vu1_dec_t *o0 = &seq[r * 4u + 0u];
+        const ps2_vu1_dec_t *o1 = &seq[r * 4u + 1u];
+        const ps2_vu1_dec_t *o2 = &seq[r * 4u + 2u];
+        const ps2_vu1_dec_t *o3 = &seq[r * 4u + 3u];
+        if (o0->up_op != UP_MULAbc  || o0->up_dest != 0xFu || o0->up_bc != 0u || o0->up_fs != b0) return;
+        if (o1->up_op != UP_MADDAbc || o1->up_dest != 0xFu || o1->up_bc != 1u || o1->up_fs != b1) return;
+        if (o2->up_op != UP_MADDAbc || o2->up_dest != 0xFu || o2->up_bc != 2u || o2->up_fs != b2) return;
+        if (o3->up_op != UP_MADDbc  || o3->up_dest != 0xFu || o3->up_bc != 3u || o3->up_fs != b3) return;
+        uint8_t a = o0->up_ft;
+        if (o1->up_ft != a || o2->up_ft != a || o3->up_ft != a) return;
+        if (o3->up_fd == 0u) return;
+        r_a[r] = a;
+        r_d[r] = o3->up_fd;
+    }
+
+    /* Ensure no earlier row write aliases a later row's input (a_j) or shared matrix b_k */
+    for (uint32_t i = 0u; i < nrows; ++i) {
+        if (r_d[i] == b0 || r_d[i] == b1 || r_d[i] == b2 || r_d[i] == b3) return;
+        for (uint32_t j = i + 1u; j < nrows; ++j) {
+            if (r_d[i] == r_a[j]) return;
+        }
+    }
+
+    e->kind     = 1u;
+    e->num_rows = (uint8_t)nrows;
+    e->mat_b[0] = b0; e->mat_b[1] = b1; e->mat_b[2] = b2; e->mat_b[3] = b3;
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        e->row_a[r]   = r_a[r];
+        e->row_dst[r] = r_d[r];
+    }
+    ps2cell_log("ps2_vu0: fast-path start_pc=0x%03x -> VMX128 mat%ux4 (b=vf%u..%u, insns=%u)\n",
+                (unsigned)start_pc, (unsigned)nrows, (unsigned)b0, (unsigned)b3, (unsigned)raw_n);
+}
+
+int ps2_vu0_callms_fast(ps2_vu1_t *vu0, uint16_t start_pc, void *ctx_vf_raw,
+                        float ctx_acc[4], uint32_t *out_rd_mask, uint32_t *out_wr_mask) {
+    if (!vu0 || !ctx_vf_raw) return 0;
+    if (vu0->code_dirty) {
+        vu0->has_fs_read = 0u;
+        for (uint32_t k = 0; k < 512u; ++k) {
+            vu_decode_one(vu0, k);
+        }
+        vu0->code_dirty  = 0u;
+        vu0->aot_checked = 0u;
+        vu0->aot_fn      = NULL;
+        vu0->code_hash   = ps2_vu1_hash_code(vu0->code);
+    } else if (vu0->code_hash == 0ULL) {
+        vu0->code_hash = ps2_vu1_hash_code(vu0->code);
+    }
+
+    uint16_t pc = (uint16_t)(start_pc & 0x1FFu);
+    vu0_fast_entry_t *e = NULL;
+    for (uint32_t i = 0u; i < VU0_FAST_CACHE_SZ; ++i) {
+        if (g_vu0_fast_cache[i].valid && g_vu0_fast_cache[i].vu == vu0 &&
+            g_vu0_fast_cache[i].start_pc == pc && g_vu0_fast_cache[i].code_hash == vu0->code_hash) {
+            e = &g_vu0_fast_cache[i];
+            break;
+        }
+    }
+    if (!e) {
+        e = &g_vu0_fast_cache[g_vu0_fast_next++ & (VU0_FAST_CACHE_SZ - 1u)];
+        vu0_analyze_entry(vu0, pc, e);
+    }
+
+    if (e->kind == 1u) {
+        ps2_vu1_qword_t *vf = (ps2_vu1_qword_t *)ctx_vf_raw;
+#if defined(__ALTIVEC__)
+        const __vector float vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
+        __vector float vb0 = vec_ld(0, vf[e->mat_b[0]].f);
+        __vector float vb1 = vec_ld(0, vf[e->mat_b[1]].f);
+        __vector float vb2 = vec_ld(0, vf[e->mat_b[2]].f);
+        __vector float vb3 = vec_ld(0, vf[e->mat_b[3]].f);
+        __vector float vacc = vzero;
+        for (uint32_t r = 0u; r < e->num_rows; ++r) {
+            __vector float va = vec_ld(0, vf[e->row_a[r]].f);
+            vacc = vec_madd(vb0, vec_splat(va, 0), vzero);
+            vacc = vec_madd(vb1, vec_splat(va, 1), vacc);
+            vacc = vec_madd(vb2, vec_splat(va, 2), vacc);
+            __vector float vd = vec_madd(vb3, vec_splat(va, 3), vacc);
+            vec_st(vd, 0, vf[e->row_dst[r]].f);
+        }
+        if (ctx_acc) {
+            vec_st(vacc, 0, ctx_acc);
+        }
+#else
+        const float *b0 = vf[e->mat_b[0]].f;
+        const float *b1 = vf[e->mat_b[1]].f;
+        const float *b2 = vf[e->mat_b[2]].f;
+        const float *b3 = vf[e->mat_b[3]].f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t r = 0u; r < e->num_rows; ++r) {
+            const float *ar = vf[e->row_a[r]].f;
+            float ax = ar[0], ay = ar[1], az = ar[2], aw = ar[3];
+            a0 = b0[0] * ax + b1[0] * ay + b2[0] * az;
+            a1 = b0[1] * ax + b1[1] * ay + b2[1] * az;
+            a2 = b0[2] * ax + b1[2] * ay + b2[2] * az;
+            a3 = b0[3] * ax + b1[3] * ay + b2[3] * az;
+            float *dr = vf[e->row_dst[r]].f;
+            dr[0] = a0 + b3[0] * aw;
+            dr[1] = a1 + b3[1] * aw;
+            dr[2] = a2 + b3[2] * aw;
+            dr[3] = a3 + b3[3] * aw;
+        }
+        if (ctx_acc) {
+            ctx_acc[0] = a0; ctx_acc[1] = a1; ctx_acc[2] = a2; ctx_acc[3] = a3;
+        }
+#endif
+        vu0->insns_executed += e->insn_count;
+        return 1;
+    }
+
+    if (out_rd_mask) *out_rd_mask = e->vf_rd_mask;
+    if (out_wr_mask) *out_wr_mask = e->vf_wr_mask;
+    return 0;
+}
+#else
+int ps2_vu0_callms_fast(ps2_vu1_t *vu0, uint16_t start_pc, void *ctx_vf_raw,
+                        float ctx_acc[4], uint32_t *out_rd_mask, uint32_t *out_wr_mask) {
+    (void)vu0; (void)start_pc; (void)ctx_vf_raw; (void)ctx_acc;
+    if (out_rd_mask) *out_rd_mask = 0xFFFFFFFFu;
+    if (out_wr_mask) *out_wr_mask = 0xFFFFFFFEu;
+    return 0;
+}
+#endif
 
 int ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles) {
 #if defined(PS2_VU1_SPU_AOT_ONLY)

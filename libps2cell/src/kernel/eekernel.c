@@ -147,7 +147,8 @@ static os_mutex_t   g_kern_lock;
 static os_mutex_t   g_timer_lock;
 static os_mutex_t   g_isr_lock;
 static os_mutex_t   g_ee_cpu_lock;
-static volatile uint32_t g_ee_cpu_waiters = 0u;
+volatile uint32_t g_ps2cell_ee_cpu_waiters = 0u;
+#define g_ee_cpu_waiters g_ps2cell_ee_cpu_waiters
 static volatile int      g_ee_cpu_owner   = 0;
 static __thread int tls_ee_cpu_held = 0;
 static __thread int tls_ee_saved_intr = 1;

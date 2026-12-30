@@ -912,6 +912,121 @@ static void test_tier1b_recomp_layer(void) {
         CHECK(all_ok, "VMX128 reversed-RAM bulk read passes all 16x16 src/dst alignments (17..256 B)");
     }
 
+    /* 4c. Fused unaligned 64-bit / 32-bit helpers (all 8 byte alignments in RAM & Scratchpad) */
+    {
+        bool u_ok = true;
+        uint8_t base_pat[32];
+        for (uint32_t k = 0; k < 32u; ++k) base_pat[k] = (uint8_t)(0x10u + k);
+        for (uint32_t off = 0u; off < 8u && u_ok; ++off) {
+            ps2cell_recomp_mem_write(mem, 0x00072000u, base_pat, 32u);
+            uint64_t val64 = 0x1122334455667788ULL ^ ((uint64_t)off * 0x0101010101010101ULL);
+            ps2_ee_wr64_u(mem, 0x00072000u + off, val64);
+            if (ps2_ee_rd64_u(mem, 0x00072000u + off) != val64) u_ok = false;
+            /* Verify neighboring bytes outside [off, off+8) were NOT clobbered */
+            uint8_t chk[32];
+            ps2cell_recomp_mem_read(mem, 0x00072000u, chk, 32u);
+            for (uint32_t k = 0; k < 32u; ++k) {
+                uint8_t exp = (k >= off && k < off + 8u) ? (uint8_t)(val64 >> ((k - off) * 8u)) : base_pat[k];
+                if (chk[k] != exp) u_ok = false;
+            }
+            uint32_t val32 = 0xDEADBEEFu ^ (off * 0x01010101u);
+            ps2_ee_wr32_u(mem, 0x00072010u + off, val32);
+            if (ps2_ee_rd32_u(mem, 0x00072010u + off) != val32) u_ok = false;
+            /* Scratchpad unaligned 64-bit round-trip */
+            ps2_ee_wr64_u(mem, 0x70000200u + off, val64);
+            if (ps2_ee_rd64_u(mem, 0x70000200u + off) != val64) u_ok = false;
+        }
+        CHECK(u_ok, "Fused ps2_ee_{rd,wr}{64,32}_u exact across all 8 alignments in RAM & Scratchpad");
+    }
+
+    /* 4d. Zero-LHS pure-register QFSRV matches byte-array reference across all 0..15 byte shifts */
+    {
+        uint64_t rt_lo = 0x0706050403020100ULL, rt_hi = 0x0F0E0D0C0B0A0908ULL;
+        uint64_t rs_lo = 0x1716151413121110ULL, rs_hi = 0x1F1E1D1C1B1A1918ULL;
+        uint8_t cat[32];
+        ps2_wr_le64(cat + 0, rt_lo); ps2_wr_le64(cat + 8, rt_hi);
+        ps2_wr_le64(cat + 16, rs_lo); ps2_wr_le64(cat + 24, rs_hi);
+        bool q_ok = true;
+        for (uint32_t sh = 0u; sh < 16u; ++sh) {
+            uint64_t olo = 0, ohi = 0;
+            ps2_qfsrv(rt_lo, rt_hi, rs_lo, rs_hi, sh * 8u, &olo, &ohi);
+            if (olo != ps2_rd_le64(cat + sh) || ohi != ps2_rd_le64(cat + sh + 8u)) q_ok = false;
+        }
+        CHECK(q_ok, "Zero-LHS pure-register ps2_qfsrv matches reference across all 16 byte shifts");
+    }
+
+    /* 4e. Fast-ABI HLE memcpy & memset (RAM<->RAM, RAM<->SPR, unaligned) */
+    {
+        uint8_t src_b[137], out_b[137];
+        for (uint32_t k = 0; k < sizeof(src_b); ++k) src_b[k] = (uint8_t)(k * 37u + 5u);
+        ps2cell_recomp_mem_write(mem, 0x00073003u, src_b, sizeof(src_b));
+        uint64_t r1 = ps2cell_hle_memcpy(&cpu, mem, 0x00073405u, 0x00073003u, sizeof(src_b));
+        ps2cell_recomp_mem_read(mem, 0x00073405u, out_b, sizeof(out_b));
+        bool mc_ok = (r1 == 0x00073405ULL) && (memcmp(src_b, out_b, sizeof(src_b)) == 0);
+        /* RAM -> SPR -> RAM round-trip */
+        ps2cell_hle_memcpy(&cpu, mem, 0x70000401u, 0x00073405u, sizeof(src_b));
+        ps2cell_hle_memset(&cpu, mem, 0x00073807u, 0x5Au, sizeof(src_b));
+        ps2cell_recomp_mem_read(mem, 0x00073807u, out_b, sizeof(out_b));
+        for (uint32_t k = 0; k < sizeof(out_b); ++k) if (out_b[k] != 0x5Au) mc_ok = false;
+        ps2cell_hle_memcpy(&cpu, mem, 0x00073807u, 0x70000401u, sizeof(src_b));
+        ps2cell_recomp_mem_read(mem, 0x00073807u, out_b, sizeof(out_b));
+        if (memcmp(src_b, out_b, sizeof(src_b)) != 0) mc_ok = false;
+        CHECK(mc_ok, "Fast-ABI ps2cell_hle_memcpy & ps2cell_hle_memset exact across RAM & Scratchpad");
+    }
+
+    /* 4f. Clean-room VU0 VMX128 4x4 matrix multiply fast-path vs interpreter */
+    {
+        ps2_vu1_t vu0;
+        ps2_vu1_init(&vu0, NULL, NULL);
+        /* Emit standard 16-op VU0 4x4 multiply: vf28..31 = vf28..31 * vf24..27 */
+        uint32_t m_le[34];
+        const uint32_t VU_LO_NOP = 0x8000033Cu;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            uint32_t a = 28u + r, d = 28u + r;
+            /* MULAx.xyzw ACC, vf24, vf(a)x: dest=0xF, ft=a, fs=24, hi_grp=6, op=0x3C */
+            emit_vu1_insn(&m_le[(r * 4u + 0u) * 2u],
+                          (0xFu << 21) | (a << 16) | (24u << 11) | (0x06u << 6) | 0x3Cu, VU_LO_NOP);
+            /* MADDy.xyzw ACC, vf25, vf(a)y: hi_grp=2, op=0x3D */
+            emit_vu1_insn(&m_le[(r * 4u + 1u) * 2u],
+                          (0xFu << 21) | (a << 16) | (25u << 11) | (0x02u << 6) | 0x3Du, VU_LO_NOP);
+            /* MADDz.xyzw ACC, vf26, vf(a)z: hi_grp=2, op=0x3E */
+            emit_vu1_insn(&m_le[(r * 4u + 2u) * 2u],
+                          (0xFu << 21) | (a << 16) | (26u << 11) | (0x02u << 6) | 0x3Eu, VU_LO_NOP);
+            /* MADDw.xyzw vf(d), vf27, vf(a)w: op=0x0B (MADDbc bc=3), [E] on last row */
+            uint32_t ebit = (r == 3u) ? (1u << 30) : 0u;
+            emit_vu1_insn(&m_le[(r * 4u + 3u) * 2u],
+                          ebit | (0xFu << 21) | (a << 16) | (27u << 11) | (d << 6) | 0x0Bu, VU_LO_NOP);
+        }
+        emit_vu1_insn(&m_le[32], 0x000002FFu, VU_LO_NOP); /* E-bit delay slot NOP */
+        ps2_vu1_load_code(&vu0, 0x6Au, m_le, 17u);
+
+        ps2_cpu_t vctx;
+        ps2cell_recomp_cpu_reset(&vctx, 0x00100008u, 0x01FFF000u, 0x004AD500u);
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                float av = (float)(r * 4 + c + 1) * 0.5f;
+                float bv = (float)((c * 3 + r) % 7 - 2) * 0.25f;
+                vctx.vf[28 + r].f[c] = av;
+                vctx.vf[24 + r].f[c] = bv;
+                vu0.vf[28 + r].f[c]  = av;
+                vu0.vf[24 + r].f[c]  = bv;
+            }
+        }
+        uint32_t rdm = 0, wrm = 0;
+        int fast_hit = ps2_vu0_callms_fast(&vu0, 0x6Au, vctx.vf, vctx.vu0_acc, &rdm, &wrm);
+        ps2_vu1_run_interp(&vu0, 0x6Au, 100u);
+        bool mat_ok = (fast_hit == 1);
+        for (int r = 0; r < 4 && mat_ok; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                if (fabsf(vctx.vf[28 + r].f[c] - vu0.vf[28 + r].f[c]) > 1e-5f) mat_ok = false;
+            }
+        }
+        for (int c = 0; c < 4 && mat_ok; ++c) {
+            if (fabsf(vctx.vu0_acc[c] - vu0.acc[c]) > 1e-5f) mat_ok = false;
+        }
+        CHECK(mat_ok, "Clean-room VU0 VMX128 4x4 matrix multiply fast-path matches interpreter");
+    }
+
     /* 5. Load retail SLUS_206.24 ELF directly from ISO into EE RAM (if present) */
     const char *iso = "reference/Simpsons, The - Hit & Run (USA).iso";
     if (ps2cell_cdvd_mount_iso(iso) == 0) {

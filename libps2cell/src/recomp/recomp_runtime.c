@@ -2,6 +2,7 @@
  * Syscall Dispatcher, Generic Address Hooks, and Real-PS3 Register/Memory
  * Microbenchmark (comparing ctx-> vs C-locals vs byte-reversed EE RAM). */
 
+#define PS2CELL_RECOMP_RUNTIME_IMPL 1
 #include "ps2cell/gfx_pipeline.h"
 #include "ps2cell/iop_rpc.h"
 #include "ps2cell/mem.h"
@@ -274,8 +275,15 @@ static uint32_t   g_prof_slow_wr_mmio = 0u;
 static uint32_t   g_prof_slow_wr_spr  = 0u;
 static uint32_t   g_prof_sys_cnt      = 0u;
 
-/* Out-of-line slow-path memory accessors for uncached mirrors, Scratchpad, and MMIO. */
-uint8_t ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) {
+/* Out-of-line slow-path memory accessors for Scratchpad (0x7000xxxx), MMIO (0x10-0x12),
+ * and rare uncached RAM reads (0x30xxxxxx).
+ * Cell PPU Hot Architecture: Scratchpad is ~96% of all slow-path calls (150k-220k/frame),
+ * so every ps2_ee_*_slow checks Scratchpad FIRST as a TRUE ZERO-STACK-FRAME LEAF accessing
+ * g_ps2cell_scratchpad directly (zero nested bl, zero write-through counter LHS stalls!),
+ * delegating rare MMIO/RAM accesses to static __attribute__((noinline, cold)) helpers! */
+
+static __attribute__((noinline, cold)) uint8_t ps2_ee_rd8_other(const uint8_t *mem, uint32_t a) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return (uint8_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 3u) * 8u)); }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -285,12 +293,11 @@ uint8_t ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) {
         return mem[off];
 #endif
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2cell_scratchpad_base()[a & 0x3FFFu]; }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return (uint8_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 3u) * 8u)); }
     return 0;
 }
 
-uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) {
+static __attribute__((noinline, cold)) uint16_t ps2_ee_rd16_other(const uint8_t *mem, uint32_t a) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return (uint16_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 2u) * 8u)); }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -300,12 +307,11 @@ uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) {
         return ps2_raw_rd16_le(mem + off);
 #endif
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2_raw_rd16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu)); }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return (uint16_t)(ps2cell_mmio_rd32(a & ~3u) >> ((a & 2u) * 8u)); }
     return 0;
 }
 
-uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) {
+static __attribute__((noinline, cold)) uint32_t ps2_ee_rd32_other(const uint8_t *mem, uint32_t a) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return ps2cell_mmio_rd32(a); }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -315,12 +321,11 @@ uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) {
         return ps2_raw_rd32_le(mem + off);
 #endif
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2_raw_rd32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu)); }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return ps2cell_mmio_rd32(a); }
     return 0;
 }
 
-uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) {
+static __attribute__((noinline, cold)) uint64_t ps2_ee_rd64_other(const uint8_t *mem, uint32_t a) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return ps2cell_mmio_rd64(a); }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -330,12 +335,10 @@ uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) {
         return ps2_raw_rd64_le(mem + off);
 #endif
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_rd_spr++; return ps2_raw_rd64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu)); }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_rd_mmio++; return ps2cell_mmio_rd64(a); }
     return 0;
 }
 
-float ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) {
+static __attribute__((noinline, cold)) float ps2_ee_rdf32_other(const uint8_t *mem, uint32_t a) {
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_rd_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -346,16 +349,12 @@ float ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) {
         float f; memcpy(&f, &bits, 4); return f;
 #endif
     }
-    uint32_t bits = ps2_ee_rd32_slow(mem, a);
+    uint32_t bits = ps2_ee_rd32_other(mem, a);
     float f; memcpy(&f, &bits, 4); return f;
 }
 
-void ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi) {
-    *lo = ps2_ee_rd64_slow(mem, qa);
-    *hi = ps2_ee_rd64_slow(mem, qa + 8u);
-}
-
-void ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) {
+static __attribute__((noinline, cold)) void ps2_ee_wr8_other(uint8_t *mem, uint32_t a, uint8_t v) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); return; }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -364,13 +363,11 @@ void ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) {
 #else
         mem[off] = v;
 #endif
-        return;
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2cell_scratchpad_base()[a & 0x3FFFu] = v; return; }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
 }
 
-void ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) {
+static __attribute__((noinline, cold)) void ps2_ee_wr16_other(uint8_t *mem, uint32_t a, uint16_t v) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); return; }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -379,13 +376,11 @@ void ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) {
 #else
         ps2_raw_wr16_le(mem + off, v);
 #endif
-        return;
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2_raw_wr16_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a & ~3u, (uint32_t)v); }
 }
 
-void ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) {
+static __attribute__((noinline, cold)) void ps2_ee_wr32_other(uint8_t *mem, uint32_t a, uint32_t v) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a, v); return; }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -394,13 +389,11 @@ void ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) {
 #else
         ps2_raw_wr32_le(mem + off, v);
 #endif
-        return;
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2_raw_wr32_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr32(a, v); }
 }
 
-void ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) {
+static __attribute__((noinline, cold)) void ps2_ee_wr64_other(uint8_t *mem, uint32_t a, uint64_t v) {
+    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr64(a, v); return; }
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -409,13 +402,10 @@ void ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) {
 #else
         ps2_raw_wr64_le(mem + off, v);
 #endif
-        return;
     }
-    if (ps2_addr_is_spr(a)) { g_prof_slow_wr_spr++; ps2_raw_wr64_le(ps2cell_scratchpad_base() + (a & 0x3FFFu), v); return; }
-    if (ps2_addr_is_mmio(a)) { g_prof_slow_wr_mmio++; ps2cell_mmio_wr64(a, v); }
 }
 
-void ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) {
+static __attribute__((noinline, cold)) void ps2_ee_wrf32_other(uint8_t *mem, uint32_t a, float v) {
     if (ps2_addr_is_ram(a)) {
         g_prof_slow_wr_ram++;
         uint32_t off = a & PS2_EE_RAM_MASK;
@@ -428,17 +418,240 @@ void ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) {
         return;
     }
     uint32_t bits; memcpy(&bits, &v, 4);
-    ps2_ee_wr32_slow(mem, a, bits);
+    ps2_ee_wr32_other(mem, a, bits);
 }
 
-void ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) {
+static __attribute__((noinline, cold)) void ps2_ee_wr128_other(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) {
     if (ps2_addr_is_mmio(qa)) {
         g_prof_slow_wr_mmio++;
         ps2cell_mmio_wr128(qa, lo, hi);
         return;
     }
-    ps2_ee_wr64_slow(mem, qa, lo);
-    ps2_ee_wr64_slow(mem, qa + 8u, hi);
+    ps2_ee_wr64_other(mem, qa, lo);
+    ps2_ee_wr64_other(mem, qa + 8u, hi);
+}
+
+uint8_t ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        return g_ps2cell_scratchpad[a & 0x3FFFu];
+    }
+    return ps2_ee_rd8_other(mem, a);
+}
+
+uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        return ps2_raw_rd16_le(g_ps2cell_scratchpad + (a & 0x3FFFu));
+    }
+    return ps2_ee_rd16_other(mem, a);
+}
+
+uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        return ps2_raw_rd32_le(g_ps2cell_scratchpad + (a & 0x3FFFu));
+    }
+    return ps2_ee_rd32_other(mem, a);
+}
+
+uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        return ps2_raw_rd64_le(g_ps2cell_scratchpad + (a & 0x3FFFu));
+    }
+    return ps2_ee_rd64_other(mem, a);
+}
+
+float ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        uint32_t bits = ps2_raw_rd32_le(g_ps2cell_scratchpad + (a & 0x3FFFu));
+        float f; memcpy(&f, &bits, 4); return f;
+    }
+    return ps2_ee_rdf32_other(mem, a);
+}
+
+void ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi) {
+    if (__builtin_expect(ps2_addr_is_spr(qa), 1)) {
+        const uint8_t *p = g_ps2cell_scratchpad + (qa & 0x3FF0u);
+        *lo = ps2_raw_rd64_le(p);
+        *hi = ps2_raw_rd64_le(p + 8u);
+        return;
+    }
+    *lo = ps2_ee_rd64_other(mem, qa);
+    *hi = ps2_ee_rd64_other(mem, qa + 8u);
+}
+
+void ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        g_ps2cell_scratchpad[a & 0x3FFFu] = v;
+        return;
+    }
+    ps2_ee_wr8_other(mem, a, v);
+}
+
+void ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        ps2_raw_wr16_le(g_ps2cell_scratchpad + (a & 0x3FFFu), v);
+        return;
+    }
+    ps2_ee_wr16_other(mem, a, v);
+}
+
+void ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        ps2_raw_wr32_le(g_ps2cell_scratchpad + (a & 0x3FFFu), v);
+        return;
+    }
+    ps2_ee_wr32_other(mem, a, v);
+}
+
+void ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        ps2_raw_wr64_le(g_ps2cell_scratchpad + (a & 0x3FFFu), v);
+        return;
+    }
+    ps2_ee_wr64_other(mem, a, v);
+}
+
+void ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        uint32_t bits; memcpy(&bits, &v, 4);
+        ps2_raw_wr32_le(g_ps2cell_scratchpad + (a & 0x3FFFu), bits);
+        return;
+    }
+    ps2_ee_wrf32_other(mem, a, v);
+}
+
+void ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) {
+    if (__builtin_expect(ps2_addr_is_spr(qa), 1)) {
+        uint8_t *p = g_ps2cell_scratchpad + (qa & 0x3FF0u);
+        ps2_raw_wr64_le(p, lo);
+        ps2_raw_wr64_le(p + 8u, hi);
+        return;
+    }
+    ps2_ee_wr128_other(mem, qa, lo, hi);
+}
+
+uint32_t ps2_ee_rd32_u_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        return ps2_raw_rd32_le(g_ps2cell_scratchpad + (a & 0x3FFFu));
+    }
+    if (ps2_addr_is_ram(a)) {
+        return ps2_ram_rd32_u(mem, a);
+    }
+    return ps2_ee_rd32_other(mem, a);
+}
+
+void ps2_ee_wr32_u_slow(uint8_t *mem, uint32_t a, uint32_t v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        ps2_raw_wr32_le(g_ps2cell_scratchpad + (a & 0x3FFFu), v);
+        return;
+    }
+    if (ps2_addr_is_ram(a)) {
+        ps2_ram_wr32_u(mem, a, v);
+        return;
+    }
+    ps2_ee_wr32_other(mem, a, v);
+}
+
+uint64_t ps2_ee_rd64_u_slow(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        return ps2_raw_rd64_le(g_ps2cell_scratchpad + (a & 0x3FFFu));
+    }
+    if (ps2_addr_is_ram(a)) {
+        return ps2_ram_rd64_u(mem, a);
+    }
+    return ps2_ee_rd64_other(mem, a);
+}
+
+void ps2_ee_wr64_u_slow(uint8_t *mem, uint32_t a, uint64_t v) {
+    if (__builtin_expect(ps2_addr_is_spr(a), 1)) {
+        ps2_raw_wr64_le(g_ps2cell_scratchpad + (a & 0x3FFFu), v);
+        return;
+    }
+    if (ps2_addr_is_ram(a)) {
+        ps2_ram_wr64_u(mem, a, v);
+        return;
+    }
+    ps2_ee_wr64_other(mem, a, v);
+}
+
+/* Clean-Room Tier 1B Standard PS2 Libc Bulk Memory HLE (Fast-ABI).
+ * On byte-reversed EE RAM (PS2CELL_RECOMP_REV_MEM == 1), guest range [a, a+n) maps
+ * contiguously to host [mem - a - n, mem - a), so RAM-to-RAM memcpy and RAM memset
+ * execute as a SINGLE native memmove()/memset() with ZERO byte-swapping! */
+uint64_t ps2cell_hle_memcpy(ps2_cpu_t *ctx, uint8_t *mem, uint64_t dst_r, uint64_t src_r, uint64_t len_r) {
+    (void)ctx;
+    uint32_t dst = (uint32_t)dst_r;
+    uint32_t src = (uint32_t)src_r;
+    uint32_t n   = (uint32_t)len_r;
+    if (__builtin_expect(n == 0u, 0)) return dst_r;
+
+    if (__builtin_expect(ps2_addr_is_ram(dst) && ps2_addr_is_ram(src), 1)) {
+        uint32_t doff = dst & PS2_EE_RAM_MASK;
+        uint32_t soff = src & PS2_EE_RAM_MASK;
+        uint32_t rsz  = ps2cell_ee_ram_size();
+        if (__builtin_expect(doff + n <= rsz && soff + n <= rsz, 1)) {
+#if PS2CELL_RECOMP_REV_MEM
+            memmove(mem - doff - n, mem - soff - n, n);
+#else
+            memmove(mem + doff, mem + soff, n);
+#endif
+            return dst_r;
+        }
+    }
+    if (ps2_addr_is_spr(dst) && ps2_addr_is_ram(src)) {
+        uint32_t doff = dst & 0x3FFFu;
+        if (doff + n <= PS2_SCRATCHPAD_SIZE) {
+            ps2cell_recomp_mem_read(mem, src, g_ps2cell_scratchpad + doff, n);
+            return dst_r;
+        }
+    } else if (ps2_addr_is_ram(dst) && ps2_addr_is_spr(src)) {
+        uint32_t soff = src & 0x3FFFu;
+        if (soff + n <= PS2_SCRATCHPAD_SIZE) {
+            ps2cell_recomp_mem_write(mem, dst, g_ps2cell_scratchpad + soff, n);
+            return dst_r;
+        }
+    } else if (ps2_addr_is_spr(dst) && ps2_addr_is_spr(src)) {
+        uint32_t doff = dst & 0x3FFFu, soff = src & 0x3FFFu;
+        if (doff + n <= PS2_SCRATCHPAD_SIZE && soff + n <= PS2_SCRATCHPAD_SIZE) {
+            memmove(g_ps2cell_scratchpad + doff, g_ps2cell_scratchpad + soff, n);
+            return dst_r;
+        }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        ps2_ee_wr8(mem, dst + i, ps2_ee_rd8(mem, src + i));
+    }
+    return dst_r;
+}
+
+uint64_t ps2cell_hle_memset(ps2_cpu_t *ctx, uint8_t *mem, uint64_t dst_r, uint64_t ch_r, uint64_t len_r) {
+    (void)ctx;
+    uint32_t dst = (uint32_t)dst_r;
+    uint8_t  c   = (uint8_t)ch_r;
+    uint32_t n   = (uint32_t)len_r;
+    if (__builtin_expect(n == 0u, 0)) return dst_r;
+
+    if (__builtin_expect(ps2_addr_is_ram(dst), 1)) {
+        uint32_t doff = dst & PS2_EE_RAM_MASK;
+        uint32_t rsz  = ps2cell_ee_ram_size();
+        if (__builtin_expect(doff + n <= rsz, 1)) {
+#if PS2CELL_RECOMP_REV_MEM
+            memset(mem - doff - n, (int)c, n);
+#else
+            memset(mem + doff, (int)c, n);
+#endif
+            return dst_r;
+        }
+    }
+    if (ps2_addr_is_spr(dst)) {
+        uint32_t doff = dst & 0x3FFFu;
+        if (doff + n <= PS2_SCRATCHPAD_SIZE) {
+            memset(g_ps2cell_scratchpad + doff, (int)c, n);
+            return dst_r;
+        }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        ps2_ee_wr8(mem, dst + i, c);
+    }
+    return dst_r;
 }
 
 void ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *src, size_t len) {
@@ -719,8 +932,21 @@ void ps2cell_recomp_vu0_callms(ps2_cpu_t *ctx, uint32_t start_pc) {
     ps2_vu1_t *vu0 = ps2cell_get_vu0();
     if (!ctx || !vu0) return;
 
-    /* Sync EE COP2 macro registers -> VU0 micro-mode state */
-    for (int i = 0; i < 32; ++i) {
+    /* Fast path: direct VMX128 execution on ctx->vf[] for straight-line matrix/vector
+     * microprograms (zero 1 KB copy, zero interpreter loop!), or exact touched-VF mask! */
+    uint32_t rd_mask = 0xFFFFFFFFu;
+    uint32_t wr_mask = 0xFFFFFFFEu;
+    if (__builtin_expect(ps2_vu0_callms_fast(vu0, (uint16_t)(start_pc & 0x1FFu),
+                                             ctx->vf, ctx->vu0_acc,
+                                             &rd_mask, &wr_mask), 1)) {
+        return;
+    }
+
+    /* Fallback: sync ONLY live VF registers (rd_mask) -> VU0 micro-mode state */
+    uint32_t m = rd_mask;
+    while (m) {
+        int i = __builtin_ctz(m);
+        m &= m - 1u;
         vu0->vf[i].u[0] = ctx->vf[i].u[0];
         vu0->vf[i].u[1] = ctx->vf[i].u[1];
         vu0->vf[i].u[2] = ctx->vf[i].u[2];
@@ -740,8 +966,11 @@ void ps2cell_recomp_vu0_callms(ps2_cpu_t *ctx, uint32_t start_pc) {
 
     ps2_vu1_run(vu0, (uint16_t)(start_pc & 0x1FFu), 65536u);
 
-    /* Sync VU0 micro-mode results -> EE COP2 macro registers */
-    for (int i = 1; i < 32; ++i) {
+    /* Sync ONLY written VF registers (wr_mask) -> EE COP2 macro registers */
+    m = wr_mask & 0xFFFFFFFEu;
+    while (m) {
+        int i = __builtin_ctz(m);
+        m &= m - 1u;
         ctx->vf[i].u[0] = vu0->vf[i].u[0];
         ctx->vf[i].u[1] = vu0->vf[i].u[1];
         ctx->vf[i].u[2] = vu0->vf[i].u[2];

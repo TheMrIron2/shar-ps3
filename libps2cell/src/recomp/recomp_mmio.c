@@ -505,7 +505,6 @@ static void dmac_kick_channel(int ch) {
 }
 
 uint32_t ps2cell_mmio_rd32(uint32_t addr) {
-    ps2cell_ee_cpu_yield_if_wanted();
 #ifdef PS2CELL_RECOMP_TRACE
     static uint32_t g_mmio_trace_cnt = 0;
     if (g_mmio_trace_cnt < 40u) {
@@ -513,6 +512,28 @@ uint32_t ps2cell_mmio_rd32(uint32_t addr) {
         ps2cell_log("  [MMIO RD32 #%u] addr=0x%08x\n", g_mmio_trace_cnt, addr);
     }
 #endif
+    /* Hot path #1: DMAC channel registers (D1_TADR, D8_MADR, D8_CHCR, etc. in MFIFO loops) */
+    if (__builtin_expect((addr & 0xFFFF8000u) == 0x10008000u && addr < 0x1000E000u, 1)) {
+        uint32_t off = 0;
+        int ch = dmac_addr_to_chan(addr, &off);
+        if (ch >= 0) {
+            switch (off) {
+                case 0x00u: return g_dmac[ch].chcr;
+                case 0x10u: return g_dmac[ch].madr;
+                case 0x20u: return g_dmac[ch].qwc;
+                case 0x30u: return g_dmac[ch].tadr;
+                case 0x40u: return g_dmac[ch].asr0;
+                case 0x50u: return g_dmac[ch].asr1;
+                case 0x80u: return g_dmac[ch].sadr;
+                default:    return 0u;
+            }
+        }
+    }
+
+    if (__builtin_expect(g_ps2cell_ee_cpu_waiters != 0u, 0)) {
+        ps2cell_ee_cpu_yield_if_wanted();
+    }
+
     /* Timers T0..T3 (0x10000000..0x10001830) */
     if (addr >= 0x10000000u && addr < 0x10002000u) {
         uint32_t idx = (addr - 0x10000000u) >> 11;
@@ -542,22 +563,6 @@ uint32_t ps2cell_mmio_rd32(uint32_t addr) {
             }
         }
         return 0u;
-    }
-
-    /* DMAC channel registers */
-    uint32_t off = 0;
-    int ch = dmac_addr_to_chan(addr, &off);
-    if (ch >= 0) {
-        switch (off) {
-            case 0x00u: return g_dmac[ch].chcr;
-            case 0x10u: return g_dmac[ch].madr;
-            case 0x20u: return g_dmac[ch].qwc;
-            case 0x30u: return g_dmac[ch].tadr;
-            case 0x40u: return g_dmac[ch].asr0;
-            case 0x50u: return g_dmac[ch].asr1;
-            case 0x80u: return g_dmac[ch].sadr;
-            default:    return 0u;
-        }
     }
 
     /* DMAC global registers */
@@ -665,6 +670,32 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
         ps2cell_log("  [MMIO WR32 #%u] addr=0x%08x val=0x%08x\n", wr_trace_cnt, addr, val);
     }
 #endif
+    /* Hot path #1: DMAC channel registers (D8_SADR/QWC/CHCR in MFIFO loops) */
+    if (__builtin_expect((addr & 0xFFFF8000u) == 0x10008000u && addr < 0x1000E000u, 1)) {
+        uint32_t off = 0;
+        int ch = dmac_addr_to_chan(addr, &off);
+        if (ch >= 0) {
+            switch (off) {
+                case 0x00u:
+                    g_dmac[ch].chcr = val;
+                    if (val & (1u << 8)) {
+                        dmac_kick_channel(ch);
+                    } else if (ch == SCE_DMA_fromIPU || ch == SCE_DMA_toIPU) {
+                        ps2cell_ipu_stop_dma(ch);
+                    }
+                    break;
+                case 0x10u: g_dmac[ch].madr = val; break;
+                case 0x20u: g_dmac[ch].qwc  = val & 0xFFFFu; break;
+                case 0x30u: g_dmac[ch].tadr = val; break;
+                case 0x40u: g_dmac[ch].asr0 = val; break;
+                case 0x50u: g_dmac[ch].asr1 = val; break;
+                case 0x80u: g_dmac[ch].sadr = val & 0x3FFFu; break;
+                default: break;
+            }
+            return;
+        }
+    }
+
     /* Timers T0..T3 */
     if (addr >= 0x10000000u && addr < 0x10002000u) {
         uint32_t idx = (addr - 0x10000000u) >> 11;
@@ -692,30 +723,6 @@ void ps2cell_mmio_wr32(uint32_t addr, uint32_t val) {
                     default: DPUT_T3_COMP(val); break;
                 }
             }
-        }
-        return;
-    }
-
-    /* DMAC channel registers */
-    uint32_t off = 0;
-    int ch = dmac_addr_to_chan(addr, &off);
-    if (ch >= 0) {
-        switch (off) {
-            case 0x00u:
-                g_dmac[ch].chcr = val;
-                if (val & (1u << 8)) {
-                    dmac_kick_channel(ch);
-                } else if (ch == SCE_DMA_fromIPU || ch == SCE_DMA_toIPU) {
-                    ps2cell_ipu_stop_dma(ch);
-                }
-                break;
-            case 0x10u: g_dmac[ch].madr = val; break;
-            case 0x20u: g_dmac[ch].qwc  = val & 0xFFFFu; break;
-            case 0x30u: g_dmac[ch].tadr = val; break;
-            case 0x40u: g_dmac[ch].asr0 = val; break;
-            case 0x50u: g_dmac[ch].asr1 = val; break;
-            case 0x80u: g_dmac[ch].sadr = val & 0x3FFFu; break;
-            default: break;
         }
         return;
     }

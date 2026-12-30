@@ -390,6 +390,7 @@ class LifterStats:
         self.indirect_calls = 0
         self.syscalls = 0
         self.jump_tables = 0
+        self.fused_unaligned = 0
 
 
 def r_read(reg: int) -> str:
@@ -1098,12 +1099,11 @@ def lift_single_insn(w: int, pc: int, elf: PS2Elf, stats: LifterStats,
                         f"for(int _k=0;_k<16;++_k) _o[_k]=(uint8_t)(_a[_k]-_b[_k]); "
                         f"r[{rd}] = ps2_rd_le64(_o); ctx->r_hi[{rd}] = ps2_rd_le64(_o+8); }}" if rd else ""), None
         if fn == 0x28:  # MMI1
-            if sa == 0x1B:  # QFSRV (Quadword Funnel Shift Right Variable using ctx->sa, LE byte order)
-                return (f"{{ uint8_t _cat[32]; "
-                        f"ps2_wr_le64(_cat, {u64_expr(rt)}); ps2_wr_le64(_cat+8, {(f'ctx->r_hi[{rt}]' if rt else '0ULL')}); "
-                        f"ps2_wr_le64(_cat+16, {u64_expr(rs)}); ps2_wr_le64(_cat+24, {(f'ctx->r_hi[{rs}]' if rs else '0ULL')}); "
-                        f"uint32_t _sh = (ctx->sa >> 3) & 15U; "
-                        f"r[{rd}] = ps2_rd_le64(_cat + _sh); ctx->r_hi[{rd}] = ps2_rd_le64(_cat + _sh + 8); }}" if rd else ""), None
+            if sa == 0x1B:  # QFSRV (Quadword Funnel Shift Right Variable using ctx->sa, zero-LHS pure reg shifts!)
+                return (f"{{ uint64_t _lo, _hi; "
+                        f"ps2_qfsrv({u64_expr(rt)}, {(f'ctx->r_hi[{rt}]' if rt else '0ULL')}, "
+                        f"{u64_expr(rs)}, {(f'ctx->r_hi[{rs}]' if rs else '0ULL')}, ctx->sa, &_lo, &_hi); "
+                        f"r[{rd}] = _lo; ctx->r_hi[{rd}] = _hi; }}" if rd else ""), None
         if fn == 0x09:  # MMI2
             if sa == 0x0E:  # PCPYLD (rd.lo = rt.lo, rd.hi = rs.lo)
                 return (f"r[{rd}] = {u64_expr(rt)}; ctx->r_hi[{rd}] = {u64_expr(rs)};" if rd else ""), None
@@ -1412,6 +1412,53 @@ def detect_sdk_sif_hooks(elf: PS2Elf, funcs: List[Tuple[int, int]]) -> Dict[int,
             hooks[st] = "ps2cell_hle_sceSifRebootIop"
             if idx + 1 < len(funcs) and (funcs[idx + 1][1] - funcs[idx + 1][0]) <= 128:
                 hooks[funcs[idx + 1][0]] = "ps2cell_hle_sceSifSyncIop"
+    return hooks
+
+
+def detect_libc_mem_hooks(elf: PS2Elf, funcs: List[Tuple[int, int]]) -> Dict[int, Tuple[str, List[int], str]]:
+    """
+    Game-agnostic instruction-pattern detector for standard PS2 EE GCC/newlib
+    memcpy and memset leaf routines. Routes them to native fast-ABI HLE in
+    libps2cell (zero byte-swap memmove/memset on reversed EE RAM, zero ctx spills!).
+    Returns {func_pc: (hle_c_name, fast_arg_regs, ret_kind)}.
+    """
+    hooks: Dict[int, Tuple[str, List[int], str]] = {}
+    for st, en in funcs:
+        sz = en - st
+        if sz < 64 or sz > 256:
+            continue
+        is_leaf = True
+        has_fp_or_mmio = False
+        has_lq = has_sq = has_ld = has_sd = has_lb = has_sb = False
+        has_pcpyh = has_sltiu32 = has_andi15 = has_andi255 = False
+        for pc in range(st, en, 4):
+            w = elf.insn_at(pc)
+            op = (w >> 26) & 0x3F
+            fn = w & 0x3F
+            sa = (w >> 6) & 0x1F
+            imm = w & 0xFFFF
+            if op == 0x03 or (op == 0x00 and fn in (0x09, 0x0C)):  # JAL / JALR / SYSCALL
+                is_leaf = False
+                break
+            if op in (0x11, 0x12, 0x31, 0x36, 0x39, 0x3E) or (op == 0x0F and imm == 0x1000):
+                has_fp_or_mmio = True
+                break
+            if op == 0x1E: has_lq = True
+            elif op == 0x1F: has_sq = True
+            elif op == 0x37: has_ld = True
+            elif op == 0x3F: has_sd = True
+            elif op in (0x20, 0x24): has_lb = True
+            elif op == 0x28: has_sb = True
+            elif op == 0x0B and imm == 32: has_sltiu32 = True
+            elif op == 0x0C and imm == 0x000F: has_andi15 = True
+            elif op == 0x0C and imm == 0x00FF: has_andi255 = True
+            elif op == 0x1C and fn == 0x29 and sa == 0x1B: has_pcpyh = True
+        if not is_leaf or has_fp_or_mmio:
+            continue
+        if has_lq and has_sq and has_ld and has_sd and has_lb and has_sb and has_sltiu32 and has_andi15 and not has_pcpyh:
+            hooks[st] = ("ps2cell_hle_memcpy", [4, 5, 6], "r2")
+        elif has_sq and has_sd and has_sb and has_pcpyh and has_andi15 and has_andi255 and not has_lq and not has_lb:
+            hooks[st] = ("ps2cell_hle_memset", [4, 5, 6], "r2")
     return hooks
 
 
@@ -1806,7 +1853,9 @@ def compute_entry_must_def(blocks: List[dict]) -> Tuple[int, int, int]:
 
 
 def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int], stats: LifterStats,
-                     sdk_hooks: Optional[Dict[int, str]] = None, ram_sp_gp: bool = False,
+                     sdk_hooks: Optional[Dict[int, str]] = None,
+                     fast_hooks: Optional[Dict[int, Tuple[str, List[int], str]]] = None,
+                     ram_sp_gp: bool = False,
                      rhi_written_regs: Optional[Set[int]] = None,
                      funcs_needing_ra: Optional[Set[int]] = None,
                      jalr_needs_ra: bool = True) -> dict:
@@ -1816,12 +1865,38 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
             "start_pc": start_pc,
             "end_pc": end_pc,
             "sdk_hook": sdk_hooks[start_pc],
+            "fast_hook": None,
             "has_unknown": True,
             "has_jalr": False,
             "direct_callees": set(),
             "r_used": [], "r_written": [], "r_entry_load": [], "r_killed": set(),
             "f_used": [], "f_written": [], "f_entry_load": [], "f_killed": set(),
             "preserved_r": set(), "preserved_f": set(),
+            "priv_lines_r": {}, "priv_lines_f": {},
+            "elided_r": set(), "elided_f": set(),
+            "facc_used": False, "facc_written": False, "facc_entry_load": False, "facc_killed": False,
+            "fpc_used": False, "fpc_written": False, "fpc_entry_load": False, "fpc_killed": False,
+            "has_cfc1_ctc1": False,
+            "body_lines": [],
+            "body": "",
+        }
+    if fast_hooks and start_pc in fast_hooks:
+        hfn, hargs, hret = fast_hooks[start_pc]
+        return {
+            "start_pc": start_pc,
+            "end_pc": end_pc,
+            "sdk_hook": None,
+            "fast_hook": (hfn, hargs, hret),
+            "has_unknown": False,
+            "has_jalr": False,
+            "direct_callees": set(),
+            "r_used": sorted(set(hargs) | ({2} if hret == "r2" else set())),
+            "r_written": [2] if hret == "r2" else [],
+            "r_entry_load": list(hargs),
+            "r_killed": {2} if hret == "r2" else set(),
+            "f_used": [], "f_written": [], "f_entry_load": [], "f_killed": set(),
+            "preserved_r": set(range(1, 32)) - ({2} if hret == "r2" else set()),
+            "preserved_f": set(range(32)),
             "priv_lines_r": {}, "priv_lines_f": {},
             "elided_r": set(), "elided_f": set(),
             "facc_used": False, "facc_written": False, "facc_entry_load": False, "facc_killed": False,
@@ -1910,6 +1985,49 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
         stats.total_insns += 1
 
         if not is_control_flow(w):
+            # Peephole fusion of adjacent MIPS unaligned load/store pairs (LDL+LDR, SDL+SDR, LWL+LWR, SWL+SWR):
+            # Eliminates 2x RMW + 2x 40-cycle Cell PPU LHS stalls on 4-byte-aligned struct/matrix copies!
+            fused_stmt = None
+            if pc + 4 < end_pc and (pc + 4) not in labels:
+                op1 = (w >> 26) & 0x3F
+                if op1 in (0x1A, 0x1B, 0x2C, 0x2D, 0x22, 0x26, 0x2A, 0x2E):
+                    w2 = elf.insn_at(pc + 4)
+                    op2 = (w2 >> 26) & 0x3F
+                    rs1, rt1, imm1 = (w >> 21) & 0x1F, (w >> 16) & 0x1F, s16(w)
+                    rs2, rt2, imm2 = (w2 >> 21) & 0x1F, (w2 >> 16) & 0x1F, s16(w2)
+                    if rs1 == rs2 and rt1 == rt2:
+                        is_ram_base = (ram_sp_gp and rs1 in (28, 29)) or (rs1 in bb_ram_regs)
+                        mp = "ps2_ram_" if is_ram_base else "ps2_ee_"
+                        if ((op1 == 0x1A and op2 == 0x1B and imm1 == imm2 + 7) or
+                            (op1 == 0x1B and op2 == 0x1A and imm2 == imm1 + 7)) and rt1 != rs1:
+                            lo_imm = imm2 if op1 == 0x1A else imm1
+                            ea = f"({u32_expr(rs1)} + (uint32_t)({lo_imm}))"
+                            fused_stmt = f"r[{rt1}] = {mp}rd64_u(mem, {ea});" if rt1 else "/* nop */"
+                        elif ((op1 == 0x2C and op2 == 0x2D and imm1 == imm2 + 7) or
+                              (op1 == 0x2D and op2 == 0x2C and imm2 == imm1 + 7)):
+                            lo_imm = imm2 if op1 == 0x2C else imm1
+                            ea = f"({u32_expr(rs1)} + (uint32_t)({lo_imm}))"
+                            fused_stmt = f"{mp}wr64_u(mem, {ea}, {u64_expr(rt1)});"
+                        elif ((op1 == 0x22 and op2 == 0x26 and imm1 == imm2 + 3) or
+                              (op1 == 0x26 and op2 == 0x22 and imm2 == imm1 + 3)) and rt1 != rs1:
+                            lo_imm = imm2 if op1 == 0x22 else imm1
+                            ea = f"({u32_expr(rs1)} + (uint32_t)({lo_imm}))"
+                            fused_stmt = f"r[{rt1}] = (uint64_t)(int64_t)(int32_t){mp}rd32_u(mem, {ea});" if rt1 else "/* nop */"
+                        elif ((op1 == 0x2A and op2 == 0x2E and imm1 == imm2 + 3) or
+                              (op1 == 0x2E and op2 == 0x2A and imm2 == imm1 + 3)):
+                            lo_imm = imm2 if op1 == 0x2A else imm1
+                            ea = f"({u32_expr(rs1)} + (uint32_t)({lo_imm}))"
+                            fused_stmt = f"{mp}wr32_u(mem, {ea}, {u32_expr(rt1)});"
+            if fused_stmt is not None:
+                stats.total_insns += 1
+                stats.fused_unaligned += 1
+                _update_bb_ram_regs(bb_ram_regs, w, ram_sp_gp)
+                _update_bb_ram_regs(bb_ram_regs, elf.insn_at(pc + 4), ram_sp_gp)
+                if reachable:
+                    emit_line(f"    {fused_stmt}", insn_pc=pc)
+                pc += 8
+                continue
+
             stmt, err = lift_single_insn(w, pc, elf, stats, fn_starts, start_pc, end_pc,
                                          ram_sp_gp=ram_sp_gp, local_fpc=local_fpc,
                                          bb_ram_regs=bb_ram_regs, rhi_written_regs=rhi_written_regs)
@@ -2147,6 +2265,7 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
         "start_pc": start_pc,
         "end_pc": end_pc,
         "sdk_hook": None,
+        "fast_hook": None,
         "has_unknown": has_unknown,
         "has_jalr": has_jalr,
         "direct_callees": direct_callees,
@@ -2295,7 +2414,7 @@ def compute_interprocedural_summaries(irs: Dict[int, dict], jalr_needs_ra: bool 
         # un-elide that reg in F so F saves/restores it normally!
         unelided_any = False
         for st, ir in irs.items():
-            if ir["sdk_hook"] is not None or (not ir["elided_r"] and not ir["elided_f"]):
+            if ir["sdk_hook"] is not None or ir["fast_hook"] is not None or (not ir["elided_r"] and not ir["elided_f"]):
                 continue
             callee_rd_r = 0
             callee_rd_f = 0
@@ -2315,7 +2434,7 @@ def compute_interprocedural_summaries(irs: Dict[int, dict], jalr_needs_ra: bool 
 
     # Finalize cleaned C body string (substituting r[i] -> r{i}, f[j] -> f{j})
     for st, ir in irs.items():
-        if ir["sdk_hook"] is not None:
+        if ir["sdk_hook"] is not None or ir["fast_hook"] is not None:
             continue
         skip_now: Set[int] = set()
         for reg in ir["elided_r"]:
@@ -2331,7 +2450,7 @@ def compute_interprocedural_summaries(irs: Dict[int, dict], jalr_needs_ra: bool 
     return may_read, may_write
 
 
-_RE_EE_MEM_ACCESS = re.compile(r"ps2_ee_(?:rd|wr)f?(?:8|16|32|64|128)\(mem,\s*\(\(uint32_t\)r(\d+)\s*\+\s*\(uint32_t\)\((-?\d+)\)\)")
+_RE_EE_MEM_ACCESS = re.compile(r"ps2_ee_(?:rd|wr)f?(?:8|16|32|64|128)(?:_u)?\(mem,\s*\(\(uint32_t\)r(\d+)\s*\+\s*\(uint32_t\)\((-?\d+)\)\)")
 
 
 def compute_fast_call_sigs(irs: Dict[int, dict], live_out_ret: Optional[Dict[int, Tuple[int, int, int]]] = None
@@ -2342,13 +2461,17 @@ def compute_fast_call_sigs(irs: Dict[int, dict], live_out_ret: Optional[Dict[int
     eliminating 40-cycle Cell PPU Load-Hit-Store stalls across ctx->r[]/ctx->f[] at call/return!"""
     direct_call_counts: Dict[int, int] = collections.Counter()
     for ir in irs.values():
-        if ir["sdk_hook"] is not None:
+        if ir["sdk_hook"] is not None or ir["fast_hook"] is not None:
             continue
         for c in ir["direct_callees"]:
             direct_call_counts[c] += 1
 
     sigs: Dict[int, Tuple[List[int], List[int], str]] = {}
     for st, ir in irs.items():
+        if ir["fast_hook"] is not None:
+            _, hargs, hret = ir["fast_hook"]
+            sigs[st] = (list(hargs), [], hret)
+            continue
         if ir["sdk_hook"] is not None or direct_call_counts[st] == 0:
             continue
         r_entry = set(ir["r_entry_load"])
@@ -2398,6 +2521,14 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
                 f"    ctx->r[4] = a0; ctx->r[5] = a1; ctx->r[6] = a2; ctx->r[7] = a3; ctx->r[29] = sp;\n"
                 f"    {ir['sdk_hook']}(ctx, mem);\n"
                 f"    return ctx->r[2];\n}}")
+    if ir["fast_hook"] is not None:
+        hfn, hargs, hret = ir["fast_hook"]
+        fproto = format_fast_proto(st, (hargs, [], hret))
+        fargs = ", ".join(["ctx", "mem"] + [f"r{k}" for k in hargs])
+        iargs = ", ".join(["ctx", "mem"] + [_IND_PARAM_MAP[k] for k in hargs])
+        prof_l = f"    ctx->prof_pc = 0x{st:08x}U;\n" if prof_pc else ""
+        return (f"{fproto} {{\n{prof_l}    return {hfn}({fargs});\n}}\n"
+                f"uint64_t fn_{st:08x}({_IND_SIG_PARAMS}) {{\n{prof_l}    return {hfn}({iargs});\n}}")
 
     fast_sigs = fast_sigs or {}
     my_sig = fast_sigs.get(st)
@@ -2736,12 +2867,15 @@ def main() -> int:
         funcs = funcs[: args.limit]
     fn_starts = {st for st, _ in funcs}
     sdk_hooks = detect_sdk_sif_hooks(elf, funcs)
+    fast_hooks = detect_libc_mem_hooks(elf, funcs)
     ram_sp_gp = verify_ram_sp_gp(elf)
     rhi_written_regs = verify_rhi_written_regs(elf)
     funcs_needing_ra = detect_funcs_needing_ra(elf, funcs)
     jalr_needs_ra = bool(funcs_needing_ra & elf.rodata_text_ptrs)
     print(f"ps2recomp_cell: auto-detected {len(sdk_hooks)} Sony libsif HLE hooks: " +
           ", ".join(f"{v}@0x{k:08x}" for k, v in sorted(sdk_hooks.items())))
+    print(f"ps2recomp_cell: auto-detected {len(fast_hooks)} fast-ABI libc HLE hooks: " +
+          ", ".join(f"{v[0]}@0x{k:08x}" for k, v in sorted(fast_hooks.items())))
     print(f"ps2recomp_cell: verified $sp/$gp RAM-bound fast path = {ram_sp_gp}, r_hi written regs = {sorted(rhi_written_regs)}, funcs_needing_ra = {len(funcs_needing_ra)} (jalr_needs_ra={jalr_needs_ra})")
 
     os.makedirs(args.out, exist_ok=True)
@@ -2750,7 +2884,7 @@ def main() -> int:
     # Phase 1: lift all functions to IR + exact CFG backward liveness + private preserved-reg detection
     irs: Dict[int, dict] = {}
     for st, en in funcs:
-        irs[st] = lift_function_ir(elf, st, en, fn_starts, stats, sdk_hooks,
+        irs[st] = lift_function_ir(elf, st, en, fn_starts, stats, sdk_hooks, fast_hooks=fast_hooks,
                                    ram_sp_gp=ram_sp_gp, rhi_written_regs=rhi_written_regs,
                                    funcs_needing_ra=funcs_needing_ra, jalr_needs_ra=jalr_needs_ra)
 
@@ -2788,7 +2922,7 @@ def main() -> int:
     direct_kill_ret = {st: sig[2] for st, sig in fast_sigs.items() if sig[2] != "void"}
     all_call_live: Dict[int, Dict[int, Tuple[int, int, int]]] = {}
     for st, ir in irs.items():
-        if ir["sdk_hook"] is not None:
+        if ir["sdk_hook"] is not None or ir["fast_hook"] is not None:
             continue
         (en_r, en_f, en_m), cl = solve_cfg_liveness(
             ir["cfg"], may_read=may_read, ret_live=live_out_ret[st],
@@ -2873,7 +3007,7 @@ def main() -> int:
 
     pct = 100.0 * (stats.total_insns - stats.unknown_insns) / max(1, stats.total_insns)
     print(f"ps2recomp_cell: lifted {stats.functions:,} functions across {n_chunks} chunks into {args.out}")
-    print(f"  instructions : {stats.total_insns:,} ({pct:.4f}% covered, {stats.unknown_insns} unknown)")
+    print(f"  instructions : {stats.total_insns:,} ({pct:.4f}% covered, {stats.unknown_insns} unknown, {stats.fused_unaligned:,} fused unaligned pairs)")
     print(f"  calls        : {stats.direct_calls:,} direct JAL, {stats.indirect_calls:,} indirect JALR, {stats.syscalls} syscalls, {stats.jump_tables} switch tables")
     if stats.unknown_samples:
         print("  unknown samples:", [(hex(p), hex(w)) for p, w in stats.unknown_samples[:10]])

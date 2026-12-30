@@ -34,6 +34,8 @@ static sys_mutex_t   g_log_lock;
 static bool          g_log_lock_inited = false;
 static uint32_t      g_log_lines = 0u;
 static bool          g_pad_press_set[4] = { false, false, false, false };
+static padData       g_pad_cached[4];
+static bool          g_pad_cached_valid[4] = { false, false, false, false };
 static volatile uint32_t g_pad_sampled_seq = 0u;
 static uint32_t      g_pad_last_polled_seq = 0u;
 
@@ -264,11 +266,24 @@ int scePadExitPressMode(int port, int slot) { (void)port;(void)slot; return 1; }
 int sceMtapPortOpen(int port) { (void)port; return 1; }
 int sceMtapPortClose(int port) { (void)port; return 1; }
 
+static bool ps2cell_ps3_refresh_pad(int port) {
+    if (port < 0 || port >= 4) return false;
+    padData pd;
+    if (ioPadGetData(port, &pd) == 0 && pd.len > 0) {
+        g_pad_cached[port] = pd;
+        g_pad_cached_valid[port] = true;
+    }
+    return g_pad_cached_valid[port];
+}
+
 int scePadGetState(int port, int slot) {
     (void)slot;
     padInfo2 info;
     if (ioPadGetInfo2(&info) == 0 && port >= 0 && port < 4 && info.port_status[port]) {
         return scePadStateStable;
+    }
+    if (port >= 0 && port < 4) {
+        g_pad_cached_valid[port] = false;
     }
     return scePadStateDiscon;
 }
@@ -278,10 +293,16 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     if (!rdata || port < 0 || port >= 4) {
         return 0;
     }
-    padData pd;
-    if (ioPadGetData(port, &pd) != 0 || pd.len == 0) {
+    /* Mark port 0 as actively polled by the guest BEFORE checking pd.len == 0,
+     * so ps2cell_ps3_poll_overlay_pad() never activates during idle stretches (such
+     * as watching FMVs) and steals ioPadGetData packets from scePadRead! */
+    if (port == 0) {
+        g_pad_sampled_seq++;
+    }
+    if (!ps2cell_ps3_refresh_pad(port)) {
         return 0;
     }
+    const padData *pd = &g_pad_cached[port];
     if (!g_pad_press_set[port]) {
         ioPadSetPortSetting(port, PAD_SETTINGS_PRESS_ON);
         ioPadSetPressMode(port, 1);
@@ -291,26 +312,25 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     rdata[0] = 0x00;
     rdata[1] = 0x79; /* DualShock 2 analog + pressure mode ID */
     uint16_t pressed = 0u;
-    if (pd.BTN_SELECT)   pressed |= PS2CELL_BTN_SELECT;
-    if (pd.BTN_L3)       pressed |= PS2CELL_BTN_L3;
-    if (pd.BTN_R3)       pressed |= PS2CELL_BTN_R3;
-    if (pd.BTN_START)    pressed |= PS2CELL_BTN_START;
-    if (pd.BTN_UP)       pressed |= PS2CELL_BTN_UP;
-    if (pd.BTN_RIGHT)    pressed |= PS2CELL_BTN_RIGHT;
-    if (pd.BTN_DOWN)     pressed |= PS2CELL_BTN_DOWN;
-    if (pd.BTN_LEFT)     pressed |= PS2CELL_BTN_LEFT;
-    if (pd.BTN_L2)       pressed |= PS2CELL_BTN_L2;
-    if (pd.BTN_R2)       pressed |= PS2CELL_BTN_R2;
-    if (pd.BTN_L1)       pressed |= PS2CELL_BTN_L1;
-    if (pd.BTN_R1)       pressed |= PS2CELL_BTN_R1;
-    if (pd.BTN_TRIANGLE) pressed |= PS2CELL_BTN_TRIANGLE;
-    if (pd.BTN_CIRCLE)   pressed |= PS2CELL_BTN_CIRCLE;
-    if (pd.BTN_CROSS)    pressed |= PS2CELL_BTN_CROSS;
-    if (pd.BTN_SQUARE)   pressed |= PS2CELL_BTN_SQUARE;
+    if (pd->BTN_SELECT)   pressed |= PS2CELL_BTN_SELECT;
+    if (pd->BTN_L3)       pressed |= PS2CELL_BTN_L3;
+    if (pd->BTN_R3)       pressed |= PS2CELL_BTN_R3;
+    if (pd->BTN_START)    pressed |= PS2CELL_BTN_START;
+    if (pd->BTN_UP)       pressed |= PS2CELL_BTN_UP;
+    if (pd->BTN_RIGHT)    pressed |= PS2CELL_BTN_RIGHT;
+    if (pd->BTN_DOWN)     pressed |= PS2CELL_BTN_DOWN;
+    if (pd->BTN_LEFT)     pressed |= PS2CELL_BTN_LEFT;
+    if (pd->BTN_L2)       pressed |= PS2CELL_BTN_L2;
+    if (pd->BTN_R2)       pressed |= PS2CELL_BTN_R2;
+    if (pd->BTN_L1)       pressed |= PS2CELL_BTN_L1;
+    if (pd->BTN_R1)       pressed |= PS2CELL_BTN_R1;
+    if (pd->BTN_TRIANGLE) pressed |= PS2CELL_BTN_TRIANGLE;
+    if (pd->BTN_CIRCLE)   pressed |= PS2CELL_BTN_CIRCLE;
+    if (pd->BTN_CROSS)    pressed |= PS2CELL_BTN_CROSS;
+    if (pd->BTN_SQUARE)   pressed |= PS2CELL_BTN_SQUARE;
 
     uint16_t suppress = 0u;
     if (port == 0) {
-        g_pad_sampled_seq++;
         suppress = ps2cell_overlay_handle_pad(pressed);
     }
     /* Active-low PS2 button bitmask synthesized from DualShock 3 (minus overlay-consumed keys) */
@@ -318,29 +338,29 @@ int scePadRead(int port, int slot, unsigned char *rdata) {
     uint16_t btns = (uint16_t)(~guest_pressed);
     rdata[2] = (uint8_t)(btns & 0xFFu);
     rdata[3] = (uint8_t)(btns >> 8);
-    rdata[4] = (uint8_t)pd.ANA_R_H;
-    rdata[5] = (uint8_t)pd.ANA_R_V;
-    rdata[6] = (uint8_t)pd.ANA_L_H;
-    rdata[7] = (uint8_t)pd.ANA_L_V;
+    rdata[4] = (uint8_t)pd->ANA_R_H;
+    rdata[5] = (uint8_t)pd->ANA_R_V;
+    rdata[6] = (uint8_t)pd->ANA_L_H;
+    rdata[7] = (uint8_t)pd->ANA_L_V;
     /* DualShock 2 analog pressure bytes (8..19), zeroed for overlay-suppressed buttons */
-    rdata[8]  = (guest_pressed & PS2CELL_BTN_RIGHT)    ? (pd.PRE_RIGHT    ? (uint8_t)pd.PRE_RIGHT    : 0xFFu) : 0x00u;
-    rdata[9]  = (guest_pressed & PS2CELL_BTN_LEFT)     ? (pd.PRE_LEFT     ? (uint8_t)pd.PRE_LEFT     : 0xFFu) : 0x00u;
-    rdata[10] = (guest_pressed & PS2CELL_BTN_UP)       ? (pd.PRE_UP       ? (uint8_t)pd.PRE_UP       : 0xFFu) : 0x00u;
-    rdata[11] = (guest_pressed & PS2CELL_BTN_DOWN)     ? (pd.PRE_DOWN     ? (uint8_t)pd.PRE_DOWN     : 0xFFu) : 0x00u;
-    rdata[12] = (guest_pressed & PS2CELL_BTN_TRIANGLE) ? (pd.PRE_TRIANGLE ? (uint8_t)pd.PRE_TRIANGLE : 0xFFu) : 0x00u;
-    rdata[13] = (guest_pressed & PS2CELL_BTN_CIRCLE)   ? (pd.PRE_CIRCLE   ? (uint8_t)pd.PRE_CIRCLE   : 0xFFu) : 0x00u;
-    rdata[14] = (guest_pressed & PS2CELL_BTN_CROSS)    ? (pd.PRE_CROSS    ? (uint8_t)pd.PRE_CROSS    : 0xFFu) : 0x00u;
-    rdata[15] = (guest_pressed & PS2CELL_BTN_SQUARE)   ? (pd.PRE_SQUARE   ? (uint8_t)pd.PRE_SQUARE   : 0xFFu) : 0x00u;
-    rdata[16] = (guest_pressed & PS2CELL_BTN_L1)       ? (pd.PRE_L1       ? (uint8_t)pd.PRE_L1       : 0xFFu) : 0x00u;
-    rdata[17] = (guest_pressed & PS2CELL_BTN_R1)       ? (pd.PRE_R1       ? (uint8_t)pd.PRE_R1       : 0xFFu) : 0x00u;
-    rdata[18] = (guest_pressed & PS2CELL_BTN_L2)       ? (pd.PRE_L2       ? (uint8_t)pd.PRE_L2       : 0xFFu) : 0x00u;
-    rdata[19] = (guest_pressed & PS2CELL_BTN_R2)       ? (pd.PRE_R2       ? (uint8_t)pd.PRE_R2       : 0xFFu) : 0x00u;
+    rdata[8]  = (guest_pressed & PS2CELL_BTN_RIGHT)    ? (pd->PRE_RIGHT    ? (uint8_t)pd->PRE_RIGHT    : 0xFFu) : 0x00u;
+    rdata[9]  = (guest_pressed & PS2CELL_BTN_LEFT)     ? (pd->PRE_LEFT     ? (uint8_t)pd->PRE_LEFT     : 0xFFu) : 0x00u;
+    rdata[10] = (guest_pressed & PS2CELL_BTN_UP)       ? (pd->PRE_UP       ? (uint8_t)pd->PRE_UP       : 0xFFu) : 0x00u;
+    rdata[11] = (guest_pressed & PS2CELL_BTN_DOWN)     ? (pd->PRE_DOWN     ? (uint8_t)pd->PRE_DOWN     : 0xFFu) : 0x00u;
+    rdata[12] = (guest_pressed & PS2CELL_BTN_TRIANGLE) ? (pd->PRE_TRIANGLE ? (uint8_t)pd->PRE_TRIANGLE : 0xFFu) : 0x00u;
+    rdata[13] = (guest_pressed & PS2CELL_BTN_CIRCLE)   ? (pd->PRE_CIRCLE   ? (uint8_t)pd->PRE_CIRCLE   : 0xFFu) : 0x00u;
+    rdata[14] = (guest_pressed & PS2CELL_BTN_CROSS)    ? (pd->PRE_CROSS    ? (uint8_t)pd->PRE_CROSS    : 0xFFu) : 0x00u;
+    rdata[15] = (guest_pressed & PS2CELL_BTN_SQUARE)   ? (pd->PRE_SQUARE   ? (uint8_t)pd->PRE_SQUARE   : 0xFFu) : 0x00u;
+    rdata[16] = (guest_pressed & PS2CELL_BTN_L1)       ? (pd->PRE_L1       ? (uint8_t)pd->PRE_L1       : 0xFFu) : 0x00u;
+    rdata[17] = (guest_pressed & PS2CELL_BTN_R1)       ? (pd->PRE_R1       ? (uint8_t)pd->PRE_R1       : 0xFFu) : 0x00u;
+    rdata[18] = (guest_pressed & PS2CELL_BTN_L2)       ? (pd->PRE_L2       ? (uint8_t)pd->PRE_L2       : 0xFFu) : 0x00u;
+    rdata[19] = (guest_pressed & PS2CELL_BTN_R2)       ? (pd->PRE_R2       ? (uint8_t)pd->PRE_R2       : 0xFFu) : 0x00u;
     return 32;
 }
 
 /* Fallback pad sampler called at frame flip ONLY when the guest has not polled libpad
- * for >= 4 consecutive frames (e.g. early boot / unpolled screens), so it never steals
- * an ioPadGetData sample from scePadRead during FMVs or gameplay! */
+ * for >= 4 consecutive frames (e.g. early boot / unpolled screens). Refreshes the shared
+ * non-destructive g_pad_cached[0] so scePadRead never misses a button press even on transition! */
 void ps2cell_ps3_poll_overlay_pad(void) {
     static uint32_t s_idle_frames = 0u;
     uint32_t cur_seq = g_pad_sampled_seq;
@@ -352,19 +372,19 @@ void ps2cell_ps3_poll_overlay_pad(void) {
     if (++s_idle_frames < 4u) {
         return;
     }
-    padData pd;
-    if (ioPadGetData(0, &pd) != 0 || pd.len == 0) {
+    if (!ps2cell_ps3_refresh_pad(0)) {
         return;
     }
+    const padData *pd = &g_pad_cached[0];
     uint16_t pressed = 0u;
-    if (pd.BTN_SELECT)   pressed |= PS2CELL_BTN_SELECT;
-    if (pd.BTN_UP)       pressed |= PS2CELL_BTN_UP;
-    if (pd.BTN_RIGHT)    pressed |= PS2CELL_BTN_RIGHT;
-    if (pd.BTN_DOWN)     pressed |= PS2CELL_BTN_DOWN;
-    if (pd.BTN_LEFT)     pressed |= PS2CELL_BTN_LEFT;
-    if (pd.BTN_L2)       pressed |= PS2CELL_BTN_L2;
-    if (pd.BTN_CIRCLE)   pressed |= PS2CELL_BTN_CIRCLE;
-    if (pd.BTN_CROSS)    pressed |= PS2CELL_BTN_CROSS;
+    if (pd->BTN_SELECT)   pressed |= PS2CELL_BTN_SELECT;
+    if (pd->BTN_UP)       pressed |= PS2CELL_BTN_UP;
+    if (pd->BTN_RIGHT)    pressed |= PS2CELL_BTN_RIGHT;
+    if (pd->BTN_DOWN)     pressed |= PS2CELL_BTN_DOWN;
+    if (pd->BTN_LEFT)     pressed |= PS2CELL_BTN_LEFT;
+    if (pd->BTN_L2)       pressed |= PS2CELL_BTN_L2;
+    if (pd->BTN_CIRCLE)   pressed |= PS2CELL_BTN_CIRCLE;
+    if (pd->BTN_CROSS)    pressed |= PS2CELL_BTN_CROSS;
     ps2cell_overlay_handle_pad(pressed);
 }
 

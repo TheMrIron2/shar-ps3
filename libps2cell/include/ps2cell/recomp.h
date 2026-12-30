@@ -79,8 +79,8 @@ typedef struct ps2_cpu {
     uint64_t     r_hi[32];     /* Upper 64 bits of R5900 128-bit GPRs (lq/sq/MMI) */
 
     /* Cache lines 6+ (cold COP2 VU0 Macro Mode) */
-    ps2_vec128_t vf[32];       /* VF00 = {0,0,0,1} */
-    float        vu0_acc[4];
+    ps2_vec128_t vf[32] __attribute__((aligned(16)));       /* VF00 = {0,0,0,1} */
+    float        vu0_acc[4] __attribute__((aligned(16)));
     uint32_t     vi[16];       /* VI00 = 0 */
     float        vu0_q;
     float        vu0_p;
@@ -186,6 +186,7 @@ void     ps2cell_ee_cpu_reacquire(int depth);
 void     ps2cell_ee_cpu_yield_if_wanted(void);
 int      ps2cell_ee_cpu_owner_tid(void);
 int      ps2cell_intr_enabled(void);
+extern volatile uint32_t g_ps2cell_ee_cpu_waiters;
 
 uint32_t ps2cell_mmio_rd32(uint32_t addr);
 uint64_t ps2cell_mmio_rd64(uint32_t addr);
@@ -199,20 +200,31 @@ void     ps2cell_recomp_mem_write(uint8_t *mem, uint32_t ee_addr, const void *sr
 void     ps2cell_recomp_mem_read(const uint8_t *mem, uint32_t ee_addr, void *dst, size_t len);
 
 /* Out-of-line slow-path accessors for uncached mirrors (0x20/0x30), Scratchpad (0x70), and MMIO (0x10-0x12).
- * Marking these __attribute__((cold)) pushes all slow-path call stubs into .text.unlikely,
- * dramatically shrinking hot .text footprint for Cell PPU's 32 KB L1 I-cache & 512 KB L2! */
-uint8_t  ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
-uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
-uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
-uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
-float    ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) __attribute__((cold));
-void     ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi) __attribute__((cold));
-void     ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) __attribute__((cold));
-void     ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) __attribute__((cold));
-void     ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) __attribute__((cold));
-void     ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) __attribute__((cold));
-void     ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) __attribute__((cold));
-void     ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) __attribute__((cold));
+ * Marking declarations __attribute__((cold)) in callers pushes slow-path call stubs into
+ * .text.unlikely (preserving Cell PPU's 32 KB L1 I-cache), while recomp_runtime.c defines
+ * PS2CELL_RECOMP_RUNTIME_IMPL so the Scratchpad leaf bodies themselves compile at full -O3! */
+#ifdef PS2CELL_RECOMP_RUNTIME_IMPL
+#define PS2_RECOMP_COLD_DECL
+#else
+#define PS2_RECOMP_COLD_DECL __attribute__((cold))
+#endif
+
+uint8_t  ps2_ee_rd8_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+uint16_t ps2_ee_rd16_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+uint32_t ps2_ee_rd32_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+uint64_t ps2_ee_rd64_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+float    ps2_ee_rdf32_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_rd128_slow(const uint8_t *mem, uint32_t qa, uint64_t *lo, uint64_t *hi) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr8_slow(uint8_t *mem, uint32_t a, uint8_t v) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr16_slow(uint8_t *mem, uint32_t a, uint16_t v) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr32_slow(uint8_t *mem, uint32_t a, uint32_t v) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr64_slow(uint8_t *mem, uint32_t a, uint64_t v) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wrf32_slow(uint8_t *mem, uint32_t a, float v) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr128_slow(uint8_t *mem, uint32_t qa, uint64_t lo, uint64_t hi) PS2_RECOMP_COLD_DECL;
+uint32_t ps2_ee_rd32_u_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr32_u_slow(uint8_t *mem, uint32_t a, uint32_t v) PS2_RECOMP_COLD_DECL;
+uint64_t ps2_ee_rd64_u_slow(const uint8_t *mem, uint32_t a) PS2_RECOMP_COLD_DECL;
+void     ps2_ee_wr64_u_slow(uint8_t *mem, uint32_t a, uint64_t v) PS2_RECOMP_COLD_DECL;
 
 /* ---------------- Fast Inline Guest Memory Accessors ----------------
  * Address map (PS2 EE physical / KUSEG / uncached mirrors):
@@ -606,6 +618,140 @@ static inline void ps2_ram_wr128(uint8_t *mem, uint32_t a, uint64_t lo, uint64_t
 #endif
 }
 
+/* Fused unaligned 64-bit / 32-bit helpers (for MIPS LDL+LDR / SDL+SDR / LWL+LWR / SWL+SWR pairs).
+ * Eliminates Read-Modify-Write + 2x 40-cycle Cell PPU Load-Hit-Store stalls on 4-byte-aligned
+ * struct/matrix copies (e.g. 4x4 float matrices) by emitting two clean aligned 32-bit stores! */
+static inline uint64_t ps2_ram_rd64_u(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    if (__builtin_expect((ma & 7u) == 0u, 1)) {
+        return ps2_rev_rd64(mem, ma);
+    }
+    if (__builtin_expect((ma & 3u) == 0u, 1)) {
+        uint64_t lo = (uint64_t)ps2_rev_rd32(mem, ma);
+        uint64_t hi = (uint64_t)ps2_rev_rd32(mem, (ma + 4u) & PS2_EE_RAM_MASK);
+        return lo | (hi << 32);
+    }
+    uint32_t sh = (ma & 7u) * 8u;
+    uint64_t w0 = ps2_rev_rd64(mem, ma & ~7u);
+    uint64_t w1 = ps2_rev_rd64(mem, ((ma + 7u) & ~7u) & PS2_EE_RAM_MASK);
+    return (w0 >> sh) | (w1 << (64u - sh));
+#else
+    return ps2_raw_rd64_le(mem + ma);
+#endif
+}
+
+static inline void ps2_ram_wr64_u(uint8_t *mem, uint32_t a, uint64_t v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    if (__builtin_expect((ma & 7u) == 0u, 1)) {
+        ps2_rev_wr64(mem, ma, v);
+        return;
+    }
+    if (__builtin_expect((ma & 3u) == 0u, 1)) {
+        ps2_rev_wr32(mem, ma, (uint32_t)v);
+        ps2_rev_wr32(mem, (ma + 4u) & PS2_EE_RAM_MASK, (uint32_t)(v >> 32));
+        return;
+    }
+    uint32_t sh = (ma & 7u) * 8u;
+    uint32_t a0 = ma & ~7u;
+    uint32_t a1 = ((ma + 7u) & ~7u) & PS2_EE_RAM_MASK;
+    uint64_t w0 = ps2_rev_rd64(mem, a0);
+    uint64_t w1 = ps2_rev_rd64(mem, a1);
+    ps2_rev_wr64(mem, a0, (w0 & ((1ULL << sh) - 1ULL)) | (v << sh));
+    ps2_rev_wr64(mem, a1, (w1 & (~0ULL << sh)) | (v >> (64u - sh)));
+#else
+    ps2_raw_wr64_le(mem + ma, v);
+#endif
+}
+
+static inline uint32_t ps2_ram_rd32_u(const uint8_t *mem, uint32_t a) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    if (__builtin_expect((ma & 3u) == 0u, 1)) {
+        return ps2_rev_rd32(mem, ma);
+    }
+    uint32_t sh = (ma & 3u) * 8u;
+    uint32_t w0 = ps2_rev_rd32(mem, ma & ~3u);
+    uint32_t w1 = ps2_rev_rd32(mem, ((ma + 3u) & ~3u) & PS2_EE_RAM_MASK);
+    return (w0 >> sh) | (w1 << (32u - sh));
+#else
+    return ps2_raw_rd32_le(mem + ma);
+#endif
+}
+
+static inline void ps2_ram_wr32_u(uint8_t *mem, uint32_t a, uint32_t v) {
+    uint32_t ma = a & PS2_EE_RAM_MASK;
+#if PS2CELL_RECOMP_REV_MEM
+    if (__builtin_expect((ma & 3u) == 0u, 1)) {
+        ps2_rev_wr32(mem, ma, v);
+        return;
+    }
+    uint32_t sh = (ma & 3u) * 8u;
+    uint32_t a0 = ma & ~3u;
+    uint32_t a1 = ((ma + 3u) & ~3u) & PS2_EE_RAM_MASK;
+    uint32_t w0 = ps2_rev_rd32(mem, a0);
+    uint32_t w1 = ps2_rev_rd32(mem, a1);
+    ps2_rev_wr32(mem, a0, (w0 & ((1u << sh) - 1u)) | (v << sh));
+    ps2_rev_wr32(mem, a1, (w1 & (~0u << sh)) | (v >> (32u - sh)));
+#else
+    ps2_raw_wr32_le(mem + ma, v);
+#endif
+}
+
+static inline uint64_t ps2_ee_rd64_u(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        return ps2_ram_rd64_u(mem, a);
+    }
+    return ps2_ee_rd64_u_slow(mem, a);
+}
+
+static inline void ps2_ee_wr64_u(uint8_t *mem, uint32_t a, uint64_t v) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
+        ps2_ram_wr64_u(mem, a, v);
+        return;
+    }
+    ps2_ee_wr64_u_slow(mem, a, v);
+}
+
+static inline uint32_t ps2_ee_rd32_u(const uint8_t *mem, uint32_t a) {
+    if (__builtin_expect((a & 0xDE000000u) == 0u, 1)) {
+        return ps2_ram_rd32_u(mem, a);
+    }
+    return ps2_ee_rd32_u_slow(mem, a);
+}
+
+static inline void ps2_ee_wr32_u(uint8_t *mem, uint32_t a, uint32_t v) {
+    if (__builtin_expect(((a & 0xFE000000u) == 0u) || ((a & 0xEE000000u) == 0x20000000u), 1)) {
+        ps2_ram_wr32_u(mem, a, v);
+        return;
+    }
+    ps2_ee_wr32_u_slow(mem, a, v);
+}
+
+/* Zero-memory pure 64-bit register R5900 QFSRV (Quadword Funnel Shift Right Variable).
+ * Eliminates 4x 40-cycle Cell PPU stack Load-Hit-Store stalls per QFSRV! */
+static inline void ps2_qfsrv(uint64_t rt_lo, uint64_t rt_hi, uint64_t rs_lo, uint64_t rs_hi,
+                             uint32_t sa_bits, uint64_t *out_lo, uint64_t *out_hi) {
+    uint32_t b = sa_bits & 127u;
+    if (b == 0u) {
+        *out_lo = rt_lo;
+        *out_hi = rt_hi;
+    } else if (b < 64u) {
+        uint32_t rb = 64u - b;
+        *out_lo = (rt_lo >> b) | (rt_hi << rb);
+        *out_hi = (rt_hi >> b) | (rs_lo << rb);
+    } else if (b == 64u) {
+        *out_lo = rt_hi;
+        *out_hi = rs_lo;
+    } else {
+        uint32_t lb = b - 64u;
+        uint32_t rb = 64u - lb;
+        *out_lo = (rt_hi >> lb) | (rs_lo << rb);
+        *out_hi = (rs_lo >> lb) | (rs_hi << rb);
+    }
+}
+
 /* PS2 R5900 COP1 / VU0 hardware-accurate float division & reciprocal sqrt:
  * R5900 has no NaN/Inf — dividing or RSQRT by ±0.0f yields ±FLT_MAX (0x7F7FFFFF / 0xFF7FFFFF)
  * so 0.0f * rsqrt(0.0f) == 0.0f instead of IEEE-754 0.0f * Inf == NaN (prevents camera/physics
@@ -655,6 +801,10 @@ typedef struct ps2_recomp_bench_result {
 } ps2_recomp_bench_result_t;
 
 void ps2cell_recomp_run_microbench(uint32_t iterations, ps2_recomp_bench_result_t *out);
+
+/* Clean-Room Tier 1B Standard PS2 Libc Bulk Memory HLE (Fast-ABI, zero byte-swap on REV_MEM!) */
+uint64_t ps2cell_hle_memcpy(ps2_cpu_t *ctx, uint8_t *mem, uint64_t dst, uint64_t src, uint64_t len);
+uint64_t ps2cell_hle_memset(ps2_cpu_t *ctx, uint8_t *mem, uint64_t dst, uint64_t ch, uint64_t len);
 
 /* Clean-Room Tier 1B Sony EE SDK libsif HLE Entry Points (auto-detected by ps2recomp_cell) */
 void ps2cell_hle_sif_init(void);

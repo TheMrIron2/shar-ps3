@@ -7,7 +7,7 @@
 
 static uint8_t *g_ee_ram = NULL;
 static uint32_t g_ee_ram_size = 0;
-static uint8_t *g_scratchpad = NULL;
+uint8_t *g_ps2cell_scratchpad = NULL;
 
 void *ps2cell_dma_alloc(size_t align, size_t size) {
     if (align < 128u) {
@@ -45,8 +45,8 @@ int ps2cell_mem_init(uint32_t ee_arena_bytes) {
     if (!g_ee_ram) {
         return -1;
     }
-    g_scratchpad = (uint8_t *)ps2cell_dma_alloc(128u, PS2_SCRATCHPAD_SIZE);
-    if (!g_scratchpad) {
+    g_ps2cell_scratchpad = (uint8_t *)ps2cell_dma_alloc(128u, PS2_SCRATCHPAD_SIZE);
+    if (!g_ps2cell_scratchpad) {
         ps2cell_dma_free(g_ee_ram);
         g_ee_ram = NULL;
         return -1;
@@ -56,9 +56,9 @@ int ps2cell_mem_init(uint32_t ee_arena_bytes) {
 }
 
 void ps2cell_mem_shutdown(void) {
-    ps2cell_dma_free(g_scratchpad);
+    ps2cell_dma_free(g_ps2cell_scratchpad);
     ps2cell_dma_free(g_ee_ram);
-    g_scratchpad = NULL;
+    g_ps2cell_scratchpad = NULL;
     g_ee_ram = NULL;
     g_ee_ram_size = 0;
 }
@@ -72,14 +72,14 @@ uint32_t ps2cell_ee_ram_size(void) {
 }
 
 uint8_t *ps2cell_scratchpad_base(void) {
-    return g_scratchpad;
+    return g_ps2cell_scratchpad;
 }
 
 void *ps2cell_ee_to_host(uint32_t ee_addr) {
     /* PS2 16 KB Scratchpad RAM (0x70000000 - 0x70003FFF) */
     if (ee_addr >= PS2_SCRATCHPAD_VA &&
         ee_addr < (PS2_SCRATCHPAD_VA + PS2_SCRATCHPAD_SIZE)) {
-        return g_scratchpad ? (g_scratchpad + (ee_addr - PS2_SCRATCHPAD_VA)) : NULL;
+        return g_ps2cell_scratchpad ? (g_ps2cell_scratchpad + (ee_addr - PS2_SCRATCHPAD_VA)) : NULL;
     }
     /* PS2 EE main RAM + uncached mirrors (0x20000000 / 0x30000000) */
     uint32_t masked = ee_addr & 0x0FFFFFFFu;
@@ -94,8 +94,8 @@ uint32_t ps2cell_host_to_ee(const void *host_ptr) {
         return 0;
     }
     const uint8_t *p = (const uint8_t *)host_ptr;
-    if (g_scratchpad && p >= g_scratchpad && p < (g_scratchpad + PS2_SCRATCHPAD_SIZE)) {
-        return PS2_SCRATCHPAD_VA + (uint32_t)(p - g_scratchpad);
+    if (g_ps2cell_scratchpad && p >= g_ps2cell_scratchpad && p < (g_ps2cell_scratchpad + PS2_SCRATCHPAD_SIZE)) {
+        return PS2_SCRATCHPAD_VA + (uint32_t)(p - g_ps2cell_scratchpad);
     }
     if (g_ee_ram && p >= g_ee_ram && p < (g_ee_ram + g_ee_ram_size)) {
         return (uint32_t)(p - g_ee_ram);

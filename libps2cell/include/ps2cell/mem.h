@@ -26,6 +26,7 @@ int   ps2cell_mem_init(uint32_t ee_arena_bytes);
 void  ps2cell_mem_shutdown(void);
 
 /* Arena accessors */
+extern uint8_t *g_ps2cell_scratchpad;
 uint8_t *ps2cell_ee_ram_base(void);
 uint32_t ps2cell_ee_ram_size(void);
 uint8_t *ps2cell_scratchpad_base(void);

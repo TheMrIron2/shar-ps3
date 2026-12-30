@@ -263,6 +263,8 @@ uint64_t ps2_vu1_hash_code(const uint64_t code[PS2_VU1_CODE_INSNS]);
 int      ps2_vu1_register_aot(uint64_t code_hash, ps2_vu1_aot_fn fn);
 int      ps2_vu1_run_interp(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles);
 int      ps2_vu1_run(ps2_vu1_t *vu, uint16_t start_pc, uint32_t max_cycles);
+int      ps2_vu0_callms_fast(ps2_vu1_t *vu0, uint16_t start_pc, void *ctx_vf_raw,
+                             float ctx_acc[4], uint32_t *out_rd_mask, uint32_t *out_wr_mask);
 
 /* VIF1 & DMAC */
 void ps2_vif1_init(ps2_vif1_t *vif, ps2_vu1_t *vu1, ps2_gs_t *gs);
