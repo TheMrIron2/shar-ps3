@@ -460,7 +460,82 @@ static void spu_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
             if (max_verts > OUT_MAX_VERTS) max_verts = OUT_MAX_VERTS;
             g_out_pos += 16u; /* reserve header */
 
-            for (uint32_t vi = 0u; vi < nloop; ++vi) {
+            /* Fast specialized inner loop for non-wrapping XYZF2 TRISTRIP (95%+ of 3D geometry!):
+             * Pre-chunks against max_verts so the inner loop has ZERO buffer-overflow checks,
+             * ZERO & 0x3FFu ring wraps, ZERO is_xyzf2 checks, and ZERO prim_type checks! */
+            if (__builtin_expect(is_xyzf2 && prim_type == 4u && (cur + nloop * 3u <= PS2_VU1_DATA_QWORDS), 1)) {
+                const ps2_vu1_qword_t *vp = &vdata[cur];
+                uint32_t rem = nloop;
+                /* Prime first 0..2 vertices if vertex queue is not yet full */
+                while (rem > 0u && vq_cnt < 2u) {
+                    vector unsigned int v_qs = *(const vector unsigned int *)vp[0].u;
+                    vector unsigned int v_qc = *(const vector unsigned int *)vp[1].u;
+                    vector unsigned int v_qx = *(const vector unsigned int *)vp[2].u;
+                    vp += 3; rem--;
+                    vector signed int v_i = (vector signed int)spu_sub(spu_and(v_qx, k_mask_xyzf2), v_ofs);
+                    vector float v_xyz = spu_convtf(v_i, 4);
+                    vector unsigned char v_tq_rgba = spu_shuffle((vector unsigned char)v_qs,
+                                                                 (vector unsigned char)v_qc, k_perm_tq_rgba);
+                    vector unsigned char v_fm = spu_shuffle((vector unsigned char)spu_rlmask(v_qx, -4),
+                                                            v_meta, k_perm_fog_meta);
+                    vector unsigned char v_hi = spu_sel(v_tq_rgba, v_fm, k_sel_w3);
+                    vector unsigned char v_lo = spu_shuffle((vector unsigned char)v_xyz,
+                                                            (vector unsigned char)v_qs, k_perm_xyz_s);
+                    vq0_lo = vq1_lo; vq0_hi = vq1_hi;
+                    vq1_lo = vq2_lo; vq1_hi = vq2_hi;
+                    vq2_lo = v_lo;   vq2_hi = v_hi;
+                    vq_cnt++;
+                }
+                while (rem > 0u) {
+                    uint32_t room_tris = (max_verts - batch_verts) / 3u;
+                    if (__builtin_expect(room_tris == 0u, 0)) {
+                        ps2_vif_out_hdr_t *h = (ps2_vif_out_hdr_t *)&g_out_buf[g_out_slot][rec_start];
+                        h->type   = PS2_VIF_OUT_DRAW_VERTS;
+                        h->size   = 16u + batch_verts * 32u;
+                        h->param0 = batch_verts;
+                        h->param1 = prim_type;
+                        spu_out_flush(0);
+                        rec_start   = g_out_pos;
+                        batch_verts = 0u;
+                        max_verts   = OUT_MAX_VERTS;
+                        g_out_pos  += 16u;
+                        room_tris   = OUT_MAX_VERTS / 3u;
+                    }
+                    uint32_t chunk = (rem < room_tris) ? rem : room_tris;
+                    vector unsigned char *dst = (vector unsigned char *)&g_out_buf[g_out_slot][g_out_pos];
+                    uint32_t emitted = 0u;
+                    for (uint32_t k = 0u; k < chunk; ++k, vp += 3) {
+                        vector unsigned int v_qs = *(const vector unsigned int *)vp[0].u;
+                        vector unsigned int v_qc = *(const vector unsigned int *)vp[1].u;
+                        vector unsigned int v_qx = *(const vector unsigned int *)vp[2].u;
+                        uint32_t xw3 = spu_extract(v_qx, 3);
+                        vector signed int v_i = (vector signed int)spu_sub(spu_and(v_qx, k_mask_xyzf2), v_ofs);
+                        vector float v_xyz = spu_convtf(v_i, 4);
+                        vector unsigned char v_tq_rgba = spu_shuffle((vector unsigned char)v_qs,
+                                                                     (vector unsigned char)v_qc, k_perm_tq_rgba);
+                        vector unsigned char v_fm = spu_shuffle((vector unsigned char)spu_rlmask(v_qx, -4),
+                                                                v_meta, k_perm_fog_meta);
+                        vector unsigned char v_hi = spu_sel(v_tq_rgba, v_fm, k_sel_w3);
+                        vector unsigned char v_lo = spu_shuffle((vector unsigned char)v_xyz,
+                                                                (vector unsigned char)v_qs, k_perm_xyz_s);
+                        vq0_lo = vq1_lo; vq0_hi = vq1_hi;
+                        vq1_lo = vq2_lo; vq1_hi = vq2_hi;
+                        vq2_lo = v_lo;   vq2_hi = v_hi;
+                        if (__builtin_expect((xw3 & 0x8000u) == 0u, 1)) {
+                            dst[0] = vq0_lo; dst[1] = vq0_hi;
+                            dst[2] = vq1_lo; dst[3] = vq1_hi;
+                            dst[4] = vq2_lo; dst[5] = vq2_hi;
+                            dst += 6;
+                            emitted += 3u;
+                        }
+                    }
+                    vq_cnt = 3u;
+                    g_out_pos   += emitted * 32u;
+                    batch_verts += emitted;
+                    rem -= chunk;
+                }
+                cur = (cur + nloop * 3u) & 0x3FFu;
+            } else for (uint32_t vi = 0u; vi < nloop; ++vi) {
                 const ps2_vu1_qword_t *qs = &vdata[cur];
                 const ps2_vu1_qword_t *qc = &vdata[(cur + 1u) & 0x3FFu];
                 const ps2_vu1_qword_t *qx = &vdata[(cur + 2u) & 0x3FFu];

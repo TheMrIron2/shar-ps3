@@ -132,6 +132,84 @@ static inline void dmac_push_vif1_mfifo_spu(const uint8_t *mem, uint32_t ring_ad
     }
 }
 
+/* Zero-double-byte-reverse fast path for fromSPR -> MFIFO -> VIF1 on SPE 1:
+ * When the MFIFO ring is caught up (VIF1.tadr == fromSPR.madr) and all DMA tags
+ * in the Scratchpad transfer are self-contained (CNT/REF/REFS/REFE/END within
+ * [0, bytes]), stream directly from L1-cached forward-LE Scratchpad into SPE 1's
+ * input ring — eliminating BOTH the Scratchpad->reversed-RAM write AND the
+ * reversed-RAM->LE-ring read on every single MFIFO packet! */
+static int dmac_try_direct_spr_mfifo_vif1(const uint8_t *mem, const uint8_t *spr_chunk, uint32_t bytes) {
+    uint32_t pos = 0u;
+    int saw_end = 0;
+    while (pos < bytes) {
+        if (pos + 16u > bytes) return 0;
+        uint32_t w0  = ps2_rd_le32(spr_chunk + pos);
+        uint32_t qwc = w0 & 0xFFFFu;
+        uint32_t id  = (w0 >> 28) & 7u;
+        uint32_t pay = qwc * 16u;
+        if (id == 1u) { /* CNT */
+            if (pos + 16u + pay > bytes) return 0;
+            pos += 16u + pay;
+        } else if (id == 3u || id == 4u) { /* REF / REFS */
+            pos += 16u;
+        } else if (id == 0u) { /* REFE */
+            pos += 16u;
+            saw_end = 1;
+            break;
+        } else if (id == 7u) { /* END */
+            if (pos + 16u + pay > bytes) return 0;
+            pos += 16u + pay;
+            saw_end = 1;
+            break;
+        } else {
+            return 0; /* NEXT/CALL/RET: fall back to EE-RAM ring */
+        }
+    }
+    if (pos != bytes) return 0;
+
+    ps2_dmac_chan_regs_t *vr = &g_dmac[SCE_DMA_VIF1];
+    bool tte = ((vr->chcr >> 6) & 1u) != 0u;
+    pos = 0u;
+    while (pos < bytes) {
+        uint32_t w0  = ps2_rd_le32(spr_chunk + pos);
+        uint32_t w1  = ps2_rd_le32(spr_chunk + pos + 4u);
+        uint32_t qwc = w0 & 0xFFFFu;
+        uint32_t id  = (w0 >> 28) & 7u;
+        uint32_t pay = qwc * 16u;
+
+        if (tte) {
+            ps2cell_vif_spu_push_words_deferred(spr_chunk + pos + 8u, 2u);
+        }
+        if (id == 0u || id == 3u || id == 4u) {
+            if (pay > 0u) {
+                dmac_push_vif1_bus_spu(mem, w1, pay, 1);
+            }
+            pos += 16u;
+        } else {
+            if (pay > 0u) {
+                const uint8_t *src = spr_chunk + pos + 16u;
+                uint32_t rem = pay;
+                while (rem > 0u) {
+                    uint32_t chunk = 0u;
+                    uint8_t *dst = ps2cell_vif_spu_reserve_in(rem, &chunk);
+                    memcpy(dst, src, chunk);
+                    ps2cell_vif_spu_commit_in_deferred(chunk);
+                    src += chunk;
+                    rem -= chunk;
+                }
+            }
+            pos += 16u + pay;
+        }
+        if (id == 0u || id == 7u) break;
+    }
+    if (saw_end) {
+        g_mfifo_armed = 0;
+        vr->chcr &= ~(1u << 8);
+    }
+    ps2cell_vif_spu_flush_in();
+    return 1;
+}
+
 static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
     ps2_dmac_chan_regs_t *r = &g_dmac[ch];
     bool tte = ((r->chcr >> 6) & 1u) != 0u;
@@ -444,26 +522,42 @@ static void dmac_kick_channel(int ch) {
         if (spr && bytes > 0u) {
             uint32_t mfd = (g_dmac_ctrl >> 2) & 3u;
             if (ch == SCE_DMA_fromSPR && (mfd == 2u || mfd == 3u) && g_dmac_rbsr != 0u) {
-                /* Write into MFIFO ring buffer with wrap-around */
                 uint32_t ring_size = g_dmac_rbsr + 16u;
-                uint32_t cur = mfifo_wrap(r->madr);
+                uint32_t cur  = mfifo_wrap(r->madr);
                 uint32_t soff = r->sadr & 0x3FFFu;
-                uint32_t rem = bytes;
-                while (rem > 0u) {
-                    uint32_t chunk = (g_dmac_rbor + ring_size) - cur;
-                    if (chunk > rem) chunk = rem;
-                    if (soff + chunk <= PS2_SCRATCHPAD_SIZE) {
-                        ps2cell_recomp_mem_write(mem, cur, spr + soff, chunk);
+                /* Fast path: stream self-contained fromSPR -> MFIFO -> VIF1 directly from
+                 * L1-cached forward-LE Scratchpad into SPE 1's input ring (0 EE-RAM round-trip!) */
+                if (mfd == 2u && g_mfifo_armed && ps2cell_vif_spu_active() &&
+                    (ring_size & (ring_size - 1u)) == 0u &&
+                    mfifo_wrap(g_dmac[SCE_DMA_VIF1].tadr) == cur &&
+                    soff + bytes <= PS2_SCRATCHPAD_SIZE &&
+                    dmac_try_direct_spr_mfifo_vif1(mem, spr + soff, bytes))
+                {
+                    uint32_t next_madr = mfifo_wrap(cur + bytes);
+                    r->madr = next_madr;
+                    r->sadr = (soff + bytes) & 0x3FFFu;
+                    r->qwc  = 0u;
+                    g_dmac[SCE_DMA_VIF1].tadr = next_madr;
+                    g_dmac[SCE_DMA_VIF1].qwc  = 0u;
+                } else {
+                    /* Write into MFIFO ring buffer with wrap-around */
+                    uint32_t rem = bytes;
+                    while (rem > 0u) {
+                        uint32_t chunk = (g_dmac_rbor + ring_size) - cur;
+                        if (chunk > rem) chunk = rem;
+                        if (soff + chunk <= PS2_SCRATCHPAD_SIZE) {
+                            ps2cell_recomp_mem_write(mem, cur, spr + soff, chunk);
+                        }
+                        cur  = mfifo_wrap(cur + chunk);
+                        soff = (soff + chunk) & 0x3FFFu;
+                        rem -= chunk;
                     }
-                    cur  = mfifo_wrap(cur + chunk);
-                    soff = (soff + chunk) & 0x3FFFu;
-                    rem -= chunk;
-                }
-                r->madr = cur;
-                r->sadr = soff;
-                r->qwc  = 0u;
-                if (g_mfifo_armed) {
-                    dmac_drain_mfifo((mfd == 2u) ? SCE_DMA_VIF1 : SCE_DMA_GIF, mem);
+                    r->madr = cur;
+                    r->sadr = soff;
+                    r->qwc  = 0u;
+                    if (g_mfifo_armed) {
+                        dmac_drain_mfifo((mfd == 2u) ? SCE_DMA_VIF1 : SCE_DMA_GIF, mem);
+                    }
                 }
             } else {
                 if ((r->sadr & 0x3FFFu) + bytes <= PS2_SCRATCHPAD_SIZE) {
