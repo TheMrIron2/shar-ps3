@@ -194,6 +194,15 @@ bool ps2cell_poll_system(void) {
     return !g_exit_requested;
 }
 
+void ps2cell_request_exit(void) {
+    g_exit_requested = true;
+    if (g_log_lock_inited) {
+        sysMutexLock(g_log_lock, 0);
+        if (g_log_fd >= 0) sysLv2FsFsync(g_log_fd);
+        sysMutexUnlock(g_log_lock);
+    }
+}
+
 void ps2cell_log(const char *fmt, ...) {
     char buf[512];
     va_list ap;

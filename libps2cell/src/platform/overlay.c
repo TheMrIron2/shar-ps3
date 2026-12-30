@@ -113,18 +113,19 @@ static const uint8_t k_font8x8[95][8] = {
 
 /* ---------------- Resolution Presets & State ---------------- */
 
-#define MAX_RES_PRESETS 6
+#define MAX_RES_PRESETS 4
 typedef struct {
     uint32_t w;
     uint32_t h;
-    char     label[24];
+    char     label[32];
 } res_preset_t;
 
 enum {
-    MENU_ROW_PERF = 0,
-    MENU_ROW_RES  = 1,
-    MENU_ROW_CLOSE = 2,
-    MENU_ROW_COUNT = 3
+    MENU_ROW_PERF  = 0,
+    MENU_ROW_RES   = 1,
+    MENU_ROW_EXIT  = 2,
+    MENU_ROW_CLOSE = 3,
+    MENU_ROW_COUNT = 4
 };
 
 static uint32_t     g_disp_w = 1920u;
@@ -177,11 +178,12 @@ void ps2cell_overlay_set_display_size(uint32_t disp_w, uint32_t disp_h) {
     g_disp_h = disp_h;
     g_preset_cnt = 0u;
     g_preset_idx = 0u;
-    add_preset(disp_w, disp_h, "Native");
-    add_preset(1600u, 900u, "900p");
-    add_preset(1280u, 720u, "720p");
-    add_preset(960u,  540u, "540p");
-    add_preset(640u,  448u, "PS2");
+    add_preset(1920u, 1080u, "1080p");
+    add_preset(1280u,  720u, "720p");
+    add_preset( 640u,  448u, "PS2");
+    if (g_preset_cnt == 0u) {
+        add_preset(disp_w, disp_h, "Native");
+    }
     g_menu_serial++;
     g_hud_serial++;
 }
@@ -267,6 +269,12 @@ uint16_t ps2cell_overlay_handle_pad(uint16_t btns) {
                         g_presets[g_preset_idx].label);
             g_menu_serial++;
             g_hud_serial++;
+        } else if (g_menu_row == MENU_ROW_EXIT && act_cross) {
+            ps2cell_log("ps2cell_overlay: Exit to XMB requested\n");
+            g_menu_open = false;
+            g_closing_mask |= PS2CELL_BTN_CROSS;
+            g_menu_serial++;
+            ps2cell_request_exit();
         } else if (g_menu_row == MENU_ROW_CLOSE && act_cross) {
             g_menu_open = false;
             g_closing_mask |= PS2CELL_BTN_CROSS;
@@ -393,7 +401,7 @@ bool ps2cell_overlay_render_argb8(uint32_t *buf, uint32_t *out_hud_w, uint32_t *
     const uint32_t hud_w  = 432u;
     const uint32_t hud_h  = 72u;
     const uint32_t menu_w = 464u;
-    const uint32_t menu_h = 168u;
+    const uint32_t menu_h = 172u;
 
     if (out_hud_w)  *out_hud_w  = g_perf_enabled ? hud_w  : 0u;
     if (out_hud_h)  *out_hud_h  = g_perf_enabled ? hud_h  : 0u;
@@ -414,7 +422,7 @@ bool ps2cell_overlay_render_argb8(uint32_t *buf, uint32_t *out_hud_w, uint32_t *
         uint32_t rw = 0u, rh = 0u;
         ps2cell_overlay_get_render_size(&rw, &rh);
 
-        char line1[64], line2[64], line3[64];
+        char line1[64], line2[96], line3[80];
         snprintf(line1, sizeof(line1), "FPS: %2u.%u   RES: %ux%u",
                  fps / 10u, fps % 10u, rw, rh);
         snprintf(line2, sizeof(line2), "CPU:%u.%u DMAC:%u.%u SPU:%u.%u RSX:%u.%ums",
@@ -449,22 +457,24 @@ bool ps2cell_overlay_render_argb8(uint32_t *buf, uint32_t *out_hud_w, uint32_t *
         snprintf(row_text[0], sizeof(row_text[0]), "Perf Overlay : < %s >",
                  g_perf_enabled ? "ON " : "OFF");
         snprintf(row_text[1], sizeof(row_text[1]), "Resolution   : < %s >", res_lbl);
-        snprintf(row_text[2], sizeof(row_text[2]), "Close Menu");
+        snprintf(row_text[2], sizeof(row_text[2]), "Exit to XMB");
+        snprintf(row_text[3], sizeof(row_text[3]), "Close Menu");
 
         for (int r = 0; r < MENU_ROW_COUNT; ++r) {
-            uint32_t ry = y0 + 38u + (uint32_t)r * 28u;
+            uint32_t ry = y0 + 34u + (uint32_t)r * 24u;
             bool sel = (r == g_menu_row);
             if (sel) {
-                osd_fill_rect(buf, 8u, ry - 2u, menu_w - 16u, 22u, COL_SEL_BG);
+                osd_fill_rect(buf, 8u, ry - 2u, menu_w - 16u, 20u, COL_SEL_BG);
             }
-            osd_draw_text(buf, 16u, ry + 1u, sel ? ">" : " ", COL_YELLOW, 2u);
-            osd_draw_text(buf, 36u, ry + 5u, row_text[r], sel ? COL_WHITE : COL_GRAY, 1u);
+            osd_draw_text(buf, 16u, ry, sel ? ">" : " ", COL_YELLOW, 2u);
+            uint32_t rcol = (r == MENU_ROW_EXIT && sel) ? COL_YELLOW : (sel ? COL_WHITE : COL_GRAY);
+            osd_draw_text(buf, 36u, ry + 4u, row_text[r], rcol, 1u);
         }
 
-        char log_line[64];
+        char log_line[80];
         snprintf(log_line, sizeof(log_line), "Log: %.50s", g_log_status);
-        osd_draw_text(buf, 14u, y0 + 128u, log_line, COL_GRAY, 1u);
-        osd_draw_text(buf, 14u, y0 + 146u,
+        osd_draw_text(buf, 14u, y0 + 134u, log_line, COL_GRAY, 1u);
+        osd_draw_text(buf, 14u, y0 + 152u,
                       "D-Pad:Nav/Change  X:Select  O/SELECT+L2:Close", COL_CYAN, 1u);
 
         g_drawn_menu = g_menu_serial;

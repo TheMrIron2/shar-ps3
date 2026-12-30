@@ -1462,6 +1462,49 @@ def detect_libc_mem_hooks(elf: PS2Elf, funcs: List[Tuple[int, int]]) -> Dict[int
     return hooks
 
 
+def detect_bios_syscall_hooks(elf: PS2Elf, funcs: List[Tuple[int, int]]) -> Dict[int, Tuple[str, List[int], str]]:
+    """
+    Game-agnostic detector for standard Sony PS2 EE BIOS syscall stubs:
+        addiu $v1, $zero, IMM  (0x2403xxxx)
+        syscall                (0x0000000c)
+        jr $ra                 (0x03e00008)
+        nop                    (0x00000000)
+    Routes hot kernel primitives (GetThreadId, WaitSema, SignalSema, PollSema, FlushCache,
+    GsGetIMR/GsPutIMR) to direct fast-ABI C helpers with ZERO ctx->r[] spills and ZERO
+    interprocedural may_read/may_write poisoning of callers!
+    """
+    BIOS_FAST_MAP = {
+        0x2F: ("ps2cell_hle_get_thread_id", [],  "r2"),
+        0x42: ("ps2cell_hle_signal_sema",   [4], "r2"),
+        0x43: ("ps2cell_hle_isignal_sema",  [4], "r2"),
+        0x44: ("ps2cell_hle_wait_sema",     [4], "r2"),
+        0x45: ("ps2cell_hle_poll_sema",     [4], "r2"),
+        0x46: ("ps2cell_hle_poll_sema",     [4], "r2"),
+        0x64: ("ps2cell_hle_flush_cache",   [4], "void"),
+        0x70: ("ps2cell_hle_gs_get_imr",    [],  "r2"),
+        0x71: ("ps2cell_hle_gs_put_imr",    [4], "r2"),
+    }
+    hooks: Dict[int, Tuple[str, List[int], str]] = {}
+    for st, en in funcs:
+        n = (en - st) // 4
+        if n < 3 or n > 5:
+            continue
+        w0 = elf.insn_at(st)
+        w1 = elf.insn_at(st + 4)
+        w2 = elf.insn_at(st + 8)
+        if (w0 & 0xFFFF0000) == 0x24030000 and w1 == 0x0000000C and w2 == 0x03E00008:
+            # Verify delay slot (and any trailing alignment padding) is strictly NOP
+            if any(elf.insn_at(st + 4 * k) != 0 for k in range(3, n)):
+                continue
+            imm = w0 & 0xFFFF
+            if imm >= 0x8000:
+                imm -= 0x10000
+            num = abs(imm)
+            if num in BIOS_FAST_MAP:
+                hooks[st] = BIOS_FAST_MAP[num]
+    return hooks
+
+
 _RE_R_REF = re.compile(r"(?<![>.])\br\[(\d+)\]")
 _RE_F_REF = re.compile(r"(?<![>.])\bf\[(\d+)\]")
 _RE_R_WRITE = re.compile(r"(?<![>.])\br\[(\d+)\]\s*=(?!=)")
@@ -2287,15 +2330,18 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
     }
 
 
-# Standard MIPS EABI callee-saved masks across indirect JALR calls (C++ vtable methods / callbacks):
+# Standard MIPS EABI64 callee-saved & argument masks across indirect JALR calls (C++ vtables / callbacks):
 # Callee-saved: s0..s7 (r16..r23), gp (r28), sp (r29), fp (r30), and f20..f31.
-# Fast-indirect JALR passes a0..a3 (r4..r7) and sp (r29) in PPC64 regs r5..r9 and returns v0 (r2) in r3!
+# Fast-indirect JALR passes a0..a3 (r4..r7) and sp (r29) in PPC64 regs r5..r9 and returns v0 (r2) in r3.
+# Only EABI arguments (a4..a7 = r8..r11, gp = r28, f12..f19, optional ra = r31) can be read via ctx->;
+# caller-saved scratch regs (r1, r2, r3, r12..r15, r24, r25, f0..f11, f_acc, fcr31) are NEVER inputs!
 JALR_FAST_ARG_R     = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 29)
 JALR_CALLEE_SAVED_R = (0xFF << 16) | (1 << 28) | (1 << 29) | (1 << 30)
-JALR_READ_R_MASK    = ALL_R_MASK & ~((0xFF << 16) | (1 << 30))
+JALR_READ_R_MASK    = (0xFF << 4) | (1 << 28) | (1 << 29) | (1 << 31)
 JALR_WRITE_R_MASK   = ALL_R_MASK & ~JALR_CALLEE_SAVED_R
-JALR_READ_F_MASK    = 0x000FFFFF  # f0..f19
+JALR_READ_F_MASK    = 0x000FF000  # f12..f19 ONLY (EABI float args; never f0..f11!)
 JALR_WRITE_F_MASK   = 0x000FFFFF  # f0..f19
+JALR_READ_M_MASK    = 0           # f_acc & fcr31 are never inputs to a JALR call!
 
 
 def _rebuild_ir_after_elision_change(ir: dict) -> None:
@@ -2363,7 +2409,8 @@ def compute_interprocedural_summaries(irs: Dict[int, dict], jalr_needs_ra: bool 
                 km = (1 if ir["facc_killed"] else 0) | (2 if ir["fpc_killed"] else 0)
                 rm = _to_mask(ir["r_entry_load"]) | (jalr_rd_r & ~kr)
                 fm = _to_mask(ir["f_entry_load"]) | (JALR_READ_F_MASK & ~kf)
-                may_read[st] = (rm, fm, ALL_M_MASK)
+                mm = (1 if ir["facc_entry_load"] else 0) | (2 if (ir["fpc_entry_load"] or ir["has_cfc1_ctc1"]) else 0)
+                may_read[st] = (rm, fm, mm)
 
                 wm_r = (_to_mask(ir["r_written"]) | jalr_wr_r) & ~pr_r
                 wm_f = (_to_mask(ir["f_written"]) | JALR_WRITE_F_MASK) & ~pr_f
@@ -2527,6 +2574,9 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         fargs = ", ".join(["ctx", "mem"] + [f"r{k}" for k in hargs])
         iargs = ", ".join(["ctx", "mem"] + [_IND_PARAM_MAP[k] for k in hargs])
         prof_l = f"    ctx->prof_pc = 0x{st:08x}U;\n" if prof_pc else ""
+        if hret == "void":
+            return (f"{fproto} {{\n{prof_l}    {hfn}({fargs});\n}}\n"
+                    f"uint64_t fn_{st:08x}({_IND_SIG_PARAMS}) {{\n{prof_l}    {hfn}({iargs}); return 0ULL;\n}}")
         return (f"{fproto} {{\n{prof_l}    return {hfn}({fargs});\n}}\n"
                 f"uint64_t fn_{st:08x}({_IND_SIG_PARAMS}) {{\n{prof_l}    return {hfn}({iargs});\n}}")
 
@@ -2559,6 +2609,13 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     r_written_set = set(ir["r_written"])
     f_written_set = set(ir["f_written"])
     body = ir["body"]
+    # Localize ctx->r_hi[k] into C local r{k}_hi to eliminate 40-cycle Cell LHS stalls
+    # on every 128-bit LQ->SQ quadword copy loop (e.g. VIF1 packet / matrix copies)!
+    rhi_regs = sorted({int(m) for m in re.findall(r"\bctx->r_hi\[(\d+)\]", body)})
+    if rhi_regs:
+        body = re.sub(r"\bctx->r_hi\[(\d+)\]", r"r\1_hi", body)
+    rhi_flush_str  = " ".join(f"ctx->r_hi[{k}] = r{k}_hi;" for k in rhi_regs)
+    rhi_reload_str = " ".join(f"r{k}_hi = ctx->r_hi[{k}];" for k in rhi_regs)
     for m in _RE_CALL_DIRECT_MARKER.finditer(body):
         csig = fast_sigs.get(int(m.group(2), 16))
         if csig:
@@ -2576,7 +2633,7 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     r_written = sorted(r_written_set)
     f_written = sorted(f_written_set)
 
-    def make_flush(rmask: int, fmask: int, mmask: int, include_fast_args: bool = True) -> str:
+    def make_flush(rmask: int, fmask: int, mmask: int, include_fast_args: bool = True, flush_rhi: bool = False) -> str:
         rsrc = r_flushable if include_fast_args else r_written
         fsrc = f_flushable if include_fast_args else f_written
         parts = [f"ctx->r[{i}] = r{i};" for i in rsrc if (rmask & (1 << i))]
@@ -2585,15 +2642,19 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
             parts.append("ctx->f_acc = f_acc;")
         if fpc_written and (mmask & 2):
             parts.append("ctx->fcr31 = (ctx->fcr31 & ~(1U << 23)) | (fp_c << 23);")
+        if flush_rhi and rhi_flush_str:
+            parts.append(rhi_flush_str)
         return " ".join(parts) if parts else "/* flush */"
 
-    def make_reload(rmask: int, fmask: int, mmask: int) -> str:
+    def make_reload(rmask: int, fmask: int, mmask: int, reload_rhi: bool = False) -> str:
         parts = [f"r{i} = ctx->r[{i}];" for i in r_used if (rmask & (1 << i))]
         parts += [f"f{j} = ctx->f[{j}];" for j in f_used if (fmask & (1 << j))]
         if facc_used and (mmask & 1):
             parts.append("f_acc = ctx->f_acc;")
         if fpc_used and (mmask & 2):
             parts.append("fp_c = (ctx->fcr31 >> 23) & 1U;")
+        if reload_rhi and rhi_reload_str:
+            parts.append(rhi_reload_str)
         return " ".join(parts) if parts else "/* reload */"
 
     # Track which ctx->r[] / ctx->f[] slots this function modifies internally via inner calls
@@ -2632,10 +2693,10 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
     elif my_ret_kind == "f0":
         ret_f_mask &= ~(1 << 0)
 
-    flush_full = make_flush(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK, include_fast_args=True)
-    flush_jalr = make_flush(jalr_rd_r, JALR_READ_F_MASK, ALL_M_MASK, include_fast_args=True)
-    flush_ret  = make_flush(ret_r_mask, ret_f_mask, out_m_live, include_fast_args=False)
-    reload_full = make_reload(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK)
+    flush_full = make_flush(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK, include_fast_args=True, flush_rhi=True)
+    flush_jalr = make_flush(jalr_rd_r, JALR_READ_F_MASK, JALR_READ_M_MASK, include_fast_args=True, flush_rhi=True)
+    flush_ret  = make_flush(ret_r_mask, ret_f_mask, out_m_live, include_fast_args=False, flush_rhi=True)
+    reload_full = make_reload(ALL_R_MASK, ALL_F_MASK, ALL_M_MASK, reload_rhi=True)
 
     prof_restore = f" ctx->prof_pc = 0x{st:08x}U;" if prof_pc else ""
 
@@ -2650,7 +2711,7 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         if csig is None:
             # Call fast-indirect entry directly passing a0..a3, sp in PPC64 regs!
             mr_r_no_args = mr_r & ~JALR_FAST_ARG_R
-            fl = make_flush(mr_r_no_args, mr_f, mr_m, include_fast_args=True)
+            fl = make_flush(mr_r_no_args, mr_f, mr_m, include_fast_args=True, flush_rhi=True)
             iargs = [f"r{k}" if k in r_used_set else f"ctx->r[{k}]" for k in (4, 5, 6, 7, 29)]
             call_expr = f"fn_{tgt:08x}(ctx, mem, " + ", ".join(iargs) + ")"
             rl_r = mw_r & c_ret_r & la_r
@@ -2661,14 +2722,14 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
                 call_stmt = f"ctx->r[2] = {call_expr};"
             else:
                 call_stmt = f"(void){call_expr};"
-            rl = make_reload(rl_r, mw_f & c_ret_f & la_f, mw_m & c_ret_m & la_m)
+            rl = make_reload(rl_r, mw_f & c_ret_f & la_f, mw_m & c_ret_m & la_m, reload_rhi=True)
             return f"{fl} {call_stmt}{prof_restore} {rl}"
         c_fr, c_ff, c_rk = csig
         for k in c_fr:
             mr_r &= ~(1 << k)
         for k in c_ff:
             mr_f &= ~(1 << k)
-        fl = make_flush(mr_r, mr_f, mr_m, include_fast_args=True)
+        fl = make_flush(mr_r, mr_f, mr_m, include_fast_args=True, flush_rhi=True)
         cargs = ["ctx", "mem"]
         cargs += [f"r{k}" if k in r_used_set else f"ctx->r[{k}]" for k in c_fr]
         cargs += [f"f{k}" if k in f_used_set else f"ctx->f[{k}]" for k in c_ff]
@@ -2695,7 +2756,7 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
                 rl_f &= ~(1 << 0)
         else:
             call_stmt = f"{call_str};"
-        rl = make_reload(rl_r, rl_f, mw_m & c_ret_m & la_m)
+        rl = make_reload(rl_r, rl_f, mw_m & c_ret_m & la_m, reload_rhi=True)
         return f"{fl} {call_stmt}{prof_restore} {rl}"
 
     def subst_jalr_call(m: re.Match) -> str:
@@ -2714,7 +2775,7 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
         else:
             call_stmt = f"(void){call_expr};"
             rl_r &= ~(1 << 2)
-        rl = make_reload(rl_r, ((1 << 0) | (1 << 1)) & la_f, ALL_M_MASK & la_m)
+        rl = make_reload(rl_r, ((1 << 0) | (1 << 1)) & la_f, ALL_M_MASK & la_m, reload_rhi=True)
         return f"{flush_jalr} {call_stmt}{prof_restore} {rl}"
 
     body = _RE_CALL_DIRECT_MARKER.sub(subst_direct_call, body)
@@ -2757,6 +2818,8 @@ def emit_function_c(ir: dict, may_read: Dict[int, Tuple[int, int, int]],
             dl.append("    float f_acc = " + ("ctx->f_acc;" if ir["facc_entry_load"] else "0.0f;"))
         if fpc_used:
             dl.append("    uint32_t fp_c = " + ("(ctx->fcr31 >> 23) & 1U;" if ir["fpc_entry_load"] else "0U;"))
+        if rhi_regs:
+            dl.append("    uint64_t " + ", ".join(f"r{k}_hi = ctx->r_hi[{k}]" for k in rhi_regs) + ";")
         # For non-fast indirect-entry functions: pass through any unused a0..a3/sp read by child callees
         if not is_fast_body:
             pt = [f"ctx->r[{k}] = {_IND_PARAM_MAP[k]};" for k in (4, 5, 6, 7, 29)
@@ -2868,13 +2931,17 @@ def main() -> int:
     fn_starts = {st for st, _ in funcs}
     sdk_hooks = detect_sdk_sif_hooks(elf, funcs)
     fast_hooks = detect_libc_mem_hooks(elf, funcs)
+    bios_hooks = detect_bios_syscall_hooks(elf, funcs)
+    for k, v in bios_hooks.items():
+        if k not in sdk_hooks and k not in fast_hooks:
+            fast_hooks[k] = v
     ram_sp_gp = verify_ram_sp_gp(elf)
     rhi_written_regs = verify_rhi_written_regs(elf)
     funcs_needing_ra = detect_funcs_needing_ra(elf, funcs)
     jalr_needs_ra = bool(funcs_needing_ra & elf.rodata_text_ptrs)
     print(f"ps2recomp_cell: auto-detected {len(sdk_hooks)} Sony libsif HLE hooks: " +
           ", ".join(f"{v}@0x{k:08x}" for k, v in sorted(sdk_hooks.items())))
-    print(f"ps2recomp_cell: auto-detected {len(fast_hooks)} fast-ABI libc HLE hooks: " +
+    print(f"ps2recomp_cell: auto-detected {len(fast_hooks)} fast-ABI HLE hooks ({len(bios_hooks)} BIOS + {len(fast_hooks) - len(bios_hooks)} libc): " +
           ", ".join(f"{v[0]}@0x{k:08x}" for k, v in sorted(fast_hooks.items())))
     print(f"ps2recomp_cell: verified $sp/$gp RAM-bound fast path = {ram_sp_gp}, r_hi written regs = {sorted(rhi_written_regs)}, funcs_needing_ra = {len(funcs_needing_ra)} (jalr_needs_ra={jalr_needs_ra})")
 
@@ -2896,7 +2963,7 @@ def main() -> int:
     # callbacks / vtables living in .data or computed via lui+addiu never lose return values;
     # dead caller-saved scratch/arg regs (r1, r4..r15, r24, r25, f2..f19) are never flushed!
     jalr_rd_r = JALR_READ_R_MASK if jalr_needs_ra else (JALR_READ_R_MASK & ~(1 << 31))
-    jalr_read_t = (jalr_rd_r, JALR_READ_F_MASK, ALL_M_MASK)
+    jalr_read_t = (jalr_rd_r, JALR_READ_F_MASK, JALR_READ_M_MASK)
     std_ret_r = (1 << 2) | (1 << 3)
     std_ret_f = (1 << 0) | (1 << 1)
     std_ret_m = ALL_M_MASK

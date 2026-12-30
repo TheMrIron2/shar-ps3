@@ -35,6 +35,8 @@ void ps2cell_shutdown(void);
 
 /* Poll OS / XMB callbacks (PS-button exit). Returns false once exit is requested. */
 bool ps2cell_poll_system(void);
+/* Request a clean shutdown and return to XMB (e.g. from the overlay menu). */
+void ps2cell_request_exit(void);
 
 /* High-resolution monotonic timebase (CELL_TB_BUG safe on Cell PPU). */
 uint64_t ps2cell_ticks(void);

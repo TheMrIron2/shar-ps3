@@ -447,11 +447,27 @@ static void dmac_kick_channel(int ch) {
                 if (use_spu) {
                     dmac_push_vif1_bus_spu(mem, r->madr, bytes, 0);
                 } else {
-                    uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
-                    if (tmp) {
-                        dmac_read_bus(mem, r->madr, tmp, bytes);
-                        ps2_dmac_send_normal(ch, tmp, r->qwc);
-                        if (tmp != s_dmac_buf) free(tmp);
+                    int handled_rev = 0;
+#if PS2CELL_RECOMP_REV_MEM
+                    if (ch == SCE_DMA_GIF && (r->madr & 0x80000000u) == 0u &&
+                        (r->madr & 0xF0000000u) != 0x70000000u) {
+                        uint32_t masked = r->madr & 0x1FFFFFFFu;
+                        if (ps2_addr_is_ram(masked)) {
+                            uint32_t off = masked & PS2_EE_RAM_MASK;
+                            uint32_t ram_sz = ps2cell_ee_ram_size();
+                            if ((off & 15u) == 0u && off + bytes <= ram_sz) {
+                                handled_rev = ps2_gs_feed_gif_rev_ram(ps2cell_get_gs(), mem - (off + bytes), bytes);
+                            }
+                        }
+                    }
+#endif
+                    if (!handled_rev) {
+                        uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
+                        if (tmp) {
+                            dmac_read_bus(mem, r->madr, tmp, bytes);
+                            ps2_dmac_send_normal(ch, tmp, r->qwc);
+                            if (tmp != s_dmac_buf) free(tmp);
+                        }
                     }
                 }
             }
@@ -491,11 +507,27 @@ static void dmac_kick_channel(int ch) {
                     if (use_spu) {
                         dmac_push_vif1_bus_spu(mem, src_ea, bytes, (id == 0u || id == 3u || id == 4u));
                     } else {
-                        uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
-                        if (tmp) {
-                            dmac_read_bus(mem, src_ea, tmp, bytes);
-                            ps2_dmac_send_normal(ch, tmp, qwc);
-                            if (tmp != s_dmac_buf) free(tmp);
+                        int handled_rev = 0;
+#if PS2CELL_RECOMP_REV_MEM
+                        if (ch == SCE_DMA_GIF && (src_ea & 0x80000000u) == 0u &&
+                            (src_ea & 0xF0000000u) != 0x70000000u) {
+                            uint32_t masked = src_ea & 0x1FFFFFFFu;
+                            if (ps2_addr_is_ram(masked)) {
+                                uint32_t off = masked & PS2_EE_RAM_MASK;
+                                uint32_t ram_sz = ps2cell_ee_ram_size();
+                                if ((off & 15u) == 0u && off + bytes <= ram_sz) {
+                                    handled_rev = ps2_gs_feed_gif_rev_ram(ps2cell_get_gs(), mem - (off + bytes), bytes);
+                                }
+                            }
+                        }
+#endif
+                        if (!handled_rev) {
+                            uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
+                            if (tmp) {
+                                dmac_read_bus(mem, src_ea, tmp, bytes);
+                                ps2_dmac_send_normal(ch, tmp, qwc);
+                                if (tmp != s_dmac_buf) free(tmp);
+                            }
                         }
                     }
                 }

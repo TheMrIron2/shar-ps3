@@ -806,6 +806,16 @@ void ps2cell_recomp_run_microbench(uint32_t iterations, ps2_recomp_bench_result_
 uint64_t ps2cell_hle_memcpy(ps2_cpu_t *ctx, uint8_t *mem, uint64_t dst, uint64_t src, uint64_t len);
 uint64_t ps2cell_hle_memset(ps2_cpu_t *ctx, uint8_t *mem, uint64_t dst, uint64_t ch, uint64_t len);
 
+/* Clean-Room Tier 1B Fast-ABI PS2 EE BIOS Syscall Stubs (auto-detected by ps2recomp_cell) */
+uint64_t ps2cell_hle_get_thread_id(ps2_cpu_t *ctx, uint8_t *mem);
+uint64_t ps2cell_hle_signal_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid);
+uint64_t ps2cell_hle_isignal_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid);
+uint64_t ps2cell_hle_wait_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid);
+uint64_t ps2cell_hle_poll_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid);
+void     ps2cell_hle_flush_cache(ps2_cpu_t *ctx, uint8_t *mem, uint64_t op);
+uint64_t ps2cell_hle_gs_get_imr(ps2_cpu_t *ctx, uint8_t *mem);
+uint64_t ps2cell_hle_gs_put_imr(ps2_cpu_t *ctx, uint8_t *mem, uint64_t imr);
+
 /* Clean-Room Tier 1B Sony EE SDK libsif HLE Entry Points (auto-detected by ps2recomp_cell) */
 void ps2cell_hle_sif_init(void);
 void ps2cell_hle_pad_poll_frame(void);

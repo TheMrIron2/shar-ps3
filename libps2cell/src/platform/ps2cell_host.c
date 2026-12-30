@@ -42,6 +42,10 @@ bool ps2cell_poll_system(void) {
     return g_running;
 }
 
+void ps2cell_request_exit(void) {
+    g_running = false;
+}
+
 uint64_t ps2cell_ticks(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

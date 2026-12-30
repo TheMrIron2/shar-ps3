@@ -1444,6 +1444,75 @@ static void ps2cell_recomp_syscall_impl(ps2_cpu_t *ctx, uint8_t *mem, uint32_t r
     ctx->r[2] = (uint64_t)ret;
 }
 
+/* ---------------- Fast-ABI PS2 EE BIOS Syscall HLE Helpers ----------------
+ * Auto-detected standard 3-4 insn PS2 BIOS syscall stubs (addiu v1, zero, IMM; syscall; jr ra)
+ * route directly here in PPC64 hardware registers with ZERO ctx->r[] spills or LHS stalls,
+ * and without poisoning caller interprocedural may_read/may_write bitmasks! */
+
+uint64_t ps2cell_hle_get_thread_id(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)ctx; (void)mem;
+    return (uint64_t)(int64_t)GetThreadId();
+}
+
+uint64_t ps2cell_hle_signal_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid) {
+    (void)ctx; (void)mem;
+    int r = SignalSema((int)(int32_t)sid);
+    if (__builtin_expect(g_ps2cell_ee_cpu_waiters != 0u, 0)) {
+        ps2cell_ee_cpu_yield_if_wanted();
+    }
+    return (uint64_t)(int64_t)r;
+}
+
+uint64_t ps2cell_hle_isignal_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid) {
+    (void)ctx; (void)mem;
+    return (uint64_t)(int64_t)iSignalSema((int)(int32_t)sid);
+}
+
+uint64_t ps2cell_hle_wait_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid) {
+    (void)ctx; (void)mem;
+    int r = PollSema((int)(int32_t)sid);
+    if (__builtin_expect(r < 0, 0)) {
+        int is_main = (GetThreadId() == 1);
+        uint64_t ts0 = is_main ? ps2cell_time_us() : 0ULL;
+        uint32_t prev_st = g_prof_main_state;
+        if (is_main) {
+            g_prof_sys_cnt++;
+            g_prof_main_state = PS2_PROF_STATE_SYS;
+        }
+        r = WaitSema((int)(int32_t)sid);
+        if (is_main) {
+            g_prof_main_state = prev_st;
+            g_prof_sys_us += (ps2cell_time_us() - ts0);
+        }
+    }
+    if (__builtin_expect(g_ps2cell_ee_cpu_waiters != 0u, 0)) {
+        ps2cell_ee_cpu_yield_if_wanted();
+    }
+    return (uint64_t)(int64_t)r;
+}
+
+uint64_t ps2cell_hle_poll_sema(ps2_cpu_t *ctx, uint8_t *mem, uint64_t sid) {
+    (void)ctx; (void)mem;
+    return (uint64_t)(int64_t)PollSema((int)(int32_t)sid);
+}
+
+void ps2cell_hle_flush_cache(ps2_cpu_t *ctx, uint8_t *mem, uint64_t op) {
+    (void)ctx; (void)mem;
+    FlushCache((int)(int32_t)op);
+}
+
+uint64_t ps2cell_hle_gs_get_imr(ps2_cpu_t *ctx, uint8_t *mem) {
+    (void)ctx; (void)mem;
+    return (uint64_t)(int64_t)g_gs_imr_shadow;
+}
+
+uint64_t ps2cell_hle_gs_put_imr(ps2_cpu_t *ctx, uint8_t *mem, uint64_t imr) {
+    (void)ctx; (void)mem;
+    uint32_t prev = g_gs_imr_shadow;
+    g_gs_imr_shadow = (uint32_t)imr;
+    return (uint64_t)(int64_t)prev;
+}
+
 /* ---------------- Real-PS3 & QEMU PPU Recompilation Microbenchmark ----------------
  * Directly measures the Section 9 open question from STATIC_RECOMP_FEASIBILITY.md:
  *   Variant A: Memory-backed ctx->r[] struct + forward LE byte-swapped RAM (PS2Recomp style)

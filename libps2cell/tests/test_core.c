@@ -1207,18 +1207,22 @@ static void test_ipu_and_fast_vram(void) {
         CHECK(ps2cell_overlay_perf_is_enabled() && (sup & PS2CELL_BTN_RIGHT),
               "D-Pad Right on row 0 enables Perf Overlay and masks input from guest");
 
-        /* Move to row 1 (Resolution) and press RIGHT twice -> 1600x900 -> 1280x720 */
+        /* Move to row 1 (Resolution) and cycle 1920x1080 -> 1280x720 -> 640x448 -> 1920x1080 */
         ps2cell_overlay_handle_pad(0u);
         ps2cell_overlay_handle_pad(PS2CELL_BTN_DOWN);
         ps2cell_overlay_handle_pad(0u);
         ps2cell_overlay_handle_pad(PS2CELL_BTN_RIGHT);
         ps2cell_overlay_get_render_size(&rw, &rh);
-        bool ok900 = (rw == 1600u && rh == 900u);
+        bool ok720 = (rw == 1280u && rh == 720u);
         ps2cell_overlay_handle_pad(0u);
         ps2cell_overlay_handle_pad(PS2CELL_BTN_RIGHT);
         ps2cell_overlay_get_render_size(&rw, &rh);
-        CHECK(ok900 && rw == 1280u && rh == 720u,
-              "Resolution switcher cycles 1920x1080 -> 1600x900 -> 1280x720 cleanly");
+        bool ok448 = (rw == 640u && rh == 448u);
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_RIGHT);
+        ps2cell_overlay_get_render_size(&rw, &rh);
+        CHECK(ok720 && ok448 && rw == 1920u && rh == 1080u,
+              "Resolution switcher cycles strictly 1920x1080 -> 1280x720 -> 640x448 -> 1920x1080");
 
         /* Rasterize both HUD + Menu into 512x256 ARGB8 buffer and verify non-empty output */
         static uint32_t osd_buf[PS2CELL_OSD_TEX_W * PS2CELL_OSD_TEX_H];
@@ -1240,6 +1244,70 @@ static void test_ipu_and_fast_vram(void) {
         ps2cell_overlay_handle_pad(0u);
         CHECK(!ps2cell_overlay_menu_is_open() && ps2cell_overlay_perf_is_enabled(),
               "SELECT + L2 closes menu while keeping Perf HUD active");
+
+        /* Re-open menu, move to row 2 (Exit to XMB) and press CROSS -> requests clean exit */
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_SELECT | PS2CELL_BTN_L2);
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_DOWN);
+        ps2cell_overlay_handle_pad(0u);
+        ps2cell_overlay_handle_pad(PS2CELL_BTN_CROSS);
+        ps2cell_overlay_handle_pad(0u);
+        CHECK(!ps2cell_overlay_menu_is_open() && !ps2cell_poll_system(),
+              "Exit to XMB row closes menu and triggers clean ps2cell_request_exit()");
+    }
+
+    /* 6. Zero-Reverse 1-Pass Fused Copy+Hash REV_MEM PATH3 TRXDIR bit-exactness */
+    {
+        ps2_gs_t gs_fwd, gs_rev;
+        CHECK(ps2_gs_init(&gs_fwd, NULL, NULL) == 0 && ps2_gs_init(&gs_rev, NULL, NULL) == 0,
+              "Allocated dual GS instances for REV_MEM lazy TRXDIR equivalence test");
+        ps2_gs_enable_lazy(&gs_rev, true);
+
+        /* 64x32 PSMT8 texture (2048 bytes = 128 qwords) */
+        const uint32_t W = 64u, H = 32u, NBYTES = W * H, NQW = NBYTES / 16u;
+        uint8_t fwd_tex[2048] __attribute__((aligned(16)));
+        uint8_t rev_tex[2048] __attribute__((aligned(16)));
+        for (uint32_t i = 0; i < NBYTES; ++i) {
+            fwd_tex[i] = (uint8_t)((i * 37u + 13u) ^ (i >> 3));
+            rev_tex[NBYTES - 1u - i] = fwd_tex[i];
+        }
+        /* Build A+D TRXDIR header + IMAGE GIFtag (6 qwords) */
+        uint8_t hdr[6 * 16];
+        memset(hdr, 0, sizeof(hdr));
+        /* GIFtag: NLOOP=4, EOP=0, FLG=PACKED(0), NREG=1, REGS=A+D(0xE) */
+        ps2_wr_le64(hdr + 0,  4ULL | (1ULL << 60));
+        ps2_wr_le64(hdr + 8,  0xEULL);
+        /* BITBLTBUF: DBP=64 (page 2), DBW=1, DPSM=PSMT8(0x13) */
+        ps2_wr_le64(hdr + 16, ((uint64_t)64u << 32) | ((uint64_t)1u << 48) | ((uint64_t)0x13u << 56));
+        ps2_wr_le64(hdr + 24, 0x50ULL);
+        /* TRXPOS: 0 */
+        ps2_wr_le64(hdr + 32, 0ULL);
+        ps2_wr_le64(hdr + 40, 0x51ULL);
+        /* TRXREG: 64x32 */
+        ps2_wr_le64(hdr + 48, (uint64_t)W | ((uint64_t)H << 32));
+        ps2_wr_le64(hdr + 56, 0x52ULL);
+        /* TRXDIR: Host->Local (0) */
+        ps2_wr_le64(hdr + 64, 0ULL);
+        ps2_wr_le64(hdr + 72, 0x53ULL);
+        /* GIFtag IMAGE: NLOOP=NQW, EOP=1, FLG=IMAGE(2) */
+        ps2_wr_le64(hdr + 80, (uint64_t)NQW | (1ULL << 15) | (2ULL << 58));
+        ps2_wr_le64(hdr + 88, 0ULL);
+
+        ps2_gs_feed_gif(&gs_fwd, hdr, 6u);
+        ps2_gs_feed_gif(&gs_fwd, fwd_tex, NQW);
+
+        ps2_gs_feed_gif(&gs_rev, hdr, 6u);
+        int ok_rev = ps2_gs_feed_gif_rev_ram(&gs_rev, rev_tex, NBYTES);
+        uint64_t tex0 = (uint64_t)64u | ((uint64_t)1u << 14) | ((uint64_t)0x13u << 20);
+        const ps2_gs_lazy_slot_t *slot = ps2_gs_lookup_lazy_tex(&gs_rev, tex0, W, H);
+        CHECK(ok_rev == 1 && slot != NULL && slot->reversed == 1u && slot->linear_hash != 0ULL,
+              "ps2_gs_feed_gif_rev_ram stages reversed PSMT8 upload with non-zero hash");
+        ps2_gs_materialize_slot(&gs_rev, slot);
+        CHECK(memcmp(gs_fwd.vram, gs_rev.vram, PS2_GS_VRAM_SIZE) == 0,
+              "Lazy-reversed TRXDIR materializes bit-identically to eager forward GS VRAM swizzle");
+
+        ps2_gs_shutdown(&gs_fwd);
+        ps2_gs_shutdown(&gs_rev);
     }
 }
 

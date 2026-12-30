@@ -154,8 +154,8 @@ struct ps2_vif1 {
 /* MUST be a multiple of 6 (divisible by 1, 2, 3, and 6) so flushing a full batch
  * NEVER splits a LINE (2), TRIANGLE (3), or SPRITE (6) primitive mid-primitive! */
 #define PS2_GS_BATCH_MAX_VERTS 1536u
-#define PS2_GS_LAZY_RING_SIZE  (4u * 1024u * 1024u)
-#define PS2_GS_LAZY_MAX_SLOTS  128u
+#define PS2_GS_LAZY_RING_SIZE  (8u * 1024u * 1024u)
+#define PS2_GS_LAZY_MAX_SLOTS  1024u
 
 typedef struct ps2_gs_lazy_slot {
     uint32_t ring_ofs;
@@ -175,7 +175,8 @@ typedef struct ps2_gs_lazy_slot {
     uint64_t linear_hash;  /* 64-bit hash of raw linear upload pixels */
     uint8_t  valid;
     uint8_t  materialized;
-    uint8_t  _pad[2];
+    uint8_t  reversed;     /* 1 = bytes in lazy_ring are byte-reversed (from REV_MEM); reverse lazily on miss */
+    uint8_t  _pad;
 } ps2_gs_lazy_slot_t;
 
 struct ps2_gs {
@@ -285,6 +286,9 @@ ps2_gs_t   *ps2cell_get_gs(void);
 int  ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user);
 void ps2_gs_shutdown(ps2_gs_t *gs);
 int  ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords);
+/* Zero-reverse 1-pass fused copy+hash fast-path for single-chunk REV_MEM PATH3 IMAGE uploads.
+ * Returns 1 if consumed directly from reversed EE RAM, 0 if caller should use standard path. */
+int  ps2_gs_feed_gif_rev_ram(ps2_gs_t *gs, const uint8_t *rev_src, uint32_t bytes);
 void ps2_gs_flush_batch(ps2_gs_t *gs);
 void ps2_gs_submit_spu_verts(ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
                              uint32_t count, uint8_t prim_type);
