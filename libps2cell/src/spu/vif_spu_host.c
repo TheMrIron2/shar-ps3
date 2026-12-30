@@ -55,6 +55,15 @@ int ps2cell_vif_spu_init(const void *spu_elf_image) {
     g_sh->in_ring_size  = PS2_VIF_IN_RING_BYTES;
     g_sh->out_ring_size = PS2_VIF_OUT_RING_BYTES;
     g_sh->gs_prmodecont = 1u;
+    if (ps2cell_ee_ram_base()) {
+        g_sh->ee_ram_top_ea = (uint64_t)(uintptr_t)(ps2cell_ee_ram_base() + ps2cell_ee_ram_size());
+        g_sh->ee_ram_size   = ps2cell_ee_ram_size();
+    }
+#if defined(PS2CELL_RECOMP_REV_MEM) && PS2CELL_RECOMP_REV_MEM
+    g_sh->rev_mem_mode  = 1u;
+#else
+    g_sh->rev_mem_mode  = 0u;
+#endif
     g_local_in_head     = 0u;
     g_local_out_tail    = 0u;
     g_ppu_vif_mark      = 0u;
@@ -208,20 +217,10 @@ void ps2cell_vif_spu_drain_available(void) {
     }
 }
 
-uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) {
-    if (!g_spu_active || bytes == 0u) {
-        if (out_contig) *out_contig = 0u;
-        return NULL;
-    }
+static void vif_spu_wait_in_space(uint32_t need) {
     const uint32_t isize = PS2_VIF_IN_RING_BYTES;
-    const uint32_t imask = isize - 1u;
-    uint32_t ofs    = g_local_in_head & imask;
-    uint32_t to_end = isize - ofs;
-    uint32_t want   = (bytes < to_end) ? bytes : to_end;
-
-    /* Wait while input ring is full; drain output ring simultaneously to prevent deadlock! */
     uint64_t t_wait0 = 0ULL;
-    while ((g_local_in_head + want - g_sh->in_tail) > (isize - 128u)) {
+    while ((g_local_in_head + need - g_sh->in_tail) > (isize - 128u)) {
         ps2cell_vif_spu_drain_available();
         if (t_wait0 == 0ULL) t_wait0 = ps2cell_time_us();
         else if (ps2cell_time_us() - t_wait0 > 2000000ULL) {
@@ -233,16 +232,74 @@ uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) {
             if (!ps2cell_poll_system()) break;
         }
     }
+}
+
+static uint32_t vif_spu_prepare_in_rec(uint32_t rec_sz) {
+    const uint32_t isize = PS2_VIF_IN_RING_BYTES;
+    const uint32_t imask = isize - 1u;
+    uint32_t ofs = g_local_in_head & imask;
+    if (ofs + rec_sz > isize) {
+        uint32_t wrap_sz = isize - ofs;
+        vif_spu_wait_in_space(wrap_sz + rec_sz);
+        ps2_vif_in_hdr_t *wh = (ps2_vif_in_hdr_t *)(g_in_ring + ofs);
+        wh->type   = PS2_VIF_IN_WRAP;
+        wh->size   = wrap_sz;
+        wh->param0 = 0u;
+        wh->param1 = 0u;
+        g_local_in_head += wrap_sz;
+        __asm__ volatile("lwsync" ::: "memory");
+        g_sh->in_head = g_local_in_head;
+        ofs = 0u;
+    } else {
+        vif_spu_wait_in_space(rec_sz);
+    }
+    return ofs;
+}
+
+static uint32_t g_pending_in_rec_sz = 0u;
+
+uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) {
+    if (!g_spu_active || bytes == 0u) {
+        if (out_contig) *out_contig = 0u;
+        return NULL;
+    }
+    uint32_t want = (bytes > 65520u) ? 65520u : bytes;
+    uint32_t rec_sz = 16u + ((want + 15u) & ~15u);
+    uint32_t ofs = vif_spu_prepare_in_rec(rec_sz);
+    ps2_vif_in_hdr_t *h = (ps2_vif_in_hdr_t *)(g_in_ring + ofs);
+    h->type   = PS2_VIF_IN_INLINE;
+    h->size   = rec_sz;
+    h->param0 = want;
+    h->param1 = 0u;
+    g_pending_in_rec_sz = rec_sz;
     if (out_contig) *out_contig = want;
-    return g_in_ring + ofs;
+    return g_in_ring + ofs + 16u;
 }
 
 void ps2cell_vif_spu_commit_in(uint32_t bytes) {
     if (!g_spu_active || bytes == 0u) return;
-    g_local_in_head += bytes;
+    uint32_t rec_sz = g_pending_in_rec_sz ? g_pending_in_rec_sz : (16u + ((bytes + 15u) & ~15u));
+    g_pending_in_rec_sz = 0u;
+    g_local_in_head += rec_sz;
     __asm__ volatile("lwsync" ::: "memory");
     g_sh->in_head = g_local_in_head;
     /* Opportunistically drain if output ring is more than 25% full */
+    if ((g_sh->out_head - g_local_out_tail) >= (PS2_VIF_OUT_RING_BYTES >> 2)) {
+        ps2cell_vif_spu_drain_available();
+    }
+}
+
+void ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len) {
+    if (!g_spu_active || byte_len == 0u) return;
+    uint32_t ofs = vif_spu_prepare_in_rec(16u);
+    ps2_vif_in_hdr_t *h = (ps2_vif_in_hdr_t *)(g_in_ring + ofs);
+    h->type   = PS2_VIF_IN_REV_REF;
+    h->size   = 16u;
+    h->param0 = ee_off;
+    h->param1 = byte_len;
+    g_local_in_head += 16u;
+    __asm__ volatile("lwsync" ::: "memory");
+    g_sh->in_head = g_local_in_head;
     if ((g_sh->out_head - g_local_out_tail) >= (PS2_VIF_OUT_RING_BYTES >> 2)) {
         ps2cell_vif_spu_drain_available();
     }
@@ -345,6 +402,7 @@ void     ps2cell_vif_spu_shutdown(void) {}
 int      ps2cell_vif_spu_active(void) { return 0; }
 int      ps2cell_vif_spu_in_drain(void) { return 0; }
 void     ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count) { (void)le_words; (void)word_count; }
+void     ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len) { (void)ee_off; (void)byte_len; }
 uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig) { (void)bytes; if (out_contig) *out_contig = 0u; return NULL; }
 void     ps2cell_vif_spu_commit_in(uint32_t bytes) { (void)bytes; }
 void     ps2cell_vif_spu_drain_available(void) {}

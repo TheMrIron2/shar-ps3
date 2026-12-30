@@ -476,9 +476,258 @@ static void gs_kick_vertex(ps2_gs_t *gs, uint32_t raw_x, uint32_t raw_y, uint32_
 
 uint64_t g_prof_gif_img_us = 0ULL;
 
+static uint64_t gs_hash_linear_bytes(const uint8_t *buf, uint32_t byte_len) {
+    /* Fast rotate-XOR 64-bit hash (sampled every 16 B for >4 KB textures, single final mulld) */
+    uint32_t step64 = (byte_len > 4096u) ? 2u : 1u;
+    uint64_t h0 = 0xCBF29CE484222325ULL ^ (uint64_t)byte_len;
+    uint64_t h1 = 0xA5A5A5A55A5A5A5AULL ^ ((uint64_t)byte_len << 32);
+    const uint64_t *p64 = (const uint64_t *)buf;
+    uint32_t n64 = byte_len >> 3;
+    uint32_t i = 0u;
+    for (; i + step64 < n64; i += step64 * 2u) {
+        h0 = ((h0 << 7) | (h0 >> 57)) ^ p64[i];
+        h1 = ((h1 << 13) | (h1 >> 51)) ^ p64[i + step64];
+    }
+    for (; i < n64; i += step64) {
+        h0 = ((h0 << 7) | (h0 >> 57)) ^ p64[i];
+    }
+    uint64_t h = (h0 ^ ((h1 << 29) | (h1 >> 35))) * 0x9E3779B97F4A7C15ULL;
+    h ^= (h >> 32);
+    return h ? h : 1ULL;
+}
+
+static void gs_swizzle_linear_to_vram(uint8_t *vram, uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+                                      uint32_t rrw, uint32_t rrh, const uint8_t *src, uint32_t byte_len) {
+    uint32_t n_qwords = byte_len >> 4;
+    uint32_t tx = 0u, ty = 0u;
+    if (dpsm == 0x13u) { /* PSMT8 */
+        uint32_t pages_w = (dbw + 1u) >> 1;
+        if (pages_w == 0u) pages_w = 1u;
+        uint32_t y = 0u, py = 0u, by = 0u, col = 0u, cy = 0u;
+        uint32_t cy_off = 0u, xor_odd = 0u, off0 = 0u, off1 = 8u;
+        for (uint32_t q = 0; q < n_qwords && ty < rrh; ++q) {
+            const uint8_t *qw = src + q * 16u;
+            if ((tx & 15u) == 0u && tx + 16u <= rrw) {
+                uint32_t blk = dbp + ((py + (tx >> 7)) << 5) + k_block_8[by + ((tx >> 4) & 7u)];
+                uint8_t *dst_b = vram + (((blk << 8) + cy_off) & (PS2_GS_VRAM_SIZE - 1u));
+                const uint32_t *sw = (const uint32_t *)qw;
+                *(uint32_t *)(dst_b + off0)       = sw[0];
+                *(uint32_t *)(dst_b + off1)       = sw[1];
+                *(uint32_t *)(dst_b + 32u + off0) = sw[2];
+                *(uint32_t *)(dst_b + 32u + off1) = sw[3];
+                tx += 16u;
+                if (tx >= rrw) {
+                    tx = 0u; ty++;
+                    y = ty; py = (y >> 6) * pages_w; by = ((y >> 4) & 3u) * 8u;
+                    col = (y >> 2) & 3u; cy = y & 3u;
+                    cy_off = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+                    xor_odd = (col & 1u) ? 4u : 0u;
+                    off0 = xor_odd ? 8u : 0u; off1 = xor_odd ? 0u : 8u;
+                }
+            } else {
+                for (uint32_t p = 0; p < 16u && ty < rrh; ++p) {
+                    uint32_t blk = dbp + ((py + (tx >> 7)) << 5) + k_block_8[by + ((tx >> 4) & 7u)];
+                    uint32_t cx = (tx & 15u) ^ xor_odd;
+                    uint32_t addr = ((blk << 8) + cy_off + ((cx & 8u) ? 32u : 0u) +
+                                     ((cx & 4u) ? 8u : 0u) + (cx & 3u)) & (PS2_GS_VRAM_SIZE - 1u);
+                    vram[addr] = qw[p];
+                    if (++tx >= rrw) {
+                        tx = 0u; ty++;
+                        y = ty; py = (y >> 6) * pages_w; by = ((y >> 4) & 3u) * 8u;
+                        col = (y >> 2) & 3u; cy = y & 3u;
+                        cy_off = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+                        xor_odd = (col & 1u) ? 4u : 0u;
+                        off0 = xor_odd ? 8u : 0u; off1 = xor_odd ? 0u : 8u;
+                    }
+                }
+            }
+        }
+    } else if (dpsm == 0x14u) { /* PSMT4 */
+        uint32_t pages_w = (dbw + 1u) >> 1;
+        if (pages_w == 0u) pages_w = 1u;
+        uint32_t y = 0u, py = 0u, by = 0u, col = 0u, cy = 0u;
+        uint32_t cy_byte = 0u, odd = 0u, off0 = 0u, off1 = 8u;
+        for (uint32_t q = 0; q < n_qwords && ty < rrh; ++q) {
+            const uint8_t *qw = src + q * 16u;
+            if ((tx & 31u) == 0u && tx + 32u <= rrw) {
+                uint32_t blk = dbp + ((py + (tx >> 7)) << 5) + k_block_4[by + ((tx >> 5) & 3u)];
+                uint8_t *dst_b = vram + (((blk << 8) + cy_byte) & (PS2_GS_VRAM_SIZE - 1u));
+                const uint32_t *sw = (const uint32_t *)qw;
+                *(uint32_t *)(dst_b + off0)       = sw[0];
+                *(uint32_t *)(dst_b + off1)       = sw[1];
+                *(uint32_t *)(dst_b + 32u + off0) = sw[2];
+                *(uint32_t *)(dst_b + 32u + off1) = sw[3];
+                tx += 32u;
+                if (tx >= rrw) {
+                    tx = 0u; ty++;
+                    y = ty; py = (y >> 7) * pages_w; by = ((y >> 4) & 7u) * 4u;
+                    col = (y >> 2) & 3u; cy = y & 3u;
+                    cy_byte = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+                    odd = col & 1u; off0 = odd ? 8u : 0u; off1 = odd ? 0u : 8u;
+                }
+            } else {
+                for (uint32_t p = 0; p < 16u && ty < rrh; ++p) {
+                    uint8_t b = qw[p];
+                    ps2_gs_vram_write_psmt4(vram, dbp, dbw, tx, ty, b & 0x0Fu);
+                    if (++tx >= rrw) {
+                        tx = 0u; ty++;
+                        y = ty; py = (y >> 7) * pages_w; by = ((y >> 4) & 7u) * 4u;
+                        col = (y >> 2) & 3u; cy = y & 3u;
+                        cy_byte = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+                        odd = col & 1u; off0 = odd ? 8u : 0u; off1 = odd ? 0u : 8u;
+                    }
+                    if (ty >= rrh) break;
+                    ps2_gs_vram_write_psmt4(vram, dbp, dbw, tx, ty, b >> 4);
+                    if (++tx >= rrw) {
+                        tx = 0u; ty++;
+                        y = ty; py = (y >> 7) * pages_w; by = ((y >> 4) & 7u) * 4u;
+                        col = (y >> 2) & 3u; cy = y & 3u;
+                        cy_byte = ((cy & 1u) ? 16u : 0u) + ((cy & 2u) ? 4u : 0u) + (col << 6);
+                        odd = col & 1u; off0 = odd ? 8u : 0u; off1 = odd ? 0u : 8u;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void gs_detach_lazy_slot_pages(ps2_gs_t *gs, int32_t sid) {
+    ps2_gs_lazy_slot_t *s = &gs->lazy_slots[sid];
+    for (uint32_t py = 0u; py < s->py_count && py < 32u; ++py) {
+        for (uint32_t px = 0u; px < s->px_count && px < 32u; ++px) {
+            uint32_t pg = (s->page_start + py * s->stride_p + px) & 511u;
+            if (gs->lazy_page_owner[pg] == (int16_t)sid) {
+                gs->lazy_page_owner[pg] = -1;
+            }
+        }
+    }
+}
+
+static void gs_materialize_slot_idx(ps2_gs_t *gs, int32_t sid) {
+    if (!gs || !gs->lazy_ring || sid < 0 || sid >= (int32_t)PS2_GS_LAZY_MAX_SLOTS) return;
+    ps2_gs_lazy_slot_t *s = &gs->lazy_slots[sid];
+    if (!s->valid || s->materialized) {
+        gs_detach_lazy_slot_pages(gs, sid);
+        return;
+    }
+    if (s->bytes_written > 0u) {
+        gs_swizzle_linear_to_vram(gs->vram, s->dbp, s->dbw, s->dpsm, s->rrw, s->rrh,
+                                  gs->lazy_ring + s->ring_ofs, s->bytes_written);
+    }
+    s->materialized = 1u;
+    gs_detach_lazy_slot_pages(gs, sid);
+}
+
+void ps2_gs_materialize_slot(ps2_gs_t *gs, const ps2_gs_lazy_slot_t *slot) {
+    if (!gs || !slot) return;
+    ptrdiff_t idx = slot - gs->lazy_slots;
+    if (idx >= 0 && idx < (ptrdiff_t)PS2_GS_LAZY_MAX_SLOTS) {
+        gs_materialize_slot_idx(gs, (int32_t)idx);
+    }
+}
+
+void ps2_gs_materialize_all_lazy(ps2_gs_t *gs) {
+    if (!gs || !gs->lazy_ring) return;
+    for (int32_t i = 0; i < (int32_t)PS2_GS_LAZY_MAX_SLOTS; ++i) {
+        if (gs->lazy_slots[i].valid && !gs->lazy_slots[i].materialized) {
+            gs_materialize_slot_idx(gs, i);
+        }
+    }
+}
+
+void ps2_gs_enable_lazy(ps2_gs_t *gs, bool enable) {
+    if (!gs) return;
+    if (enable && !gs->lazy_ring) {
+        gs->lazy_ring = (uint8_t *)ps2cell_dma_alloc(128u, PS2_GS_LAZY_RING_SIZE);
+        gs->lazy_cursor = 0u;
+        gs->lazy_next_slot = 0u;
+        gs->trx_lazy_slot = -1;
+        memset(gs->lazy_slots, 0, sizeof(gs->lazy_slots));
+        for (uint32_t i = 0; i < 512u; ++i) gs->lazy_page_owner[i] = -1;
+    } else if (!enable && gs->lazy_ring) {
+        ps2_gs_materialize_all_lazy(gs);
+        ps2cell_dma_free(gs->lazy_ring);
+        gs->lazy_ring = NULL;
+        gs->trx_lazy_slot = -1;
+    }
+}
+
+const ps2_gs_lazy_slot_t *ps2_gs_lookup_lazy_tex(ps2_gs_t *gs, uint64_t tex0,
+                                                 uint32_t tw, uint32_t th) {
+    if (!gs || !gs->lazy_ring) return NULL;
+    uint32_t tbp0 = (uint32_t)(tex0 & 0x3FFFu);
+    uint32_t tbw  = (uint32_t)((tex0 >> 14) & 0x3Fu);
+    uint32_t psm  = (uint32_t)((tex0 >> 20) & 0x3Fu);
+    uint32_t tbp_pg = (tbp0 >> 5) & 511u;
+
+    int16_t owner = gs->lazy_page_owner[tbp_pg];
+    if (owner >= 0 && (psm == 0x13u || psm == 0x14u)) {
+        const ps2_gs_lazy_slot_t *s = &gs->lazy_slots[owner];
+        if (s->valid && !s->materialized &&
+            s->dbp == tbp0 && s->dbw == tbw && s->dpsm == psm &&
+            s->rrw == tw && s->rrh == th &&
+            s->page_gen == gs->vram_page_gen[tbp_pg])
+        {
+            /* Verify no other page of this texture was modified after upload */
+            int intact = 1;
+            for (uint32_t py = 0u; py < s->py_count && intact; ++py) {
+                for (uint32_t px = 0u; px < s->px_count; ++px) {
+                    uint32_t pg = (s->page_start + py * s->stride_p + px) & 511u;
+                    if (gs->lazy_page_owner[pg] != owner) { intact = 0; break; }
+                }
+            }
+            if (intact) return s;
+        }
+    }
+
+    /* Fallback / aliased format: materialize any pending lazy pages overlapping TEX0 or CLUT */
+    uint32_t pw = (psm == 0x13u || psm == 0x14u) ? 128u : 64u;
+    uint32_t ph = (psm == 0x14u) ? 128u : ((psm == 0x13u) ? 64u : 32u);
+    uint32_t px_n = (tw + pw - 1u) / pw;
+    uint32_t py_n = (th + ph - 1u) / ph;
+    uint32_t stride_p = (psm == 0x13u || psm == 0x14u) ? ((tbw + 1u) >> 1) : tbw;
+    if (stride_p == 0u) stride_p = 1u;
+    for (uint32_t py = 0u; py < py_n && py < 32u; ++py) {
+        for (uint32_t px = 0u; px < px_n && px < 32u; ++px) {
+            uint32_t pg = (tbp_pg + py * stride_p + px) & 511u;
+            if (gs->lazy_page_owner[pg] >= 0) {
+                gs_materialize_slot_idx(gs, gs->lazy_page_owner[pg]);
+            }
+        }
+    }
+    if (psm == 0x13u || psm == 0x14u) {
+        uint32_t cbp_pg = (uint32_t)(((tex0 >> 37) & 0x3FFFu) >> 5) & 511u;
+        if (gs->lazy_page_owner[cbp_pg] >= 0) {
+            gs_materialize_slot_idx(gs, gs->lazy_page_owner[cbp_pg]);
+        }
+    }
+    return NULL;
+}
+
 static void gs_write_hwreg_image_bulk(ps2_gs_t *gs, const uint8_t *qwords_le, uint32_t n_qwords) {
     if (!gs->vram || !gs->trx_active || n_qwords == 0u) return;
     uint64_t ti0 = ps2cell_time_us();
+
+    /* Fast path: Lazy Linear-Hash staging into 4 MB ring (zero bit-swizzling!) */
+    if (gs->trx_lazy_slot >= 0 && gs->lazy_ring) {
+        ps2_gs_lazy_slot_t *s = &gs->lazy_slots[gs->trx_lazy_slot];
+        uint32_t in_bytes = n_qwords * 16u;
+        uint32_t rem = (s->byte_len > s->bytes_written) ? (s->byte_len - s->bytes_written) : 0u;
+        uint32_t copy_n = (in_bytes < rem) ? in_bytes : rem;
+        if (copy_n > 0u) {
+            memcpy(gs->lazy_ring + s->ring_ofs + s->bytes_written, qwords_le, copy_n);
+            s->bytes_written += copy_n;
+        }
+        gs->vram_bytes_uploaded += (uint64_t)in_bytes;
+        if (s->bytes_written >= s->byte_len) {
+            s->linear_hash = gs_hash_linear_bytes(gs->lazy_ring + s->ring_ofs, s->byte_len);
+            s->valid = 1u;
+            gs->trx_active = 0u;
+            gs->trx_lazy_slot = -1;
+        }
+        g_prof_gif_img_us += (ps2cell_time_us() - ti0);
+        return;
+    }
 
     uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu); /* 64-word block address! */
     uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
@@ -727,10 +976,16 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
             if ((val & 3u) == 0u) {
                 /* Flush pending draws BEFORE overwriting GS VRAM textures */
                 ps2_gs_flush_batch(gs);
+                if (gs->trx_lazy_slot >= 0) {
+                    /* Previous lazy transfer was truncated; materialize what arrived */
+                    gs_materialize_slot_idx(gs, gs->trx_lazy_slot);
+                    gs->trx_lazy_slot = -1;
+                }
                 gs->trx_active = 1u;
                 gs->trx_x = 0u;
                 gs->trx_y = 0u;
-                uint32_t dbp  = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu) >> 5;
+                uint32_t dbp_blk = (uint32_t)((gs->bitbltbuf >> 32) & 0x3FFFu);
+                uint32_t dbp  = dbp_blk >> 5;
                 uint32_t dbw  = (uint32_t)((gs->bitbltbuf >> 48) & 0x3Fu);
                 uint32_t dpsm = (uint32_t)((gs->bitbltbuf >> 56) & 0x3Fu);
                 uint32_t dsax = (uint32_t)((gs->trxpos >> 32) & 0x7FFu);
@@ -745,21 +1000,93 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
                 uint32_t py1  = (rrh > 0u) ? ((dsay + rrh - 1u) / ph) : py0;
                 uint32_t stride_p = (dpsm == 0x13u || dpsm == 0x14u) ? ((dbw + 1u) >> 1) : dbw;
                 if (stride_p == 0u) stride_p = 1u;
+
+                uint32_t exp_bytes = (dpsm == 0x13u) ? (rrw * rrh)
+                                   : ((dpsm == 0x14u) ? ((rrw * rrh) >> 1) : 0u);
+                bool can_lazy = (gs->lazy_ring != NULL &&
+                                 dsax == 0u && dsay == 0u &&
+                                 (dpsm == 0x13u || dpsm == 0x14u) &&
+                                 rrw >= 16u && rrh >= 8u &&
+                                 (rrw & (rrw - 1u)) == 0u && (rrh & (rrh - 1u)) == 0u &&
+                                 exp_bytes >= 256u && exp_bytes <= (256u * 1024u) &&
+                                 (exp_bytes & 15u) == 0u);
+
+                /* Resolve overlapping lazy pages before bumping page_gen */
+                if (gs->lazy_ring) {
+                    for (uint32_t py = py0; py <= py1 && (py - py0) < 32u; ++py) {
+                        for (uint32_t px = px0; px <= px1 && (px - px0) < 32u; ++px) {
+                            uint32_t pg = (dbp + py * stride_p + px) & 511u;
+                            int16_t old_o = gs->lazy_page_owner[pg];
+                            if (old_o >= 0) {
+                                ps2_gs_lazy_slot_t *os = &gs->lazy_slots[old_o];
+                                if (can_lazy && os->dbp == dbp_blk && os->dbw == dbw &&
+                                    os->dpsm == dpsm && os->rrw == rrw && os->rrh == rrh) {
+                                    /* Exact full overwrite: discard old slot without swizzling! */
+                                    gs_detach_lazy_slot_pages(gs, old_o);
+                                    os->valid = 0u;
+                                } else {
+                                    gs_materialize_slot_idx(gs, old_o);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 for (uint32_t py = py0; py <= py1 && (py - py0) < 32u; ++py) {
                     for (uint32_t px = px0; px <= px1 && (px - px0) < 32u; ++px) {
                         gs->vram_page_gen[(dbp + py * stride_p + px) & 511u]++;
                     }
                 }
+
+                if (can_lazy) {
+                    uint32_t ofs = (gs->lazy_cursor + 15u) & ~15u;
+                    if (ofs + exp_bytes > PS2_GS_LAZY_RING_SIZE) {
+                        /* Ring wrap: materialize any still-unmaterialized slots before overwriting */
+                        ps2_gs_materialize_all_lazy(gs);
+                        ofs = 0u;
+                    }
+                    int32_t sid = (int32_t)(gs->lazy_next_slot++ & (PS2_GS_LAZY_MAX_SLOTS - 1u));
+                    if (gs->lazy_slots[sid].valid && !gs->lazy_slots[sid].materialized) {
+                        gs_materialize_slot_idx(gs, sid);
+                    }
+                    ps2_gs_lazy_slot_t *s = &gs->lazy_slots[sid];
+                    s->ring_ofs      = ofs;
+                    s->byte_len      = exp_bytes;
+                    s->bytes_written = 0u;
+                    s->dbp           = dbp_blk;
+                    s->dbw           = dbw;
+                    s->dpsm          = dpsm;
+                    s->rrw           = rrw;
+                    s->rrh           = rrh;
+                    s->page_start    = dbp & 511u;
+                    s->page_gen      = gs->vram_page_gen[dbp & 511u];
+                    s->stride_p      = stride_p;
+                    s->px_count      = px1 - px0 + 1u;
+                    s->py_count      = py1 - py0 + 1u;
+                    s->linear_hash   = 0ULL;
+                    s->valid         = 0u;
+                    s->materialized  = 0u;
+                    gs->lazy_cursor  = ofs + exp_bytes;
+                    gs->trx_lazy_slot = sid;
+                    for (uint32_t py = py0; py <= py1 && (py - py0) < 32u; ++py) {
+                        for (uint32_t px = px0; px <= px1 && (px - px0) < 32u; ++px) {
+                            gs->lazy_page_owner[(dbp + py * stride_p + px) & 511u] = (int16_t)sid;
+                        }
+                    }
+                } else {
+                    gs->trx_lazy_slot = -1;
+                }
 #ifdef PS2CELL_GFX_TRACE
                 static uint32_t trx_log = 0;
                 if (trx_log < 15u) {
                     trx_log++;
-                    ps2cell_log("  [GS TRXDIR #%u] Host->Local dbp=%u dbw=%u dpsm=0x%x %ux%u\n",
-                                trx_log, dbp, dbw, dpsm, rrw, rrh);
+                    ps2cell_log("  [GS TRXDIR #%u] Host->Local dbp=%u dbw=%u dpsm=0x%x %ux%u lazy=%d\n",
+                                trx_log, dbp, dbw, dpsm, rrw, rrh, (int)can_lazy);
                 }
 #endif
             } else {
                 gs->trx_active = 0u;
+                gs->trx_lazy_slot = -1;
             }
             break;
         case 0x22u: gs->scanmsk = val; break;
@@ -942,6 +1269,11 @@ void ps2_gs_submit_spu_verts(ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     if (gs->batch_count > 0u && gs->batch_prim != prim_type) {
         ps2_gs_flush_batch(gs);
     }
+    /* Zero-double-copy fast path: submit large batches directly without staging in gs->batch[] */
+    if (count >= 256u && gs->batch_count == 0u) {
+        if (gs->draw_cb) gs->draw_cb(gs, verts, count, prim_type, gs->draw_user);
+        return;
+    }
     if (count >= PS2_GS_BATCH_MAX_VERTS) {
         if (gs->batch_count > 0u) ps2_gs_flush_batch(gs);
         if (gs->draw_cb) gs->draw_cb(gs, verts, count, prim_type, gs->draw_user);
@@ -961,6 +1293,8 @@ int ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user) {
     gs->vram = (uint8_t *)ps2cell_dma_alloc(128u, PS2_GS_VRAM_SIZE);
     if (!gs->vram) return -1;
     gs->owns_vram  = true;
+    gs->trx_lazy_slot = -1;
+    for (uint32_t i = 0; i < 512u; ++i) gs->lazy_page_owner[i] = -1;
     gs->prmodecont = 1u; /* Hardware PS2 GS reset default: PRMODECONT = 1 (use PRIM) */
     gs->draw_cb    = cb;
     gs->draw_user  = user;
@@ -970,6 +1304,10 @@ int ps2_gs_init(ps2_gs_t *gs, ps2_gs_draw_cb cb, void *user) {
 void ps2_gs_shutdown(ps2_gs_t *gs) {
     if (!gs) return;
     ps2_gs_flush_batch(gs);
+    if (gs->lazy_ring) {
+        ps2cell_dma_free(gs->lazy_ring);
+        gs->lazy_ring = NULL;
+    }
     if (gs->owns_vram && gs->vram) {
         ps2cell_dma_free(gs->vram);
         gs->vram = NULL;

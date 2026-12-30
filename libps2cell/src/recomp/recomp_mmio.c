@@ -86,7 +86,26 @@ static inline void dmac_read_mfifo_ring(const uint8_t *mem, uint32_t ring_addr, 
     if (tc0) g_prof_dmac_copy_us += (ps2cell_time_us() - tc0);
 }
 
-static inline void dmac_push_vif1_bus_spu(const uint8_t *mem, uint32_t bus_addr, uint32_t len) {
+static inline void dmac_push_vif1_bus_spu(const uint8_t *mem, uint32_t bus_addr, uint32_t len, int allow_zero_copy) {
+#if PS2CELL_RECOMP_REV_MEM
+    /* Zero-copy SPE 1 direct reversed-RAM REF fetch: PPU pushes a 16-byte descriptor
+     * instead of byte-reversing megabytes of static mesh/texture buffers on PPU! */
+    if (allow_zero_copy && len >= 64u && (bus_addr & 0x80000000u) == 0u &&
+        (bus_addr & 0xF0000000u) != 0x70000000u)
+    {
+        uint32_t masked = bus_addr & 0x1FFFFFFFu;
+        if (ps2_addr_is_ram(masked)) {
+            uint32_t off = masked & PS2_EE_RAM_MASK;
+            uint32_t ram_sz = ps2cell_ee_ram_size();
+            if ((off & 15u) == 0u && (len & 15u) == 0u && off + len <= ram_sz) {
+                ps2cell_vif_spu_push_rev_ref(off, len);
+                return;
+            }
+        }
+    }
+#else
+    (void)allow_zero_copy;
+#endif
     uint32_t rem = len;
     uint32_t ea  = bus_addr;
     while (rem > 0u) {
@@ -149,7 +168,7 @@ static void dmac_drain_mfifo(int ch, const uint8_t *mem) {
         if (bytes > 0u) {
             if (use_spu) {
                 if (id == 0u || id == 3u || id == 4u) {
-                    dmac_push_vif1_bus_spu(mem, addr32, bytes);
+                    dmac_push_vif1_bus_spu(mem, addr32, bytes, 1);
                 } else {
                     dmac_push_vif1_mfifo_spu(mem, after_tag, bytes);
                 }
@@ -334,7 +353,7 @@ static void dmac_kick_channel(int ch) {
             uint32_t bytes = r->qwc * 16u;
             if (bytes > 0u) {
                 if (use_spu) {
-                    dmac_push_vif1_bus_spu(mem, r->madr, bytes);
+                    dmac_push_vif1_bus_spu(mem, r->madr, bytes, 0);
                 } else {
                     uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
                     if (tmp) {
@@ -378,7 +397,7 @@ static void dmac_kick_channel(int ch) {
                 if (qwc > 0u) {
                     uint32_t bytes = qwc * 16u;
                     if (use_spu) {
-                        dmac_push_vif1_bus_spu(mem, src_ea, bytes);
+                        dmac_push_vif1_bus_spu(mem, src_ea, bytes, (id == 0u || id == 3u || id == 4u));
                     } else {
                         uint8_t *tmp = (bytes <= sizeof(s_dmac_buf)) ? s_dmac_buf : (uint8_t *)malloc(bytes);
                         if (tmp) {

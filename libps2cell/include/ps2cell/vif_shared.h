@@ -13,6 +13,20 @@
 #define PS2_VIF_IN_RING_BYTES   (4u * 1024u * 1024u) /* 4 MB VIF1 input ring (power of 2) */
 #define PS2_VIF_OUT_RING_BYTES  (8u * 1024u * 1024u) /* 8 MB GS output ring (power of 2) */
 
+/* Input ring record types emitted by PPU -> consumed by SPE 1 */
+enum {
+    PS2_VIF_IN_INLINE  = 1u, /* payload = param0 bytes inline LE VIF1 data (size = 16 + align16(param0)) */
+    PS2_VIF_IN_REV_REF = 2u, /* size = 16; param0 = ee_ram_off (16B-aligned), param1 = byte_len (16B-aligned) */
+    PS2_VIF_IN_WRAP    = 3u  /* Ring wrap marker: advance in_tail by `size` to offset 0 */
+};
+
+typedef struct __attribute__((aligned(16))) ps2_vif_in_hdr {
+    uint32_t type;
+    uint32_t size;   /* Total record bytes including this 16 B header (multiple of 16) */
+    uint32_t param0;
+    uint32_t param1;
+} ps2_vif_in_hdr_t;
+
 /* Output ring record types emitted by SPE 1 -> consumed by PPU/RSX */
 enum {
     PS2_VIF_OUT_DIRECT_GIF = 1u, /* payload = param0 * 16 B raw LE GIF qwords */
@@ -47,7 +61,10 @@ typedef struct __attribute__((aligned(128))) ps2_vif_shared {
     volatile uint64_t gs_prim;
     volatile uint64_t gs_prmode;
     volatile uint64_t gs_xyoffset[2];
-    uint32_t          _ppu_pad[12];
+    uint64_t          ee_ram_top_ea; /* Top EA of 32 MB reversed EE RAM (< 4 GiB) for zero-copy REF DMA */
+    uint32_t          ee_ram_size;   /* 32 MB */
+    uint32_t          rev_mem_mode;  /* 1 = reversed EE RAM */
+    uint32_t          _ppu_pad[8];
 
     /* ---- Bytes 128..255: SPE 1-owned (128 B, full cache line, read-only on PPU) ---- */
     volatile uint32_t in_tail;        /* Written by SPE 1 (monotonic bytes) */
@@ -64,6 +81,7 @@ typedef struct __attribute__((aligned(128))) ps2_vif_shared {
 } ps2_vif_shared_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ps2_vif_in_hdr_t) == 16, "ps2_vif_in_hdr_t must be 16 bytes");
 _Static_assert(sizeof(ps2_vif_out_hdr_t) == 16, "ps2_vif_out_hdr_t must be 16 bytes");
 _Static_assert(sizeof(ps2_vif_shared_t) == 256, "ps2_vif_shared_t must be 256 bytes");
 #endif

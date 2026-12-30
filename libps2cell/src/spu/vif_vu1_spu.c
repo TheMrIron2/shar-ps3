@@ -46,10 +46,11 @@ static ps2_vif_shared_t g_sh __attribute__((aligned(128)));
 static ps2_vu1_t        g_vu1 __attribute__((aligned(128)));
 static ps2_vif1_t       g_vif1 __attribute__((aligned(128)));
 
-/* Double-buffered 128-byte-aligned input & output DMA buffers in Local Store */
-static uint8_t g_in_buf[2][IN_CHUNK_BYTES + 64u] __attribute__((aligned(128)));
-static uint8_t g_out_buf[2][OUT_BUF_BYTES]       __attribute__((aligned(128)));
-static ps2_vif_out_hdr_t g_wrap_hdr              __attribute__((aligned(16)));
+/* Double-buffered 128-byte-aligned input, command & output DMA buffers in Local Store */
+static uint8_t g_cmd_buf[IN_CHUNK_BYTES + 64u]    __attribute__((aligned(128)));
+static uint8_t g_in_buf[2][IN_CHUNK_BYTES + 64u]  __attribute__((aligned(128)));
+static uint8_t g_out_buf[2][OUT_BUF_BYTES]        __attribute__((aligned(128)));
+static ps2_vif_out_hdr_t g_wrap_hdr               __attribute__((aligned(16)));
 
 static uint32_t g_out_slot          = 0u;
 static uint32_t g_out_pos           = 0u;
@@ -582,24 +583,83 @@ static void spu_xgkick_cb(ps2_vu1_t *vu, uint32_t qword_addr, void *user) {
     g_spu_xg_ticks += (uint64_t)(tx0 - spu_read_decrementer());
 }
 
-/* ---------------- Double-Buffered Input DMA + Main SPE 1 Loop ---------------- */
+/* ---------------- Framed Input Ring + Zero-Copy Reversed-RAM REF Engine ---------------- */
 
-static uint32_t spu_kick_in_dma(uint32_t slot, uint32_t byte_pos, uint32_t max_bytes, uint32_t *out_off) {
-    uint32_t isize    = g_sh.in_ring_size;
-    uint32_t ring_ofs = byte_pos & (isize - 1u);
-    uint32_t to_end   = isize - ring_ofs;
-    uint32_t n        = max_bytes;
-    if (n > to_end) n = to_end;
-    if (n > IN_CHUNK_BYTES) n = IN_CHUNK_BYTES;
+static void spu_rev_buf16(uint8_t *buf, uint32_t bytes) {
+    static const vector unsigned char k_rev16 = {
+        15,14,13,12, 11,10,9,8, 7,6,5,4, 3,2,1,0
+    };
+    vector unsigned char *v = (vector unsigned char *)buf;
+    uint32_t n = bytes >> 4;
+    for (uint32_t i = 0u, j = n - 1u; i < j; ++i, --j) {
+        vector unsigned char a = v[i];
+        vector unsigned char b = v[j];
+        v[i] = spu_shuffle(b, b, k_rev16);
+        v[j] = spu_shuffle(a, a, k_rev16);
+    }
+    if (n & 1u) {
+        uint32_t m = n >> 1;
+        vector unsigned char a = v[m];
+        v[m] = spu_shuffle(a, a, k_rev16);
+    }
+}
 
-    uint32_t aofs  = ring_ofs & ~15u;
-    uint32_t lead  = ring_ofs - aofs;
-    uint32_t end_a = (ring_ofs + n + 15u) & ~15u;
-    if (end_a > isize) end_a = isize;
-    uint32_t dma_sz = end_a - aofs;
-    mfc_get(g_in_buf[slot], g_sh.in_ring_ea + aofs, dma_sz, DMA_TAG_IN0 + slot, 0, 0);
-    *out_off = lead;
-    return n;
+static void spu_stream_rev_ref(uint32_t ee_off, uint32_t total_bytes) {
+    uint64_t top_ea = g_sh.ee_ram_top_ea;
+    uint32_t rem    = total_bytes;
+    uint32_t off    = ee_off;
+    uint32_t cur_slot = 0u;
+    uint32_t cur_len  = (rem > IN_CHUNK_BYTES) ? IN_CHUNK_BYTES : rem;
+    mfc_get(g_in_buf[cur_slot], top_ea - (uint64_t)off - (uint64_t)cur_len,
+            cur_len, DMA_TAG_IN0 + cur_slot, 0, 0);
+    off += cur_len;
+    rem -= cur_len;
+
+    while (cur_len > 0u) {
+        uint32_t nxt_slot = cur_slot ^ 1u;
+        uint32_t nxt_len  = (rem > IN_CHUNK_BYTES) ? IN_CHUNK_BYTES : rem;
+        if (nxt_len > 0u) {
+            mfc_get(g_in_buf[nxt_slot], top_ea - (uint64_t)off - (uint64_t)nxt_len,
+                    nxt_len, DMA_TAG_IN0 + nxt_slot, 0, 0);
+            off += nxt_len;
+            rem -= nxt_len;
+        }
+        uint32_t tm0 = spu_read_decrementer();
+        mfc_wait_tag(DMA_TAG_IN0 + cur_slot);
+        g_spu_wait_ticks += (uint64_t)(tm0 - spu_read_decrementer());
+        spu_rev_buf16(g_in_buf[cur_slot], cur_len);
+        ps2_vif1_feed(&g_vif1, (const uint32_t *)g_in_buf[cur_slot], cur_len >> 2);
+        cur_slot = nxt_slot;
+        cur_len  = nxt_len;
+    }
+}
+
+static void spu_stream_large_inline(uint64_t src_ea, uint32_t total_bytes) {
+    uint32_t rem = total_bytes;
+    uint64_t ea  = src_ea;
+    uint32_t cur_slot = 0u;
+    uint32_t cur_len  = (rem > IN_CHUNK_BYTES) ? IN_CHUNK_BYTES : rem;
+    uint32_t cur_dma  = (cur_len + 15u) & ~15u;
+    mfc_get(g_in_buf[cur_slot], ea, cur_dma, DMA_TAG_IN0 + cur_slot, 0, 0);
+    ea  += cur_dma;
+    rem -= cur_len;
+
+    while (cur_len > 0u) {
+        uint32_t nxt_slot = cur_slot ^ 1u;
+        uint32_t nxt_len  = (rem > IN_CHUNK_BYTES) ? IN_CHUNK_BYTES : rem;
+        if (nxt_len > 0u) {
+            uint32_t nxt_dma = (nxt_len + 15u) & ~15u;
+            mfc_get(g_in_buf[nxt_slot], ea, nxt_dma, DMA_TAG_IN0 + nxt_slot, 0, 0);
+            ea  += nxt_dma;
+            rem -= nxt_len;
+        }
+        uint32_t tm0 = spu_read_decrementer();
+        mfc_wait_tag(DMA_TAG_IN0 + cur_slot);
+        g_spu_wait_ticks += (uint64_t)(tm0 - spu_read_decrementer());
+        ps2_vif1_feed(&g_vif1, (const uint32_t *)g_in_buf[cur_slot], cur_len >> 2);
+        cur_slot = nxt_slot;
+        cur_len  = nxt_len;
+    }
 }
 
 int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
@@ -634,44 +694,72 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
 
         uint32_t head = g_sh.in_head;
         uint32_t avail = head - g_consumed_in_tail;
-        if (avail < 4u) {
+        if (avail < 16u) {
             spu_wait_ticks(2u * SPU_TICKS_PER_US);
             continue;
         }
 
         uint32_t t_busy0 = spu_read_decrementer();
+        uint32_t isize   = g_sh.in_ring_size;
+        uint32_t imask   = isize - 1u;
 
-        /* Double-buffered streaming loop across all currently available VIF1 bytes */
-        uint32_t fetched = g_consumed_in_tail;
-        uint32_t cur_slot = 0u;
-        uint32_t cur_off  = 0u;
-        uint32_t cur_len  = spu_kick_in_dma(cur_slot, fetched, head - fetched, &cur_off);
-        fetched += cur_len;
+        while (avail >= 16u) {
+            uint32_t ring_ofs = g_consumed_in_tail & imask;
+            uint32_t to_end   = isize - ring_ofs;
+            uint32_t fetch    = (avail < to_end) ? avail : to_end;
+            if (fetch > IN_CHUNK_BYTES) fetch = IN_CHUNK_BYTES;
+            fetch &= ~15u;
+            if (fetch < 16u) break;
 
-        while (cur_len > 0u) {
-            uint32_t nxt_slot = cur_slot ^ 1u;
-            uint32_t nxt_off  = 0u;
-            uint32_t nxt_len  = 0u;
+            uint32_t tm0 = spu_read_decrementer();
+            mfc_get(g_cmd_buf, g_sh.in_ring_ea + ring_ofs, fetch, DMA_TAG_IN0, 0, 0);
+            mfc_wait_tag(DMA_TAG_IN0);
+            g_spu_wait_ticks += (uint64_t)(tm0 - spu_read_decrementer());
 
-            /* Overlap MFC fetch of next chunk while waiting/processing current chunk! */
-            if (fetched == head) {
+            uint32_t pos = 0u;
+            while (pos + 16u <= fetch) {
+                const ps2_vif_in_hdr_t *h = (const ps2_vif_in_hdr_t *)(g_cmd_buf + pos);
+                if (h->type == PS2_VIF_IN_WRAP) {
+                    g_consumed_in_tail += h->size;
+                    break;
+                } else if (h->type == PS2_VIF_IN_REV_REF) {
+                    if (h->param1 > 0u) {
+                        spu_stream_rev_ref(h->param0, h->param1);
+                    }
+                    pos += 16u;
+                    g_consumed_in_tail += 16u;
+                } else if (h->type == PS2_VIF_IN_INLINE) {
+                    if (pos + h->size <= fetch) {
+                        if (h->param0 >= 4u) {
+                            ps2_vif1_feed(&g_vif1, (const uint32_t *)(g_cmd_buf + pos + 16u), h->param0 >> 2);
+                        }
+                        pos += h->size;
+                        g_consumed_in_tail += h->size;
+                    } else if (pos > 0u) {
+                        /* Re-fetch aligned to this record's header on next iteration */
+                        break;
+                    } else {
+                        /* Inline record larger than IN_CHUNK_BYTES: double-buffer from ring */
+                        if (h->param0 >= 4u) {
+                            spu_stream_large_inline(g_sh.in_ring_ea + ring_ofs + 16u, h->param0);
+                        }
+                        g_consumed_in_tail += h->size;
+                        break;
+                    }
+                } else {
+                    g_consumed_in_tail += 16u;
+                    break;
+                }
+            }
+
+            if ((uint32_t)(g_consumed_in_tail - g_sh.in_tail) >= 32768u) {
+                spu_publish_status();
+            }
+            if (g_consumed_in_tail == head) {
                 spu_refresh_ppu_hdr();
                 head = g_sh.in_head;
             }
-            if ((uint32_t)(head - fetched) >= 4u) {
-                nxt_len = spu_kick_in_dma(nxt_slot, fetched, head - fetched, &nxt_off);
-                fetched += nxt_len;
-            }
-
-            uint32_t tm0 = spu_read_decrementer();
-            mfc_wait_tag(DMA_TAG_IN0 + cur_slot);
-            g_spu_wait_ticks += (uint64_t)(tm0 - spu_read_decrementer());
-            ps2_vif1_feed(&g_vif1, (const uint32_t *)(g_in_buf[cur_slot] + cur_off), cur_len >> 2);
-            g_consumed_in_tail += cur_len;
-
-            cur_slot = nxt_slot;
-            cur_off  = nxt_off;
-            cur_len  = nxt_len;
+            avail = head - g_consumed_in_tail;
         }
 
         g_spu_busy_ticks += (uint64_t)(t_busy0 - spu_read_decrementer());

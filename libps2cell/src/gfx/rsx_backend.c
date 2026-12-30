@@ -45,12 +45,15 @@ extern const uint8_t gs_base_fpo[];
 #define RSX_CONTENT_WAYS      4u
 #define RSX_FP_RING_SLOTS     512u
 
-typedef struct rsx_gs_vtx {
-    float   x, y, z;
-    uint8_t r, g, b, a;
-    float   s, t, q;
-    float   pad; /* Pad to 32 bytes for 16-byte aligned vertex fetch on RSX */
-} rsx_gs_vtx_t;
+/* Zero-repack RSX vertex format: matches ps2_gs_vertex_t layout byte-for-byte!
+ *   +0 : x, y, z (3 x F32)
+ *   +12: s, t, q (3 x F32)
+ *   +24: r, g, b, a (4 x U8)
+ *   +28: fog, prim_type, ctxt, flags (4 B metadata ignored by RSX VP) */
+typedef ps2_gs_vertex_t rsx_gs_vtx_t;
+_Static_assert(sizeof(rsx_gs_vtx_t) == 32u, "rsx_gs_vtx_t must be 32 B");
+_Static_assert(offsetof(rsx_gs_vtx_t, s) == 12u, "rsx_gs_vtx_t.s offset");
+_Static_assert(offsetof(rsx_gs_vtx_t, r) == 24u, "rsx_gs_vtx_t.r offset");
 
 typedef struct rsx_tex_slot {
     uint64_t key_tex0;
@@ -388,9 +391,30 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
     if (th > 1024u) th = 1024u;
 
     /* Content-addressed 4-way set-associative lookup: catches Pure3D re-uploading identical
-     * font/UI/world textures into 4 MB GS VRAM without direct-mapped conflict thrashing! */
+     * font/UI/world textures into 4 MB GS VRAM without direct-mapped conflict thrashing!
+     * Uses O(1) pre-computed Lazy Linear-Hash when available (zero VRAM swizzle + zero VRAM hash!). */
     uint64_t t_h0 = ps2cell_time_us();
-    uint64_t chash = compute_gs_tex_content_hash(gs->vram, tex0, tw, th);
+    const ps2_gs_lazy_slot_t *lazy_slot = ps2_gs_lookup_lazy_tex((ps2_gs_t *)gs, tex0, tw, th);
+    uint64_t chash;
+    if (lazy_slot) {
+        uint32_t psm  = (uint32_t)((tex0 >> 20) & 0x3Fu);
+        uint32_t tbw  = (uint32_t)((tex0 >> 14) & 0x3Fu);
+        uint32_t cbp  = (uint32_t)((tex0 >> 37) & 0x3FFFu);
+        uint32_t cpsm = (uint32_t)((tex0 >> 51) & 0xFu);
+        uint32_t csa  = (uint32_t)((tex0 >> 56) & 0x1Fu);
+        uint64_t h = 0x4C415A5954455831ULL ^ lazy_slot->linear_hash;
+        h ^= ((uint64_t)psm << 48) | ((uint64_t)tw << 32) | ((uint64_t)th << 16) |
+             ((uint64_t)cpsm << 8) | ((uint64_t)csa << 2) | (uint64_t)tbw;
+        h *= 0x9E3779B97F4A7C15ULL;
+        if (psm == 0x13u) {
+            h = hash_vram_span(h, gs->vram, cbp << 8, (cpsm == 0u) ? 1024u : 512u);
+        } else {
+            h = hash_vram_span(h, gs->vram, cbp << 8, (csa == 0u) ? 256u : 1024u);
+        }
+        chash = h ? h : 1ULL;
+    } else {
+        chash = compute_gs_tex_content_hash(gs->vram, tex0, tw, th);
+    }
     g_prof_rsx_hash_us += (ps2cell_time_us() - t_h0);
     uint32_t cset = (uint32_t)(chash & (RSX_CONTENT_SETS - 1u));
     rsx_content_slot_t *cway = g_content_cache[cset];
@@ -412,6 +436,10 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
 
     uint64_t t_d0 = ps2cell_time_us();
     g_prof_rsx_tex_dec++;
+    if (lazy_slot) {
+        /* First-time content miss: materialize lazy linear upload into gs->vram once */
+        ps2_gs_materialize_slot((ps2_gs_t *)gs, lazy_slot);
+    }
 
     /* Real-PS3 RSX hardware requires linear gcmTexture.pitch >= 64 bytes! */
     uint32_t pitch = align_up(tw * 4u, 64u);
@@ -715,26 +743,18 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         }
     }
 
-    /* Pack vertices into RSX-mapped Main Memory dynamic ring (guarded against wrap overwrite!) */
+    /* Stream vertices into RSX-mapped Main Memory dynamic ring (zero-repack memcpy for 3D!) */
     uint32_t vbytes = count * (uint32_t)sizeof(rsx_gs_vtx_t);
     uint32_t vofs = rsx_alloc_vtx_ring(vbytes);
     rsx_gs_vtx_t *dst = (rsx_gs_vtx_t *)(g_main_pool + vofs);
     if (fst && tme) {
         for (uint32_t i = 0; i < count; ++i) {
-            dst[i].x = verts[i].x; dst[i].y = verts[i].y; dst[i].z = verts[i].z;
-            dst[i].r = verts[i].r; dst[i].g = verts[i].g; dst[i].b = verts[i].b; dst[i].a = verts[i].a;
+            dst[i]   = verts[i];
             dst[i].s = verts[i].s * uv_sx;
             dst[i].t = verts[i].t * uv_sy;
-            dst[i].q = verts[i].q;
-            dst[i].pad = 0.0f;
         }
     } else {
-        for (uint32_t i = 0; i < count; ++i) {
-            dst[i].x = verts[i].x; dst[i].y = verts[i].y; dst[i].z = verts[i].z;
-            dst[i].r = verts[i].r; dst[i].g = verts[i].g; dst[i].b = verts[i].b; dst[i].a = verts[i].a;
-            dst[i].s = verts[i].s; dst[i].t = verts[i].t; dst[i].q = verts[i].q;
-            dst[i].pad = 0.0f;
-        }
+        memcpy(dst, verts, vbytes);
     }
     uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
 
@@ -788,14 +808,14 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         g_prof_rsx_fp_bind++;
     }
 
-    /* Bind vertex attributes (stride = 32 bytes in GCM_LOCATION_CELL; fallback to ATTR0/3/8) */
+    /* Bind vertex attributes matching ps2_gs_vertex_t directly (+0 pos, +12 stq, +24 rgba) */
     uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
     u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
     u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
     u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
     rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 12u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 16u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
 
     u8 rsx_prim = GCM_TYPE_TRIANGLES;
     if (prim_type == 0u)      rsx_prim = GCM_TYPE_POINTS;
@@ -969,6 +989,7 @@ void ps2cell_rsx_attach_gs(ps2_gs_t *gs) {
     if (gs) {
         gs->draw_cb   = rsx_gs_draw_cb;
         gs->draw_user = NULL;
+        ps2_gs_enable_lazy(gs, true);
         memcpy(g_vram_gen_at_flip, gs->vram_page_gen, sizeof(g_vram_gen_at_flip));
     }
 }
@@ -1113,8 +1134,9 @@ static void rsx_present_direct_vram_fb(void) {
     static const float k_qt[6] = { 0.0f,   0.0f,   1.0f,   0.0f,   1.0f,   1.0f };
     for (int i = 0; i < 6; ++i) {
         q[i].x = k_qx[i]; q[i].y = k_qy[i]; q[i].z = 0.0f;
+        q[i].s = k_qs[i]; q[i].t = k_qt[i]; q[i].q = 1.0f;
         q[i].r = 0x80u; q[i].g = 0x80u; q[i].b = 0x80u; q[i].a = 0x80u;
-        q[i].s = k_qs[i]; q[i].t = k_qt[i]; q[i].q = 1.0f; q[i].pad = 0.0f;
+        q[i].fog = 0u; q[i].prim_type = 3u; q[i].ctxt = 0u; q[i].flags = 0u;
     }
     uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
     uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
@@ -1122,8 +1144,8 @@ static void rsx_present_direct_vram_fb(void) {
     u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
     u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
     rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 12u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 16u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
     rsxInvalidateVertexCache(g_rsx_ctx);
     rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, 6u);
 }

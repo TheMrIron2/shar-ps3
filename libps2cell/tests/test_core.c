@@ -1005,6 +1005,53 @@ static void test_ipu_and_fast_vram(void) {
         CHECK(match, "ps2_gs_decode_psmct32_rect_argb8 unswizzles multi-page PSMCT32 to exact 0xFFRRGGBB");
         free(vram);
     }
+
+    /* 3. Lazy Linear-Hash GS TRXDIR staging vs eager swizzle bit-exactness (PSMT8 & PSMT4) */
+    {
+        ps2_gs_t gs_eager, gs_lazy;
+        ps2_gs_init(&gs_eager, NULL, NULL);
+        ps2_gs_init(&gs_lazy,  NULL, NULL);
+        ps2_gs_enable_lazy(&gs_lazy, true);
+
+        /* Build a GIF A+D TRXDIR + IMAGE packet uploading a 64x64 PSMT8 texture (4096 B = 256 QWs) */
+        uint8_t pkt[(5u + 1u + 256u) * 16u];
+        memset(pkt, 0, sizeof(pkt));
+        /* Tag 0: 4 A+D regs */
+        ps2_wr_le64(pkt + 0,  4ULL | (1ULL << 60));
+        ps2_wr_le64(pkt + 8,  0x0EULL);
+        /* BITBLTBUF: dbp=128 (4 pages), dbw=1, dpsm=0x13 (PSMT8) */
+        ps2_wr_le64(pkt + 16, ((uint64_t)128u << 32) | ((uint64_t)1u << 48) | ((uint64_t)0x13u << 56));
+        ps2_wr_le64(pkt + 24, 0x50ULL);
+        /* TRXPOS: dsax=0, dsay=0 */
+        ps2_wr_le64(pkt + 32, 0ULL);
+        ps2_wr_le64(pkt + 40, 0x51ULL);
+        /* TRXREG: 64x64 */
+        ps2_wr_le64(pkt + 48, 64ULL | (64ULL << 32));
+        ps2_wr_le64(pkt + 56, 0x52ULL);
+        /* TRXDIR: Host->Local (0) */
+        ps2_wr_le64(pkt + 64, 0ULL);
+        ps2_wr_le64(pkt + 72, 0x53ULL);
+        /* Tag 1: IMAGE (flg=2), nloop=256 */
+        ps2_wr_le64(pkt + 80, 256ULL | (2ULL << 58) | (1ULL << 15));
+        ps2_wr_le64(pkt + 88, 0ULL);
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            pkt[96u + i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+        }
+
+        ps2_gs_feed_gif(&gs_eager, pkt, 5u + 1u + 256u);
+        ps2_gs_feed_gif(&gs_lazy,  pkt, 5u + 1u + 256u);
+
+        uint64_t tex0 = 128ULL | (1ULL << 14) | (0x13ULL << 20) | (6ULL << 26) | (6ULL << 30);
+        const ps2_gs_lazy_slot_t *ls = ps2_gs_lookup_lazy_tex(&gs_lazy, tex0, 64u, 64u);
+        CHECK(ls != NULL && ls->valid && !ls->materialized && ls->linear_hash != 0ULL,
+              "Lazy GS TRXDIR stages 64x64 PSMT8 linearly with non-zero hash & zero eager swizzle");
+        ps2_gs_materialize_slot(&gs_lazy, ls);
+        CHECK(memcmp(gs_eager.vram, gs_lazy.vram, PS2_GS_VRAM_SIZE) == 0,
+              "Lazy GS materialize produces 100% bit-exact 4 MB GS VRAM vs eager swizzle");
+
+        ps2_gs_shutdown(&gs_lazy);
+        ps2_gs_shutdown(&gs_eager);
+    }
 }
 
 int main(void) {

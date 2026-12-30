@@ -154,10 +154,42 @@ struct ps2_vif1 {
 /* MUST be a multiple of 6 (divisible by 1, 2, 3, and 6) so flushing a full batch
  * NEVER splits a LINE (2), TRIANGLE (3), or SPRITE (6) primitive mid-primitive! */
 #define PS2_GS_BATCH_MAX_VERTS 1536u
+#define PS2_GS_LAZY_RING_SIZE  (4u * 1024u * 1024u)
+#define PS2_GS_LAZY_MAX_SLOTS  128u
+
+typedef struct ps2_gs_lazy_slot {
+    uint32_t ring_ofs;
+    uint32_t byte_len;
+    uint32_t bytes_written;
+    uint32_t dbp;          /* 64-word block address (BITBLTBUF.DBP) */
+    uint32_t dbw;
+    uint32_t dpsm;
+    uint32_t rrw;
+    uint32_t rrh;
+    uint32_t page_start;
+    uint32_t page_gen;     /* gs->vram_page_gen[page_start] at TRXDIR */
+    uint32_t page_end_ofs; /* number of covered pages */
+    uint32_t stride_p;     /* page stride per vertical page row */
+    uint32_t px_count;     /* horizontal pages covered */
+    uint32_t py_count;     /* vertical pages covered */
+    uint64_t linear_hash;  /* 64-bit hash of raw linear upload pixels */
+    uint8_t  valid;
+    uint8_t  materialized;
+    uint8_t  _pad[2];
+} ps2_gs_lazy_slot_t;
 
 struct ps2_gs {
     uint8_t *vram;       /* 4 MB Virtual GS VRAM (128-byte aligned, heap < 4 GiB) */
     bool     owns_vram;
+
+    /* Optional 4 MB Lazy Linear-Hash TRXDIR Staging Ring (eliminates 5-6 ms/f of
+     * redundant GS VRAM swizzling + hashing on repeated PSMT8/PSMT4 texture uploads!) */
+    uint8_t           *lazy_ring;
+    uint32_t           lazy_cursor;
+    uint32_t           lazy_next_slot;
+    int32_t            trx_lazy_slot;
+    ps2_gs_lazy_slot_t lazy_slots[PS2_GS_LAZY_MAX_SLOTS];
+    int16_t            lazy_page_owner[512];
 
     /* Active GS drawing state (Context 0 & 1) */
     uint64_t prim;
@@ -254,6 +286,11 @@ int  ps2_gs_feed_gif(ps2_gs_t *gs, const void *qwords_le, uint32_t max_qwords);
 void ps2_gs_flush_batch(ps2_gs_t *gs);
 void ps2_gs_submit_spu_verts(ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
                              uint32_t count, uint8_t prim_type);
+void ps2_gs_enable_lazy(ps2_gs_t *gs, bool enable);
+const ps2_gs_lazy_slot_t *ps2_gs_lookup_lazy_tex(ps2_gs_t *gs, uint64_t tex0,
+                                                 uint32_t tw, uint32_t th);
+void ps2_gs_materialize_slot(ps2_gs_t *gs, const ps2_gs_lazy_slot_t *slot);
+void ps2_gs_materialize_all_lazy(ps2_gs_t *gs);
 
 /* Async SPE 1 VIF1 + SPU-AOT VU1 + SPU-SIMD XGKICK Offload Engine (no-op on host) */
 int      ps2cell_vif_spu_init(const void *spu_elf_image);
@@ -261,6 +298,7 @@ void     ps2cell_vif_spu_shutdown(void);
 int      ps2cell_vif_spu_active(void);
 int      ps2cell_vif_spu_in_drain(void);
 void     ps2cell_vif_spu_push_words(const void *le_words, uint32_t word_count);
+void     ps2cell_vif_spu_push_rev_ref(uint32_t ee_off, uint32_t byte_len);
 uint8_t *ps2cell_vif_spu_reserve_in(uint32_t bytes, uint32_t *out_contig);
 void     ps2cell_vif_spu_commit_in(uint32_t bytes);
 void     ps2cell_vif_spu_drain_available(void);
