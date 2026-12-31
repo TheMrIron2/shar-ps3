@@ -1074,6 +1074,22 @@ static void test_tier1b_recomp_layer(void) {
     ps2cell_recomp_shutdown();
 }
 
+typedef struct {
+    int s_in;
+    int s_out;
+    int iters;
+    int ok;
+} sema_ping_ctx_t;
+
+static void sema_ping_worker(void *arg) {
+    sema_ping_ctx_t *p = (sema_ping_ctx_t *)arg;
+    p->ok = 1;
+    for (int i = 0; i < p->iters; ++i) {
+        if (WaitSema(p->s_in) != p->s_in) { p->ok = 0; break; }
+        if (SignalSema(p->s_out) != 0)    { p->ok = 0; break; }
+    }
+}
+
 static void test_ipu_and_fast_vram(void) {
     /* 1. Clean-room synthetic 1-macroblock MPEG-2 Intra bitstream (Y=Cb=Cr=128) + 0x000001B1 */
     static const uint8_t synth_mb[8] = {
@@ -1300,14 +1316,75 @@ static void test_ipu_and_fast_vram(void) {
         int ok_rev = ps2_gs_feed_gif_rev_ram(&gs_rev, rev_tex, NBYTES);
         uint64_t tex0 = (uint64_t)64u | ((uint64_t)1u << 14) | ((uint64_t)0x13u << 20);
         const ps2_gs_lazy_slot_t *slot = ps2_gs_lookup_lazy_tex(&gs_rev, tex0, W, H);
-        CHECK(ok_rev == 1 && slot != NULL && slot->reversed == 1u && slot->linear_hash != 0ULL,
-              "ps2_gs_feed_gif_rev_ram stages reversed PSMT8 upload with non-zero hash");
+        uint64_t h0 = slot ? slot->linear_hash : 0ULL;
+        CHECK(ok_rev == 1 && slot != NULL && slot->reversed == 1u && slot->skipped_copy == 0u && h0 != 0ULL,
+              "ps2_gs_feed_gif_rev_ram stages first-time reversed PSMT8 upload into lazy_ring");
         ps2_gs_materialize_slot(&gs_rev, slot);
         CHECK(memcmp(gs_fwd.vram, gs_rev.vram, PS2_GS_VRAM_SIZE) == 0,
               "Lazy-reversed TRXDIR materializes bit-identically to eager forward GS VRAM swizzle");
 
+        /* Register hash as RSX-cached -> 2nd upload skips lazy_ring copy & reclaims cursor! */
+        ps2_gs_note_cached_pixel_hash(&gs_rev, h0);
+        uint32_t cursor_before = gs_rev.lazy_cursor;
+        memset(gs_rev.vram, 0, PS2_GS_VRAM_SIZE);
+        ps2_gs_feed_gif(&gs_rev, hdr, 6u);
+        int ok_rev2 = ps2_gs_feed_gif_rev_ram(&gs_rev, rev_tex, NBYTES);
+        const ps2_gs_lazy_slot_t *slot2 = ps2_gs_lookup_lazy_tex(&gs_rev, tex0, W, H);
+        CHECK(ok_rev2 == 1 && slot2 != NULL && slot2->skipped_copy == 1u &&
+              slot2->linear_hash == h0 && gs_rev.lazy_cursor == cursor_before,
+              "Known-cached REV_MEM upload hashes read-only, skips lazy_ring copy & reclaims cursor");
+        /* Fallback materialization from skipped_copy slot must match eager VRAM & never mutate rev_tex */
+        uint8_t rev_backup[2048];
+        memcpy(rev_backup, rev_tex, NBYTES);
+        ps2_gs_materialize_slot(&gs_rev, slot2);
+        CHECK(memcmp(gs_fwd.vram, gs_rev.vram, PS2_GS_VRAM_SIZE) == 0 &&
+              memcmp(rev_tex, rev_backup, NBYTES) == 0,
+              "Zero-copy skipped_copy fallback materializes bit-identically without mutating EE RAM");
+
         ps2_gs_shutdown(&gs_fwd);
         ps2_gs_shutdown(&gs_rev);
+    }
+
+    /* 7. Lock-Free Atomic CAS EE Semaphore Fast-Path & Contended Producer/Consumer Stress */
+    {
+        struct SemaParam sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.initCount = 1;
+        sp.maxCount  = 4;
+        int sid = CreateSema(&sp);
+        CHECK(sid > 0, "CreateSema for lock-free CAS test");
+        bool fast_ok = true;
+        for (int i = 0; i < 5000; ++i) {
+            if (WaitSema(sid) != sid) { fast_ok = false; break; }
+            if (PollSema(sid) != -1)  { fast_ok = false; break; }
+            if (SignalSema(sid) != 0) { fast_ok = false; break; }
+        }
+        /* Drain to 0, then verify contended ping-pong across 2 EE threads (no lost wakeups!) */
+        if (PollSema(sid) != sid) fast_ok = false;
+        CHECK(fast_ok, "Lock-free uncontended WaitSema/PollSema/SignalSema passes 5000 iterations");
+
+        struct SemaParam sp2;
+        memset(&sp2, 0, sizeof(sp2));
+        sp2.initCount = 0;
+        sp2.maxCount  = 8;
+        int sid_pong = CreateSema(&sp2);
+        sema_ping_ctx_t pctx = { .s_in = sid, .s_out = sid_pong, .iters = 1000, .ok = 0 };
+        struct ThreadParam tp;
+        memset(&tp, 0, sizeof(tp));
+        tp.entry = sema_ping_worker;
+        tp.initPriority = 32;
+        int wtid = CreateThread(&tp);
+        CHECK(wtid > 1 && StartThread(wtid, &pctx) == 0, "Spawned worker thread for contended semaphore stress");
+        bool pong_ok = true;
+        for (int i = 0; i < pctx.iters; ++i) {
+            if (SignalSema(sid) != 0)            { pong_ok = false; break; }
+            if (WaitSema(sid_pong) != sid_pong)  { pong_ok = false; break; }
+        }
+        DeleteThread(wtid);
+        CHECK(pong_ok && pctx.ok == 1 && PollSema(sid) == -1 && PollSema(sid_pong) == -1,
+              "Lock-free CAS + SLOW_BIT contended ping-pong passes 1000 cross-thread handoffs (0 lost wakeups)");
+        DeleteSema(sid_pong);
+        DeleteSema(sid);
     }
 }
 

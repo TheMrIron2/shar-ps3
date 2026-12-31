@@ -617,6 +617,15 @@ static void gs_reverse_bytes_inplace(uint8_t *buf, uint32_t len) {
     }
 }
 
+static void gs_reverse_bytes_copy(uint8_t *dst, const uint8_t *src, uint32_t len) {
+    const uint64_t *s = (const uint64_t *)(src + len);
+    uint64_t *d = (uint64_t *)dst;
+    uint32_t n64 = len >> 3;
+    for (uint32_t i = 0u; i < n64; ++i) {
+        *d++ = __builtin_bswap64(*--s);
+    }
+}
+
 static void gs_materialize_slot_idx(ps2_gs_t *gs, int32_t sid) {
     if (!gs || !gs->lazy_ring || sid < 0 || sid >= (int32_t)PS2_GS_LAZY_MAX_SLOTS) return;
     ps2_gs_lazy_slot_t *s = &gs->lazy_slots[sid];
@@ -625,16 +634,43 @@ static void gs_materialize_slot_idx(ps2_gs_t *gs, int32_t sid) {
         return;
     }
     if (s->bytes_written > 0u) {
-        uint8_t *base = gs->lazy_ring + s->ring_ofs;
-        if (s->reversed) {
-            gs_reverse_bytes_inplace(base, s->bytes_written);
-            s->reversed = 0u;
+        if (s->skipped_copy && s->ext_rev_src) {
+            /* Materialize directly from reversed EE RAM into static scratch without mutating EE RAM! */
+            static uint8_t s_mat_scratch[256u * 1024u] __attribute__((aligned(16)));
+            uint32_t n = (s->bytes_written <= sizeof(s_mat_scratch)) ? s->bytes_written : (uint32_t)sizeof(s_mat_scratch);
+            gs_reverse_bytes_copy(s_mat_scratch, s->ext_rev_src, n);
+            gs_swizzle_linear_to_vram(gs->vram, s->dbp, s->dbw, s->dpsm, s->rrw, s->rrh,
+                                      s_mat_scratch, n);
+        } else {
+            uint8_t *base = gs->lazy_ring + s->ring_ofs;
+            if (s->reversed) {
+                gs_reverse_bytes_inplace(base, s->bytes_written);
+                s->reversed = 0u;
+            }
+            gs_swizzle_linear_to_vram(gs->vram, s->dbp, s->dbw, s->dpsm, s->rrw, s->rrh,
+                                      base, s->bytes_written);
         }
-        gs_swizzle_linear_to_vram(gs->vram, s->dbp, s->dbw, s->dpsm, s->rrw, s->rrh,
-                                  base, s->bytes_written);
     }
     s->materialized = 1u;
     gs_detach_lazy_slot_pages(gs, sid);
+}
+
+void ps2_gs_note_cached_pixel_hash(ps2_gs_t *gs, uint64_t linear_hash) {
+    if (!gs || linear_hash == 0ULL) return;
+    uint32_t set = (uint32_t)(linear_hash & (PS2_GS_KNOWN_HASH_SETS - 1u));
+    if (gs->known_pixel_hashes[set][0] == linear_hash ||
+        gs->known_pixel_hashes[set][1] == linear_hash) {
+        return;
+    }
+    uint32_t w = gs->known_pixel_rr[set] & 1u;
+    gs->known_pixel_hashes[set][w] = linear_hash;
+    gs->known_pixel_rr[set] = (uint8_t)(w ^ 1u);
+}
+
+void ps2_gs_clear_known_hashes(ps2_gs_t *gs) {
+    if (!gs) return;
+    memset(gs->known_pixel_hashes, 0, sizeof(gs->known_pixel_hashes));
+    memset(gs->known_pixel_rr, 0, sizeof(gs->known_pixel_rr));
 }
 
 void ps2_gs_materialize_slot(ps2_gs_t *gs, const ps2_gs_lazy_slot_t *slot) {
@@ -1083,9 +1119,11 @@ static void gs_write_reg(ps2_gs_t *gs, uint8_t reg, uint64_t val) {
                     s->px_count      = px1 - px0 + 1u;
                     s->py_count      = py1 - py0 + 1u;
                     s->linear_hash   = 0ULL;
+                    s->ext_rev_src   = NULL;
                     s->valid         = 0u;
                     s->materialized  = 0u;
                     s->reversed      = 0u;
+                    s->skipped_copy  = 0u;
                     gs->lazy_cursor  = ofs + exp_bytes;
                     gs->trx_lazy_slot = sid;
                     for (uint32_t py = py0; py <= py1 && (py - py0) < 32u; ++py) {
@@ -1287,49 +1325,49 @@ int ps2_gs_feed_gif_rev_ram(ps2_gs_t *gs, const uint8_t *rev_src, uint32_t bytes
         return 0; /* Multi-chunk or partial upload: fall back to forward path */
     }
     uint64_t ti0 = ps2cell_time_us();
-    uint8_t *dst = gs->lazy_ring + s->ring_ofs;
-    /* Single fused pass: copy raw reversed bytes from EE RAM -> lazy_ring while
-     * accumulating the 64-bit content hash in registers (0 byte-reversal on 98% cache hits!). */
+    /* Pass 1 (Zero-Write Read-Only Hash in EE RAM): avoids 2-4 MB/f of cold lazy_ring
+     * Read-For-Ownership writes & Cell 512 KB L2 thrashing on 98-100% RSX cache hits! */
     const uint64_t *src64 = (const uint64_t *)rev_src;
-    uint64_t *dst64       = (uint64_t *)dst;
     uint32_t n64          = bytes >> 3;
     uint64_t h0 = 0x5245565F4C415A59ULL ^ (uint64_t)bytes;
     uint64_t h1 = 0xA5A5A5A55A5A5A5AULL ^ ((uint64_t)bytes << 32);
     uint32_t i = 0u;
     if (bytes > 4096u) {
-        /* 32-byte/iter fused copy + 16-byte-strided dual-lane hash */
+        /* 16-byte-strided dual-lane read-only hash (touches only 50% of cache lines for >4 KB) */
         for (; i + 4u <= n64; i += 4u) {
-            uint64_t w0 = src64[i + 0u];
-            uint64_t w1 = src64[i + 1u];
-            uint64_t w2 = src64[i + 2u];
-            uint64_t w3 = src64[i + 3u];
-            dst64[i + 0u] = w0;
-            dst64[i + 1u] = w1;
-            dst64[i + 2u] = w2;
-            dst64[i + 3u] = w3;
-            h0 = ((h0 << 7) | (h0 >> 57)) ^ w0;
-            h1 = ((h1 << 13) | (h1 >> 51)) ^ w2;
+            h0 = ((h0 << 7) | (h0 >> 57)) ^ src64[i + 0u];
+            h1 = ((h1 << 13) | (h1 >> 51)) ^ src64[i + 2u];
         }
     } else {
-        /* 16-byte/iter fused copy + full dual-lane hash */
+        /* Full dual-lane read-only hash for small textures/fonts (<= 4 KB) */
         for (; i + 2u <= n64; i += 2u) {
-            uint64_t w0 = src64[i + 0u];
-            uint64_t w1 = src64[i + 1u];
-            dst64[i + 0u] = w0;
-            dst64[i + 1u] = w1;
-            h0 = ((h0 << 7) | (h0 >> 57)) ^ w0;
-            h1 = ((h1 << 13) | (h1 >> 51)) ^ w1;
+            h0 = ((h0 << 7) | (h0 >> 57)) ^ src64[i + 0u];
+            h1 = ((h1 << 13) | (h1 >> 51)) ^ src64[i + 1u];
         }
     }
     for (; i < n64; ++i) {
-        uint64_t w = src64[i];
-        dst64[i] = w;
-        h0 = ((h0 << 7) | (h0 >> 57)) ^ w;
+        h0 = ((h0 << 7) | (h0 >> 57)) ^ src64[i];
     }
     uint64_t h = (h0 ^ ((h1 << 29) | (h1 >> 35))) * 0x9E3779B97F4A7C15ULL;
     h ^= (h >> 32);
+    if (h == 0ULL) h = 1ULL;
+
+    uint32_t kset = (uint32_t)(h & (PS2_GS_KNOWN_HASH_SETS - 1u));
+    if (gs->known_pixel_hashes[kset][0] == h || gs->known_pixel_hashes[kset][1] == h) {
+        /* Known RSX-cached pixel payload: skip lazy_ring copy & reclaim ring cursor! */
+        if (gs->lazy_cursor == s->ring_ofs + bytes) {
+            gs->lazy_cursor = s->ring_ofs;
+        }
+        s->ext_rev_src  = rev_src;
+        s->skipped_copy = 1u;
+    } else {
+        /* First-time or modified dynamic texture: copy safely into lazy_ring */
+        memcpy(gs->lazy_ring + s->ring_ofs, rev_src, bytes);
+        s->ext_rev_src  = NULL;
+        s->skipped_copy = 0u;
+    }
     s->bytes_written = bytes;
-    s->linear_hash   = h ? h : 1ULL;
+    s->linear_hash   = h;
     s->reversed      = 1u;
     s->valid         = 1u;
     gs->trx_active   = 0u;

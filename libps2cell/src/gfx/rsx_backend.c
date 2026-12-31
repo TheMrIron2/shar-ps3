@@ -18,12 +18,14 @@
 
 #if defined(PS2CELL_PS3)
 #include <rsx/gcm_sys.h>
+#include <rsx/nv40.h>
 #include <rsx/rsx.h>
 #include <sysutil/video.h>
 #include <malloc.h>
 #include <unistd.h>
 
 extern void ps2cell_ps3_poll_overlay_pad(void);
+extern s32  rsxContextCallback(gcmContextData *context, u32 count);
 
 /* Embedded rsx-cgc NV40 GS vertex & fragment programs (via bin2s -a 128) */
 extern const uint8_t gs_base_vpo[];
@@ -51,6 +53,17 @@ extern const uint8_t gs_base_fpo[];
 #define RSX_CONTENT_SETS      512u
 #define RSX_CONTENT_WAYS      4u
 #define RSX_FP_RING_SLOTS     512u
+#define RSX_FP_HT_SIZE        1024u
+
+#define RSX_TEX_REMAP_ARGB \
+    ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) | \
+     (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) | \
+     (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) | \
+     (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) | \
+     (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) | \
+     (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) | \
+     (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) | \
+     (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT))
 
 /* Zero-repack RSX vertex format: matches ps2_gs_vertex_t layout byte-for-byte!
  *   +0 : x, y, z (3 x F32)
@@ -190,19 +203,155 @@ static rsxProgramAttrib *g_attr_col = NULL;
 static rsxProgramAttrib *g_attr_stq = NULL;
 static rsxProgramAttrib *g_fp_tex0  = NULL;
 
-typedef struct rsx_fp_variant {
-    f32      mode[4];
+typedef struct rsx_fp_ht_entry {
+    uint64_t key;
     uint32_t vram_ofs;
     uint32_t valid;
-} rsx_fp_variant_t;
+} rsx_fp_ht_entry_t;
 
 static rsx_tex_slot_t     g_tex_cache[RSX_TEX_CACHE_SLOTS];
 static rsx_content_slot_t g_content_cache[RSX_CONTENT_SETS][RSX_CONTENT_WAYS];
 static uint8_t            g_content_rr[RSX_CONTENT_SETS];
-static rsx_fp_variant_t   g_fp_variants[RSX_FP_RING_SLOTS];
+static rsx_fp_ht_entry_t  g_fp_ht[RSX_FP_HT_SIZE];
 static uint32_t           g_fp_variant_count = 0u;
+static uint64_t           g_last_fp_key = 0xFFFFFFFFFFFFFFFFULL;
+static uint32_t           g_last_fp_ofs = 0xFFFFFFFFu;
+static uint32_t           g_bound_fp_ofs = 0xFFFFFFFFu;
 static const ps2_gs_t    *g_attached_gs = NULL;
 static uint32_t           g_vram_gen_at_flip[512];
+
+/* Hardware-proven inline NV40/RSX FIFO helpers (eliminates librsx per-call stack frames!) */
+typedef volatile u32 *rsx_cmd_ptr_t;
+
+static inline rsx_cmd_ptr_t rsx_cmd_begin(u32 words) {
+    if (__builtin_expect(g_rsx_ctx->current + words > g_rsx_ctx->end, 0)) {
+        if (rsxContextCallback(g_rsx_ctx, words) != 0) return NULL;
+    }
+    return (rsx_cmd_ptr_t)g_rsx_ctx->current;
+}
+
+static inline void rsx_cmd_end(rsx_cmd_ptr_t p) {
+    g_rsx_ctx->current = (u32 *)p;
+}
+
+static inline rsx_cmd_ptr_t rsx_cmd1(rsx_cmd_ptr_t p, u32 method, u32 a) {
+    p[0] = PS2CELL_NV40_METHOD(method, 1u);
+    p[1] = a;
+    return p + 2;
+}
+
+static inline rsx_cmd_ptr_t rsx_cmd2(rsx_cmd_ptr_t p, u32 method, u32 a, u32 b) {
+    p[0] = PS2CELL_NV40_METHOD(method, 2u);
+    p[1] = a;
+    p[2] = b;
+    return p + 3;
+}
+
+static inline void rsx_emit_texture_inline(u8 unit, u32 offset, u32 location, u32 width,
+                                           u32 height, u32 pitch, u32 filter, u32 wrap_s,
+                                           u32 wrap_t, u32 aniso) {
+    rsx_cmd_ptr_t p = rsx_cmd_begin(15u);
+    if (!p) return;
+    u32 fmt = (GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN);
+    p = rsx_cmd2(p, NV40TCL_TEX_OFFSET(unit), offset,
+                 (location + 1u) |
+                 ((u32)GCM_TEXTURE_DIMS_2D << NV40TCL_TEX_FORMAT_DIMS_SHIFT) |
+                 (fmt << NV40TCL_TEX_FORMAT_FORMAT_SHIFT) |
+                 (1u << NV40TCL_TEX_FORMAT_MIPMAP_COUNT_SHIFT) |
+                 NV40TCL_TEX_FORMAT_NO_BORDER | 0x8000u);
+    p = rsx_cmd1(p, NV40TCL_TEX_SWIZZLE(unit), RSX_TEX_REMAP_ARGB);
+    p = rsx_cmd1(p, NV40TCL_TEX_SIZE0(unit), (width << NV40TCL_TEX_SIZE0_W_SHIFT) | height);
+    p = rsx_cmd1(p, NV40TCL_TEX_SIZE1(unit), (1u << NV40TCL_TEX_SIZE1_DEPTH_SHIFT) | pitch);
+    p = rsx_cmd1(p, NV40TCL_TEX_ENABLE(unit),
+                 ((u32)GCM_TRUE << NV40TCL_TEX_ENABLE_SHIFT) |
+                 (aniso << NV40TCL_TEX_MAXANISO_SHIFT));
+    p = rsx_cmd1(p, NV40TCL_TEX_FILTER(unit),
+                 (filter << NV40TCL_TEX_FILTER_MAG_SHIFT) |
+                 (filter << NV40TCL_TEX_FILTER_MIN_SHIFT) |
+                 ((u32)GCM_TEXTURE_CONVOLUTION_QUINCUNX << NV40TCL_TEX_FILTER_CONV_SHIFT));
+    p = rsx_cmd1(p, NV40TCL_TEX_WRAP(unit),
+                 (wrap_s << NV40TCL_TEX_WRAP_S_SHIFT) |
+                 (wrap_t << NV40TCL_TEX_WRAP_T_SHIFT) |
+                 ((u32)GCM_TEXTURE_CLAMP_TO_EDGE << NV40TCL_TEX_WRAP_R_SHIFT) |
+                 ((u32)GCM_TEXTURE_ZFUNC_LESS << NV40TCL_TEX_ZFUNC_SHIFT));
+    rsx_cmd_end(p);
+}
+
+static inline void rsx_emit_draw_vtx_ring(u32 ring_rsx_ofs, u32 prim, u32 count) {
+    u32 chunks = (count + 255u) >> 8;
+    u32 words  = 16u + chunks * 2u;
+    rsx_cmd_ptr_t p = rsx_cmd_begin(words);
+    if (!p) return;
+    /* Method 0x1738 sets base offset added to all enabled vertex attribute offsets! */
+    p = rsx_cmd1(p, PS2CELL_NV40_VERTEX_BASE_OFS, ring_rsx_ofs);
+    /* Exact NV40/RSX vertex cache invalidate sequence (0x1710 once + 0x1714 four times) */
+    p = rsx_cmd1(p, NV40TCL_VTX_CACHE_INVALIDATE2, 0u);
+    p = rsx_cmd1(p, NV40TCL_VTX_CACHE_INVALIDATE, 0u);
+    p = rsx_cmd1(p, NV40TCL_VTX_CACHE_INVALIDATE, 0u);
+    p = rsx_cmd1(p, NV40TCL_VTX_CACHE_INVALIDATE, 0u);
+    p = rsx_cmd1(p, NV40TCL_VTX_CACHE_INVALIDATE, 0u);
+    p = rsx_cmd1(p, PS2CELL_NV40_BEGIN_END, prim);
+    u32 first = 0u;
+    while (count > 0u) {
+        u32 n = (count > 256u) ? 256u : count;
+        p = rsx_cmd1(p, PS2CELL_NV40_DRAW_ARRAYS, ((n - 1u) << 24) | (first & 0x00FFFFFFu));
+        first += n;
+        count -= n;
+    }
+    p = rsx_cmd1(p, PS2CELL_NV40_BEGIN_END, NV40TCL_BEGIN_END_STOP);
+    rsx_cmd_end(p);
+}
+
+static inline uint64_t rsx_pack_fp_key(bool tme, uint32_t tfx, uint32_t tcc, f32 aref) {
+    union { f32 f; uint32_t u; } ab = { aref };
+    return ((uint64_t)ab.u << 8) | ((uint64_t)(tme ? 1u : 0u) << 4) |
+           ((uint64_t)(tfx & 3u) << 1) | (uint64_t)(tcc & 1u);
+}
+
+static uint32_t rsx_get_or_alloc_fp_variant(bool tme, uint32_t tfx, uint32_t tcc, f32 aref) {
+    uint64_t key = rsx_pack_fp_key(tme, tfx, tcc, aref);
+    if (__builtin_expect(key == g_last_fp_key, 1)) {
+        return g_last_fp_ofs;
+    }
+    uint32_t h = (uint32_t)((key ^ (key >> 17) ^ (key >> 33)) & (RSX_FP_HT_SIZE - 1u));
+    for (uint32_t step = 0u; step < RSX_FP_HT_SIZE; ++step) {
+        uint32_t idx = (h + step) & (RSX_FP_HT_SIZE - 1u);
+        rsx_fp_ht_entry_t *e = &g_fp_ht[idx];
+        if (!e->valid) {
+            if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
+                /* Drain RSX before reclaiming VRAM FP slots so live draws never read patched ucode */
+                rsxFinish(g_rsx_ctx, 0x46505652u);
+                memset(g_fp_ht, 0, sizeof(g_fp_ht));
+                g_fp_variant_count = 0u;
+                g_fp_slot_cursor = 0u;
+                g_bound_fp_ofs = 0xFFFFFFFFu;
+                g_last_fp_key = 0xFFFFFFFFFFFFFFFFULL;
+                e = &g_fp_ht[h];
+            }
+            uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
+            g_fp_slot_cursor++;
+            uint32_t fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
+            f32 fp_mode[4] = { tme ? 1.0f : 0.0f, (f32)tfx, (f32)tcc, aref };
+            if (g_fp_mode_c) {
+                rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c,
+                                               fp_mode, fp_ofs, GCM_LOCATION_RSX);
+            }
+            e->key      = key;
+            e->vram_ofs = fp_ofs;
+            e->valid    = 1u;
+            g_fp_variant_count++;
+            g_last_fp_key = key;
+            g_last_fp_ofs = fp_ofs;
+            return fp_ofs;
+        }
+        if (e->key == key) {
+            g_last_fp_key = key;
+            g_last_fp_ofs = e->vram_ofs;
+            return e->vram_ofs;
+        }
+    }
+    return g_fp_vram_ofs;
+}
 
 /* Per-60-frame RSX backend profiler counters */
 static uint32_t g_prof_rsx_frames   = 0u;
@@ -220,11 +369,8 @@ static uint32_t g_bound_tex_ofs = 0xFFFFFFFFu;
 static uint8_t  g_bound_wrap_s  = 0xFFu;
 static uint8_t  g_bound_wrap_t  = 0xFFu;
 static uint8_t  g_bound_aniso   = 0xFFu;
-static uint32_t g_bound_fp_ofs  = 0xFFFFFFFFu;
-static uint32_t g_bound_blend_valid = 0u;
-static ps2_rsx_blend_state_t g_bound_blend;
-static uint32_t g_bound_depth_valid = 0u;
-static ps2_rsx_depth_state_t g_bound_depth;
+static uint64_t g_bound_bkey    = 0xFFFFFFFFFFFFFFFFULL;
+static uint32_t g_bound_dkey    = 0xFFFFFFFFu;
 static u32      g_bound_cmask   = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_x    = 0xFFFFFFFFu;
 static uint32_t g_bound_sc_y    = 0xFFFFFFFFu;
@@ -290,6 +436,19 @@ static void bind_render_target(uint32_t color_ofs, uint32_t w, uint32_t h) {
     for (u8 a = 0; a < 16u; ++a) {
         rsxBindVertexArrayAttrib(g_rsx_ctx, a, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     }
+    /* Bind our invariant 32-byte rsx_gs_vtx_t attribute descriptors ONCE per frame at relative
+     * offsets 0 / 12 / 24 in GCM_LOCATION_CELL; per-draw calls only update method 0x1738! */
+    {
+        uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
+        u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
+        u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
+        u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
+        rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+        rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
+        rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
+        rsx_cmd_ptr_t p = rsx_cmd_begin(2u);
+        if (p) rsx_cmd_end(rsx_cmd1(p, PS2CELL_NV40_VERTEX_BASE_OFS, 0u));
+    }
 
     /* Reset per-frame state-diff cache and bind VP + screen uniforms once per frame */
     g_bound_tex_ofs     = 0xFFFFFFFFu;
@@ -297,8 +456,8 @@ static void bind_render_target(uint32_t color_ofs, uint32_t w, uint32_t h) {
     g_bound_wrap_t      = 0xFFu;
     g_bound_aniso       = 0xFFu;
     g_bound_fp_ofs      = 0xFFFFFFFFu;
-    g_bound_blend_valid = 0u;
-    g_bound_depth_valid = 0u;
+    g_bound_bkey        = 0xFFFFFFFFFFFFFFFFULL;
+    g_bound_dkey        = 0xFFFFFFFFu;
     g_bound_cmask       = GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A;
     g_bound_sc_x        = 0u;
     g_bound_sc_y        = 0u;
@@ -456,6 +615,9 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
         if (cway[w].valid && cway[w].content_hash == chash &&
             cway[w].width == tw && cway[w].height == th) {
             g_prof_rsx_c_hit++;
+            if (lazy_slot) {
+                ps2_gs_note_cached_pixel_hash((ps2_gs_t *)gs, lazy_slot->linear_hash);
+            }
             slot->key_tex0    = key;
             slot->tbp_gen     = tbp_gen;
             slot->cbp_gen     = cbp_gen;
@@ -488,6 +650,7 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
         memset(g_tex_cache, 0, sizeof(g_tex_cache));
         memset(g_content_cache, 0, sizeof(g_content_cache));
         memset(g_content_rr, 0, sizeof(g_content_rr));
+        ps2_gs_clear_known_hashes((ps2_gs_t *)gs);
         g_bound_tex_ofs = 0xFFFFFFFFu;
     }
     /* Decode tightly packed into scratch end of buffer or directly when pitch == tw*4 */
@@ -548,6 +711,9 @@ static rsx_tex_slot_t *get_or_upload_gs_texture(const ps2_gs_t *gs, uint64_t tex
     cslot->pitch        = pitch;
     cslot->main_offset  = slot->main_offset;
     cslot->valid        = 1u;
+    if (lazy_slot) {
+        ps2_gs_note_cached_pixel_hash((ps2_gs_t *)gs, lazy_slot->linear_hash);
+    }
     g_prof_rsx_dec_us += (ps2cell_time_us() - t_d0);
     return slot;
 }
@@ -660,7 +826,8 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     }
     if (g_bound_sc_x != sc_x || g_bound_sc_y != sc_y ||
         g_bound_sc_w != sc_w || g_bound_sc_h != sc_h) {
-        rsxSetScissor(g_rsx_ctx, (u16)sc_x, (u16)sc_y, (u16)sc_w, (u16)sc_h);
+        rsx_cmd_ptr_t p = rsx_cmd_begin(3u);
+        if (p) rsx_cmd_end(rsx_cmd2(p, NV40TCL_SCISSOR_HORIZ, (sc_w << 16) | sc_x, (sc_h << 16) | sc_y));
         g_bound_sc_x = sc_x;
         g_bound_sc_y = sc_y;
         g_bound_sc_w = sc_w;
@@ -680,28 +847,43 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         g_bound_cmask = cmask;
     }
 
-    /* Blend state (with solid-draw blend elision & per-frame state-diff caching!) */
-    if (!g_bound_blend_valid || memcmp(&g_bound_blend, &bstate, sizeof(bstate)) != 0) {
-        rsxSetBlendEnable(g_rsx_ctx, bstate.blend_enable ? GCM_TRUE : GCM_FALSE);
-        if (bstate.blend_enable) {
-            rsxSetBlendEquation(g_rsx_ctx, bstate.eq_rgb, PS2_RSX_FUNC_ADD);
-            rsxSetBlendFunc(g_rsx_ctx, bstate.src_rgb, bstate.dst_rgb,
-                            PS2_RSX_ONE, PS2_RSX_ZERO);
-            uint32_t fc = (uint32_t)bstate.fix_alpha;
-            rsxSetBlendColor(g_rsx_ctx, (fc << 24) | (fc << 16) | (fc << 8) | fc, 0u);
+    /* Blend state (integer-keyed state-diff + inline FIFO, zero memcmp!) */
+    uint64_t bkey = bstate.blend_enable
+        ? (1ULL | ((uint64_t)bstate.eq_rgb << 1) | ((uint64_t)bstate.src_rgb << 17) |
+           ((uint64_t)bstate.dst_rgb << 33) | ((uint64_t)bstate.fix_alpha << 49))
+        : 0ULL;
+    if (g_bound_bkey != bkey) {
+        rsx_cmd_ptr_t p = rsx_cmd_begin(bstate.blend_enable ? 11u : 2u);
+        if (p) {
+            p = rsx_cmd1(p, NV40TCL_BLEND_ENABLE, bstate.blend_enable ? GCM_TRUE : GCM_FALSE);
+            if (bstate.blend_enable) {
+                p = rsx_cmd1(p, NV40TCL_BLEND_EQUATION, ((u32)PS2_RSX_FUNC_ADD << 16) | (u32)bstate.eq_rgb);
+                p = rsx_cmd2(p, NV40TCL_BLEND_FUNC_SRC,
+                             ((u32)PS2_RSX_ONE << 16) | (u32)bstate.src_rgb,
+                             ((u32)PS2_RSX_ZERO << 16) | (u32)bstate.dst_rgb);
+                uint32_t fc = (uint32_t)bstate.fix_alpha;
+                p = rsx_cmd1(p, NV40TCL_BLEND_COLOR, (fc << 24) | (fc << 16) | (fc << 8) | fc);
+                p = rsx_cmd1(p, NV40TCL_BLEND_COLOR2, 0u);
+            }
+            rsx_cmd_end(p);
         }
-        g_bound_blend = bstate;
-        g_bound_blend_valid = 1u;
+        g_bound_bkey = bkey;
     }
 
-    /* Reversed-Z depth state (state-diff cached) */
-    if (!g_bound_depth_valid || memcmp(&g_bound_depth, &dstate, sizeof(dstate)) != 0) {
-        rsxSetDepthTestEnable(g_rsx_ctx, dstate.depth_test_enable ? GCM_TRUE : GCM_FALSE);
-        rsxSetDepthWriteEnable(g_rsx_ctx, dstate.depth_write_enable ? GCM_TRUE : GCM_FALSE);
-        rsxSetDepthFunc(g_rsx_ctx, dstate.depth_func);
-        rsxSetCullFaceEnable(g_rsx_ctx, GCM_FALSE);
-        g_bound_depth = dstate;
-        g_bound_depth_valid = 1u;
+    /* Reversed-Z depth state (integer-keyed state-diff + inline FIFO, zero memcmp!) */
+    uint32_t dkey = (dstate.depth_test_enable ? 1u : 0u) |
+                    (dstate.depth_write_enable ? 2u : 0u) |
+                    ((uint32_t)dstate.depth_func << 2);
+    if (g_bound_dkey != dkey) {
+        rsx_cmd_ptr_t p = rsx_cmd_begin(8u);
+        if (p) {
+            p = rsx_cmd1(p, NV40TCL_DEPTH_TEST_ENABLE, dstate.depth_test_enable ? GCM_TRUE : GCM_FALSE);
+            p = rsx_cmd1(p, NV40TCL_DEPTH_WRITE_ENABLE, dstate.depth_write_enable ? GCM_TRUE : GCM_FALSE);
+            p = rsx_cmd1(p, NV40TCL_DEPTH_FUNC, dstate.depth_func);
+            p = rsx_cmd1(p, NV40TCL_CULL_FACE_ENABLE, GCM_FALSE);
+            rsx_cmd_end(p);
+        }
+        g_bound_dkey = dkey;
     }
 
     uint64_t t_draw0 = ps2cell_time_us();
@@ -714,27 +896,6 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
     if (tme) {
         rsx_tex_slot_t *ts = get_or_upload_gs_texture(gs, tex0);
         if (ts) {
-            gcmTexture gtex;
-            memset(&gtex, 0, sizeof(gtex));
-            gtex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
-            gtex.mipmap    = 1;
-            gtex.dimension = GCM_TEXTURE_DIMS_2D;
-            gtex.cubemap   = GCM_FALSE;
-            gtex.remap     = ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
-                              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
-                              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
-                              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
-            gtex.width     = (u16)ts->width;
-            gtex.height    = (u16)ts->height;
-            gtex.depth     = 1;
-            gtex.location  = GCM_LOCATION_CELL;
-            gtex.pitch     = ts->pitch;
-            gtex.offset    = ts->main_offset;
-
             u8 wrap_s = ((gs->clamp[ctxt] & 3u) == 0u) ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
             u8 wrap_t = (((gs->clamp[ctxt] >> 2) & 3u) == 0u) ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
             /* Keep 16x AF on opaque world surfaces, but use 1x on alpha-blended textures so
@@ -743,11 +904,9 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
 
             if (g_bound_tex_ofs != ts->main_offset || g_bound_wrap_s != wrap_s ||
                 g_bound_wrap_t != wrap_t || g_bound_aniso != aniso) {
-                rsxLoadTexture(g_rsx_ctx, tex_unit, &gtex);
-                rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, aniso);
-                rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
-                rsxTextureWrapMode(g_rsx_ctx, tex_unit, wrap_s, wrap_t,
-                                   GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+                rsx_emit_texture_inline(tex_unit, ts->main_offset, GCM_LOCATION_CELL,
+                                        ts->width, ts->height, ts->pitch,
+                                        GCM_TEXTURE_LINEAR, wrap_s, wrap_t, aniso);
                 g_bound_tex_ofs = ts->main_offset;
                 g_bound_wrap_s  = wrap_s;
                 g_bound_wrap_t  = wrap_t;
@@ -765,31 +924,10 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         /* Bind valid 1x1 white dummy texture on unit 0 because NV40 flattens TXP unconditionally */
         uint32_t dummy_ofs = g_main_pool_ofs + RSX_DUMMY_TEX_OFS;
         if (g_bound_tex_ofs != dummy_ofs) {
-            gcmTexture dtex;
-            memset(&dtex, 0, sizeof(dtex));
-            dtex.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
-            dtex.mipmap    = 1;
-            dtex.dimension = GCM_TEXTURE_DIMS_2D;
-            dtex.cubemap   = GCM_FALSE;
-            dtex.remap     = ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
-                              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
-                              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
-                              (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
-                              (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
-            dtex.width     = 1;
-            dtex.height    = 1;
-            dtex.depth     = 1;
-            dtex.location  = GCM_LOCATION_CELL;
-            dtex.pitch     = 64u; /* Real-PS3 RSX requires linear texture pitch >= 64 */
-            dtex.offset    = dummy_ofs;
-            rsxLoadTexture(g_rsx_ctx, tex_unit, &dtex);
-            rsxTextureControl(g_rsx_ctx, tex_unit, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
-            rsxTextureFilter(g_rsx_ctx, tex_unit, 0, GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
-            rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
-                               GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+            rsx_emit_texture_inline(tex_unit, dummy_ofs, GCM_LOCATION_CELL,
+                                    1u, 1u, 64u, GCM_TEXTURE_NEAREST,
+                                    GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
+                                    GCM_TEXTURE_MAX_ANISO_1);
             g_bound_tex_ofs = dummy_ofs;
             g_bound_wrap_s  = GCM_TEXTURE_CLAMP_TO_EDGE;
             g_bound_wrap_t  = GCM_TEXTURE_CLAMP_TO_EDGE;
@@ -830,56 +968,20 @@ static void rsx_gs_draw_cb(const ps2_gs_t *gs, const ps2_gs_vertex_t *verts,
         }
     }
 
-    /* Permanent VRAM FP variant cache: patches uncached GDDR3 microcode ONCE per unique
-     * (tme, tfx, tcc, aref) mode instead of hammering VRAM & flushing FP cache every frame! */
-    f32 fp_mode[4] = { tme ? 1.0f : 0.0f, (f32)tfx, (f32)tcc, aref };
-    uint32_t fp_ofs = 0xFFFFFFFFu;
-    for (uint32_t k = 0; k < g_fp_variant_count; ++k) {
-        if (memcmp(g_fp_variants[k].mode, fp_mode, sizeof(fp_mode)) == 0) {
-            fp_ofs = g_fp_variants[k].vram_ofs;
-            break;
-        }
-    }
-    if (fp_ofs == 0xFFFFFFFFu) {
-        if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
-            /* Drain RSX before reclaiming VRAM FP slots so live draws never read patched ucode */
-            rsxFinish(g_rsx_ctx, 0x46505652u);
-            g_fp_variant_count = 0u;
-            g_fp_slot_cursor = 0u;
-            g_bound_fp_ofs = 0xFFFFFFFFu;
-        }
-        uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
-        g_fp_slot_cursor++;
-        fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
-        if (g_fp_mode_c) {
-            rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c, fp_mode, fp_ofs, GCM_LOCATION_RSX);
-        }
-        memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(fp_mode));
-        g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
-        g_fp_variants[g_fp_variant_count].valid = 1u;
-        g_fp_variant_count++;
-    }
+    /* O(1) hashed VRAM FP variant lookup (1-compare hot hit, zero 125-entry memcmp loop!) */
+    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(tme, tfx, tcc, aref);
     if (g_bound_fp_ofs != fp_ofs) {
         rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
         g_bound_fp_ofs = fp_ofs;
         g_prof_rsx_fp_bind++;
     }
 
-    /* Bind vertex attributes matching ps2_gs_vertex_t directly (+0 pos, +12 stq, +24 rgba) */
-    uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
-    u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
-    u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
-    u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
-
     u8 rsx_prim = GCM_TYPE_TRIANGLES;
     if (prim_type == 0u)      rsx_prim = GCM_TYPE_POINTS;
     else if (prim_type == 1u || prim_type == 2u) rsx_prim = GCM_TYPE_LINES;
 
-    rsxInvalidateVertexCache(g_rsx_ctx);
-    rsxDrawVertexArray(g_rsx_ctx, rsx_prim, 0, count);
+    /* Single inline FIFO burst: 0x1738 base offset + VTX cache invalidate + BEGIN/DRAW/END */
+    rsx_emit_draw_vtx_ring(ring_rsx_ofs, rsx_prim, count);
     g_prof_rsx_draw_us += (ps2cell_time_us() - t_draw0);
 }
 
@@ -1020,9 +1122,11 @@ int ps2cell_rsx_init(uint32_t width, uint32_t height) {
         memcpy(g_fp_vram + s * g_fp_slot_stride, fp_ucode, fp_sz);
     }
     rsxAddressToOffset(g_fp_vram, &g_fp_vram_ofs);
-    memset(g_fp_variants, 0, sizeof(g_fp_variants));
+    memset(g_fp_ht, 0, sizeof(g_fp_ht));
     g_fp_variant_count = 0u;
     g_fp_slot_cursor = 0;
+    g_last_fp_key = 0xFFFFFFFFFFFFFFFFULL;
+    g_last_fp_ofs = 0xFFFFFFFFu;
 
     g_vp_scale_c  = rsxVertexProgramGetConst(g_vp, "u_screen_scale");
     g_vp_bias_c   = rsxVertexProgramGetConst(g_vp, "u_screen_bias");
@@ -1168,33 +1272,7 @@ static void rsx_present_direct_vram_fb(void) {
                        GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
 
     /* Bind DECAL RGB (TME=1, TFX=1, TCC=0, ATE=off) fragment program variant */
-    f32 fp_mode[4] = { 1.0f, 1.0f, 0.0f, -1.0f };
-    uint32_t fp_ofs = 0xFFFFFFFFu;
-    for (uint32_t k = 0; k < g_fp_variant_count; ++k) {
-        if (memcmp(g_fp_variants[k].mode, fp_mode, sizeof(fp_mode)) == 0) {
-            fp_ofs = g_fp_variants[k].vram_ofs;
-            break;
-        }
-    }
-    if (fp_ofs == 0xFFFFFFFFu) {
-        if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
-            /* Drain RSX before reclaiming VRAM FP slots so live draws never read patched ucode */
-            rsxFinish(g_rsx_ctx, 0x46505652u);
-            g_fp_variant_count = 0u;
-            g_fp_slot_cursor = 0u;
-            g_bound_fp_ofs = 0xFFFFFFFFu;
-        }
-        uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
-        g_fp_slot_cursor++;
-        fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
-        if (g_fp_mode_c) {
-            rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c, fp_mode, fp_ofs, GCM_LOCATION_RSX);
-        }
-        memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(fp_mode));
-        g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
-        g_fp_variants[g_fp_variant_count].valid = 1u;
-        g_fp_variant_count++;
-    }
+    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(true, 1u, 0u, -1.0f);
     rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
 
     uint32_t vbytes = 6u * (uint32_t)sizeof(rsx_gs_vtx_t);
@@ -1210,42 +1288,7 @@ static void rsx_present_direct_vram_fb(void) {
         q[i].r = 0x80u; q[i].g = 0x80u; q[i].b = 0x80u; q[i].a = 0x80u;
         q[i].fog = 0u; q[i].prim_type = 3u; q[i].ctxt = 0u; q[i].flags = 0u;
     }
-    uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
-    uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
-    u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
-    u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
-    u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
-    rsxInvalidateVertexCache(g_rsx_ctx);
-    rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, 6u);
-}
-
-static uint32_t rsx_get_or_alloc_fp_variant(const f32 fp_mode[4]) {
-    for (uint32_t k = 0; k < g_fp_variant_count; ++k) {
-        if (memcmp(g_fp_variants[k].mode, fp_mode, sizeof(f32) * 4u) == 0) {
-            return g_fp_variants[k].vram_ofs;
-        }
-    }
-    if (g_fp_variant_count >= RSX_FP_RING_SLOTS) {
-        rsxFinish(g_rsx_ctx, 0x46505652u);
-        g_fp_variant_count = 0u;
-        g_fp_slot_cursor = 0u;
-        g_bound_fp_ofs = 0xFFFFFFFFu;
-    }
-    uint32_t slot_id = g_fp_slot_cursor & (RSX_FP_RING_SLOTS - 1u);
-    g_fp_slot_cursor++;
-    uint32_t fp_ofs = g_fp_vram_ofs + slot_id * g_fp_slot_stride;
-    if (g_fp_mode_c) {
-        rsxSetFragmentProgramParameter(g_rsx_ctx, (rsxFragmentProgram *)g_fp, g_fp_mode_c,
-                                       (f32 *)fp_mode, fp_ofs, GCM_LOCATION_RSX);
-    }
-    memcpy(g_fp_variants[g_fp_variant_count].mode, fp_mode, sizeof(f32) * 4u);
-    g_fp_variants[g_fp_variant_count].vram_ofs = fp_ofs;
-    g_fp_variants[g_fp_variant_count].valid = 1u;
-    g_fp_variant_count++;
-    return fp_ofs;
+    rsx_emit_draw_vtx_ring(g_main_pool_ofs + vofs, GCM_TYPE_TRIANGLES, 6u);
 }
 
 static void rsx_emit_quad_vtx(rsx_gs_vtx_t *q, float x0, float y0, float x1, float y1,
@@ -1299,24 +1342,14 @@ static void rsx_upscale_offscreen_to_scanout(void) {
     rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
                        GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
 
-    f32 fp_mode[4] = { 1.0f, 1.0f, 0.0f, -1.0f }; /* DECAL RGB */
-    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(fp_mode);
+    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(true, 1u, 0u, -1.0f); /* DECAL RGB */
     rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
 
     uint32_t vofs = rsx_alloc_vtx_ring(6u * (uint32_t)sizeof(rsx_gs_vtx_t));
     rsx_gs_vtx_t *q = (rsx_gs_vtx_t *)(g_main_pool + vofs);
     rsx_emit_quad_vtx(q, 0.0f, 0.0f, 640.0f, 448.0f, 0.0f, 0.0f, 1.0f, 1.0f);
 
-    uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
-    uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
-    u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
-    u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
-    u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
-    rsxInvalidateVertexCache(g_rsx_ctx);
-    rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, 6u);
+    rsx_emit_draw_vtx_ring(g_main_pool_ofs + vofs, GCM_TYPE_TRIANGLES, 6u);
 }
 
 static void rsx_draw_overlay(void) {
@@ -1375,8 +1408,7 @@ static void rsx_draw_overlay(void) {
     rsxTextureWrapMode(g_rsx_ctx, tex_unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
                        GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
 
-    f32 fp_mode[4] = { 1.0f, 1.0f, 1.0f, -1.0f }; /* DECAL RGBA (PS2 0x80 == 1.0 alpha) */
-    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(fp_mode);
+    uint32_t fp_ofs = rsx_get_or_alloc_fp_variant(true, 1u, 1u, -1.0f); /* DECAL RGBA (PS2 0x80 == 1.0 alpha) */
     rsxLoadFragmentProgramLocation(g_rsx_ctx, (rsxFragmentProgram *)g_fp, fp_ofs, GCM_LOCATION_RSX);
 
     uint32_t nverts = ((hud_w > 0u) ? 6u : 0u) + ((menu_w > 0u) ? 6u : 0u);
@@ -1400,16 +1432,7 @@ static void rsx_draw_overlay(void) {
         vi += 6u;
     }
 
-    uint32_t ring_rsx_ofs = g_main_pool_ofs + vofs;
-    uint32_t stride = (uint32_t)sizeof(rsx_gs_vtx_t);
-    u8 idx_pos = g_attr_pos ? g_attr_pos->index : 0u;
-    u8 idx_col = g_attr_col ? g_attr_col->index : 3u;
-    u8 idx_stq = g_attr_stq ? g_attr_stq->index : 8u;
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_pos, 0, ring_rsx_ofs + 0u,  stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_stq, 0, ring_rsx_ofs + 12u, stride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_CELL);
-    rsxBindVertexArrayAttrib(g_rsx_ctx, idx_col, 0, ring_rsx_ofs + 24u, stride, 4, GCM_VERTEX_DATA_TYPE_U8,  GCM_LOCATION_CELL);
-    rsxInvalidateVertexCache(g_rsx_ctx);
-    rsxDrawVertexArray(g_rsx_ctx, GCM_TYPE_TRIANGLES, 0, vi);
+    rsx_emit_draw_vtx_ring(g_main_pool_ofs + vofs, GCM_TYPE_TRIANGLES, vi);
 }
 
 void ps2cell_rsx_begin_frame(uint32_t clear_argb) {

@@ -104,16 +104,18 @@ typedef struct {
     os_cond_t      wake_cv;
 } ee_thread_t;
 
+#define EE_SEMA_SLOW_BIT 0x80000000u
+
 typedef struct {
-    int        used;
-    int        sid;
-    int        count;
-    int        max_count;
-    int        waiters;
-    uint32_t   next_ticket;
-    uint32_t   grant_ticket;
-    os_mutex_t lock;
-    os_cond_t  cv;
+    int               used;
+    int               sid;
+    volatile uint32_t fast_word; /* bit 31 = SLOW_BIT (waiters/slow-path), bits [30:0] = count */
+    int               max_count;
+    int               waiters;
+    uint32_t          next_ticket;
+    uint32_t          grant_ticket;
+    os_mutex_t        lock;
+    os_cond_t         cv;
 } ee_sema_t;
 
 typedef struct {
@@ -820,10 +822,13 @@ int CreateSema(struct SemaParam *param) {
     for (int i = 1; i < MAX_EE_SEMAS; ++i) {
         if (!g_semas[i].used) {
             ee_sema_t *s = &g_semas[i];
+            int init_c = (param->initCount > 0) ? param->initCount : 0;
+            int max_c  = (param->maxCount > 0) ? param->maxCount : 0x7FFFFFFF;
+            if (init_c > max_c) init_c = max_c;
             s->used = 1;
             s->sid = i;
-            s->count = param->initCount;
-            s->max_count = param->maxCount > 0 ? param->maxCount : 0x7FFFFFFF;
+            s->fast_word = (uint32_t)init_c & ~EE_SEMA_SLOW_BIT;
+            s->max_count = max_c;
             s->waiters = 0;
             s->next_ticket = 0u;
             s->grant_ticket = 0u;
@@ -842,6 +847,7 @@ int DeleteSema(int sid) {
     if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
     ee_sema_t *s = &g_semas[sid];
     os_mutex_lock(&s->lock);
+    __sync_fetch_and_or(&s->fast_word, EE_SEMA_SLOW_BIT);
     s->used = 0;
     os_cond_broadcast(&s->cv);
     os_mutex_unlock(&s->lock);
@@ -852,8 +858,20 @@ int DeleteSema(int sid) {
 
 static int signal_sema_impl(int sid, int allow_yield) {
     ensure_kernel_init();
-    if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
+    if (__builtin_expect(sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used, 0)) return -1;
     ee_sema_t *s = &g_semas[sid];
+
+    /* Lock-free uncontended fast path (0 LV2 syscalls via PowerPC lwarx/stwcx.):
+     * valid whenever SLOW_BIT == 0 (no waiters and no thread entering slow path). */
+    uint32_t w = s->fast_word;
+    while (__builtin_expect((w & EE_SEMA_SLOW_BIT) == 0u, 1)) {
+        if ((int32_t)w >= s->max_count) return 0;
+        if (__sync_bool_compare_and_swap(&s->fast_word, w, w + 1u)) {
+            return 0;
+        }
+        w = s->fast_word;
+    }
+
     int woke_waiter = 0;
     os_mutex_lock(&s->lock);
     if (s->waiters > 0) {
@@ -862,9 +880,17 @@ static int signal_sema_impl(int sid, int allow_yield) {
         s->waiters--;
         s->grant_ticket++;
         woke_waiter = 1;
+        if (s->waiters == 0) {
+            __sync_fetch_and_and(&s->fast_word, ~EE_SEMA_SLOW_BIT);
+        }
         os_cond_broadcast(&s->cv);
-    } else if (s->count < s->max_count) {
-        s->count++;
+    } else {
+        for (;;) {
+            uint32_t cur = s->fast_word;
+            uint32_t cnt = cur & ~EE_SEMA_SLOW_BIT;
+            uint32_t nxt = ((int32_t)cnt < s->max_count) ? (cnt + 1u) : cnt;
+            if (__sync_bool_compare_and_swap(&s->fast_word, cur, nxt)) break;
+        }
     }
     os_mutex_unlock(&s->lock);
     if (allow_yield && woke_waiter && g_intr_enabled && tls_ee_cpu_held > 0 && tls_in_isr == 0) {
@@ -886,23 +912,52 @@ int iSignalSema(int sid) {
 
 int WaitSema(int sid) {
     ensure_kernel_init();
-    if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
+    if (__builtin_expect(sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used, 0)) return -1;
     ee_sema_t *s = &g_semas[sid];
+
+    /* Lock-free uncontended fast path (0 LV2 syscalls via PowerPC lwarx/stwcx.)! */
+    uint32_t w = s->fast_word;
+    while (__builtin_expect((w & EE_SEMA_SLOW_BIT) == 0u && w > 0u, 1)) {
+        if (__sync_bool_compare_and_swap(&s->fast_word, w, w - 1u)) {
+            return sid;
+        }
+        w = s->fast_word;
+    }
+
     os_mutex_lock(&s->lock);
-    if (s->count > 0 && s->waiters == 0) {
-        s->count--;
-        os_mutex_unlock(&s->lock);
-        return sid;
+    /* Set SLOW_BIT atomically BEFORE inspecting count so no concurrent SignalSema
+     * can increment on the fast path without synchronizing under s->lock! */
+    __sync_fetch_and_or(&s->fast_word, EE_SEMA_SLOW_BIT);
+    if (s->waiters == 0 && (s->fast_word & ~EE_SEMA_SLOW_BIT) > 0u) {
+        for (;;) {
+            uint32_t cur = s->fast_word;
+            uint32_t cnt = cur & ~EE_SEMA_SLOW_BIT;
+            if (cnt == 0u) break;
+            if (__sync_bool_compare_and_swap(&s->fast_word, cur, cnt - 1u)) {
+                os_mutex_unlock(&s->lock);
+                return sid;
+            }
+        }
     }
     int tid = GetThreadId();
     if (tid == 1 && ps2cell_vif_spu_active() && !ps2cell_vif_spu_in_drain()) {
+        if (s->waiters == 0) {
+            __sync_fetch_and_and(&s->fast_word, ~EE_SEMA_SLOW_BIT);
+        }
         os_mutex_unlock(&s->lock);
         ps2cell_vif_spu_sync();
         os_mutex_lock(&s->lock);
-        if (s->count > 0 && s->waiters == 0) {
-            s->count--;
-            os_mutex_unlock(&s->lock);
-            return sid;
+        __sync_fetch_and_or(&s->fast_word, EE_SEMA_SLOW_BIT);
+        if (s->waiters == 0 && (s->fast_word & ~EE_SEMA_SLOW_BIT) > 0u) {
+            for (;;) {
+                uint32_t cur = s->fast_word;
+                uint32_t cnt = cur & ~EE_SEMA_SLOW_BIT;
+                if (cnt == 0u) break;
+                if (__sync_bool_compare_and_swap(&s->fast_word, cur, cnt - 1u)) {
+                    os_mutex_unlock(&s->lock);
+                    return sid;
+                }
+            }
         }
     }
     uint32_t my_ticket = s->next_ticket++;
@@ -921,13 +976,34 @@ int WaitSema(int sid) {
 
 int PollSema(int sid) {
     ensure_kernel_init();
-    if (sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
+    if (__builtin_expect(sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used, 0)) return -1;
     ee_sema_t *s = &g_semas[sid];
+
+    /* Lock-free fast path (0 LV2 syscalls!) */
+    uint32_t w = s->fast_word;
+    while (__builtin_expect((w & EE_SEMA_SLOW_BIT) == 0u, 1)) {
+        if (w == 0u) return -1;
+        if (__sync_bool_compare_and_swap(&s->fast_word, w, w - 1u)) {
+            return sid;
+        }
+        w = s->fast_word;
+    }
+
     os_mutex_lock(&s->lock);
     int res = -1;
-    if (s->count > 0 && s->waiters == 0) {
-        s->count--;
-        res = sid;
+    if (s->waiters == 0) {
+        for (;;) {
+            uint32_t cur = s->fast_word;
+            uint32_t cnt = cur & ~EE_SEMA_SLOW_BIT;
+            if (cnt == 0u) {
+                __sync_fetch_and_and(&s->fast_word, ~EE_SEMA_SLOW_BIT);
+                break;
+            }
+            if (__sync_bool_compare_and_swap(&s->fast_word, cur, cnt - 1u)) {
+                res = sid;
+                break;
+            }
+        }
     }
     os_mutex_unlock(&s->lock);
     return res;
@@ -938,7 +1014,7 @@ int ReferSemaStatus(int sid, struct SemaParam *param) {
     if (!param || sid <= 0 || sid >= MAX_EE_SEMAS || !g_semas[sid].used) return -1;
     ee_sema_t *s = &g_semas[sid];
     os_mutex_lock(&s->lock);
-    param->currentCount = s->count;
+    param->currentCount = (int)(s->fast_word & ~EE_SEMA_SLOW_BIT);
     param->maxCount = s->max_count;
     param->numWaitThreads = s->waiters;
     os_mutex_unlock(&s->lock);

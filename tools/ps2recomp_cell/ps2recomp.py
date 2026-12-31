@@ -1735,7 +1735,7 @@ def build_fn_cfg(body_lines: List[str], skip_lines: Optional[Set[int]] = None) -
                 mc = _RE_CASE_LBL.search(bs)
                 if mc:
                     pending_gotos.append((cur, mc.group(1)))
-                elif "RET_TAIL;" in bs:
+                elif "RET_TAIL;" in bs and "/* closed_switch */" not in bs:
                     side = new_bb()
                     blocks[side]["ops"].append(("tail", 0, i))
                     blocks[side]["term"] = True
@@ -1979,9 +1979,11 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
     local_fpc = not has_cfc1_ctc1
 
     # Include .rodata jump-table case targets inside this function when jr <non-ra> is present
+    ro_labels: Set[int] = set()
     if has_jr_non_ra:
         for pc in range(start_pc, end_pc, 4):
             if pc in elf.rodata_text_ptrs:
+                ro_labels.add(pc)
                 labels.add(pc)
 
     preserved_r, preserved_f, priv_pcs_r, priv_pcs_f = analyze_preserved_regs(
@@ -2157,7 +2159,28 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                 emit_line("    FLUSH_RET(); RET_NORMAL;")
                 reachable = False
             else:  # Tail call or jump table
-                has_unknown = True
+                # Verify if this JR is a closed in-function .rodata switch jump table
+                # (LUI + LW rs, imm(base) within the preceding 12 insns and local .rodata labels)
+                # so standard C switch statements do not poison transitive callers with has_unknown!
+                is_closed_switch = False
+                if ro_labels:
+                    found_lw = False
+                    found_lui = False
+                    for back in range(1, 13):
+                        bp = pc - back * 4
+                        if bp < start_pc:
+                            break
+                        bw = elf.insn_at(bp)
+                        bop = (bw >> 26) & 0x3F
+                        if bop == 0x03 or (bop == 0x00 and (bw & 0x3F) in (0x08, 0x09)):
+                            break
+                        if bop == 0x23 and ((bw >> 16) & 0x1F) == rs:
+                            found_lw = True
+                        elif bop == 0x0F:
+                            found_lui = True
+                    is_closed_switch = found_lw and found_lui
+                if not is_closed_switch:
+                    has_unknown = True
                 emit_line(f"    {{ uint32_t _tgt = {u32_expr(rs)};")
                 if delay_stmt:
                     emit_line(f"      {delay_stmt}", insn_pc=delay_pc)
@@ -2166,7 +2189,10 @@ def lift_function_ir(elf: PS2Elf, start_pc: int, end_pc: int, fn_starts: Set[int
                     emit_line("      switch (_tgt) {")
                     for lbl in sorted(labels):
                         emit_line(f"        case 0x{lbl:08x}U: goto L_{lbl:08x};")
-                    emit_line("        default: FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RET_TAIL;")
+                    if is_closed_switch:
+                        emit_line("        default: FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RET_TAIL; /* closed_switch */")
+                    else:
+                        emit_line("        default: FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RET_TAIL;")
                     emit_line("      }")
                 else:
                     emit_line("      FLUSH_FULL(); ps2cell_recomp_call(ctx, mem, _tgt); RET_TAIL;")
